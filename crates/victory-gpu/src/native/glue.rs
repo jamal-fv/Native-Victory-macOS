@@ -8,7 +8,7 @@
 //! it. The GPU never waits on the lock: submissions are asynchronous, and a timer thread moves held
 //! work and fence values along.
 
-use super::memory::{CrashAddresses, PoolObserver, PoolTable};
+use super::memory::{PoolObserver, PoolTable};
 use super::state::Graphics;
 use super::title::{Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
@@ -28,7 +28,6 @@ unsafe impl Send for Shared {}
 static TITLE: Mutex<Option<Shared>> = Mutex::new(None);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static POOLS: OnceLock<Arc<PoolTable>> = OnceLock::new();
-static CRASH_ADDRESSES: OnceLock<Arc<CrashAddresses>> = OnceLock::new();
 
 /// The table of the title's memory pools. Feed it through [`pool_observer`].
 pub fn pools() -> &'static Arc<PoolTable> {
@@ -56,74 +55,12 @@ pub(crate) fn signal_event(event: usize) {
     }
 }
 
-/// The title lock, held: since when and by which call, for the log of long holds.
-struct Held {
-    guard: std::sync::MutexGuard<'static, Option<Shared>>,
-    since: std::time::Instant,
-    by: &'static std::panic::Location<'static>,
-}
-
-impl std::ops::Deref for Held {
-    type Target = Option<Shared>;
-    fn deref(&self) -> &Option<Shared> {
-        &self.guard
-    }
-}
-
-impl std::ops::DerefMut for Held {
-    fn deref_mut(&mut self) -> &mut Option<Shared> {
-        &mut self.guard
-    }
-}
-
-/// Holds of the title lock, and waits for it, this long or longer are logged: every title thread's
-/// GPU call (recording, submissions, fences) and the host's timer queue behind one hold, and the
-/// title's watchdog ends the run when one of them waits 30 s.
-const LONG_HOLD: std::time::Duration = std::time::Duration::from_millis(200);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let held = self.since.elapsed();
-        if held >= LONG_HOLD {
-            long_lock("held", held, self.by);
-        }
-    }
-}
-
-/// The first 200 long holds or waits, then every 100th.
-fn long_lock(what: &str, d: std::time::Duration, by: &std::panic::Location<'_>) {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    if n < 200 || n.is_multiple_of(100) {
-        tracing::warn!(ms = d.as_millis() as u64, at = %by, n, "the native host's title lock was {what} long");
-    }
-}
-
-#[track_caller]
-fn lock() -> Held {
-    let by = std::panic::Location::caller();
-    let asked = std::time::Instant::now();
-    let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
-    let waited = asked.elapsed();
-    if waited >= LONG_HOLD {
-        long_lock("waited for", waited, by);
-    }
-    Held {
-        guard,
-        since: std::time::Instant::now(),
-        by,
-    }
-}
-
-/// For crash reports: whether a pool holds title address `at` and which buffer views cover it.
-/// Reads the metadata without taking the title lock or waiting on the metadata locks.
-pub fn describe(at: u64) -> Option<String> {
-    CRASH_ADDRESSES.get().map(|addresses| addresses.describe(at))
+fn lock() -> std::sync::MutexGuard<'static, Option<Shared>> {
+    TITLE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Runs `f` on the native host, made on first use; `None` if there is no Metal device (the call
 /// is then ignored, as when there is no host GPU on Windows).
-#[track_caller]
 pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     let mut guard = lock();
     if guard.is_none() {
@@ -132,10 +69,15 @@ pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
         }
         match Metal::new() {
             Ok(metal) => {
-                tracing::info!("native host: Metal");
-                let title = Title::new(metal, pools().clone());
-                let _ = CRASH_ADDRESSES.set(title.host.crash_addresses());
-                *guard = Some(Shared(title));
+                let console = crate::console::current();
+                let (gpu_optimal, standard) = console.title_memory();
+                tracing::info!(
+                    console = console.name(),
+                    title_memory_mib = (gpu_optimal + standard) / (1 << 20),
+                    recommended_working_set_mib = metal.recommended_working_set() / (1 << 20),
+                    "native host: Metal"
+                );
+                *guard = Some(Shared(Title::new(metal, pools().clone())));
                 start_timer();
             }
             Err(e) => {
@@ -173,6 +115,27 @@ fn refresh(t: &mut MetalTitle) {
             if !stuck.is_empty() {
                 *last = Some(std::time::Instant::now());
                 tracing::warn!("work held for a wait that does not hold: {stuck:?}");
+                // What a held queue or a fence waits for may be owed by a command buffer the GPU
+                // lost (out of memory): those are paid from the CPU so the title goes on.
+                let lost = victory_metal::gfx::recover_lost();
+                if lost > 0 {
+                    tracing::warn!("recovered {lost} command buffers the GPU never reported on");
+                }
+                // Nothing is submitted while every queue is held, so the per-submission report
+                // of command buffers the GPU has not finished would stay silent.
+                if env_set!("VICTORY_TRACE_GPU_FAILS") {
+                    let flying = victory_metal::gfx::report_in_flight();
+                    let order: Vec<String> = t
+                        .backend_queues()
+                        .map(|(k, q)| (k, q.order_state()))
+                        .filter(|(_, (done, made))| done != made)
+                        .map(|(k, (done, made))| format!("queue {k:#x} at {done} of {made}"))
+                        .collect();
+                    tracing::warn!(
+                        "command buffers in flight while work is held: {flying}; order events behind: {order:?}; commands dropped at unmapped memory so far: {}",
+                        t.host.unmapped()
+                    );
+                }
             }
         }
     }
@@ -182,7 +145,6 @@ fn refresh(t: &mut MetalTitle) {
 }
 
 /// Runs `f` on the native host and a title list's recording.
-#[track_caller]
 pub(crate) fn with_list<R>(
     this: This,
     f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
@@ -201,6 +163,9 @@ pub(crate) fn with_list<R>(
 
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
+    if env_set!("VICTORY_TRACE_WRITES") {
+        tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
+    }
     with_title(|t| {
         if t.ensure_queue(queue as usize).is_err() {
             return;
@@ -211,6 +176,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             segments.extend(list.lock().unwrap_or_else(|e| e.into_inner()).segments());
         }
         t.submit(queue as usize, segments);
+        // `VICTORY_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
+        // interval, so the title's first store into each is seen.
+        if super::descriptor_trace::sites() {
+            victory_platform::watch::watch(&t.host.heap_ranges());
+        }
     });
 }
 
@@ -290,13 +260,17 @@ pub fn create_layer(width: usize, height: usize) -> Result<victory_metal::presen
 
 /// `VICTORY_TRACE_TARGETS=1`: per frame, what drew into or cleared which title texture, and what
 /// was presented (logged at each present).
-fn tracing_targets() -> bool {
+pub(crate) fn tracing_targets() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_TARGETS").is_some())
+    *ON.get_or_init(|| env_set!("VICTORY_TRACE_TARGETS"))
 }
 
 /// Draws and clears by title texture since the last present, and dropped texture operations.
-static TRACE: Mutex<Option<std::collections::HashMap<usize, [u32; 2]>>> = Mutex::new(None);
+static TRACE: Mutex<Option<std::collections::HashMap<usize, [u32; 3]>>> = Mutex::new(None);
+/// Draws dropped since the last present, by reason (with `VICTORY_TRACE_TARGETS`).
+static DROP_REASONS: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
+/// Draws dropped since the last present for want of a host pipeline, by shaders and targets.
+static DROP_PIPES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 static DROPPED_OPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn trace_bump(key: usize, which: usize) {
@@ -310,7 +284,7 @@ fn trace_bump(key: usize, which: usize) {
 /// the fraction of non-zero bytes logged, and the memory detiled into a scratch texture and
 /// written as `<dir>/m<time>_<n>.ppm`: what the title (CPU, DMA) put there, whatever the GPU did.
 #[inline(never)]
-fn dump_title_memory(stats: &std::collections::HashMap<usize, [u32; 2]>) {
+fn dump_title_memory(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     static DONE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     let start = START.get_or_init(std::time::Instant::now);
@@ -351,8 +325,9 @@ fn dump_title_memory(stats: &std::collections::HashMap<usize, [u32; 2]>) {
 }
 
 /// `VICTORY_DUMP_TARGETS=<dir>,<seconds>`: once, at the first present after that many seconds,
-/// every 8-bit colour target drawn to since the last present is written as `<dir>/t<n>.ppm`.
-fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 2]>) {
+/// every 8-bit colour target drawn to since the last present is written as `<dir>/t<n>.ppm`; HDR
+/// and 10-bit targets (DXGI 2, 10, 24, 26) are tone-mapped into `..._f<format>.ppm`, their range logged.
+fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     use std::sync::atomic::AtomicBool;
     static DONE: AtomicBool = AtomicBool::new(false);
     static LAST: Mutex<Option<u64>> = Mutex::new(None);
@@ -376,11 +351,32 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 2]>) {
     with_title(|t| {
         for (n, key) in stats.keys().enumerate() {
             let Some(info) = crate::resource::texture_info(*key as This) else { continue };
+            let (w, h) = (info.width as usize, info.height as usize);
+            if matches!(info.format, 2 | 10 | 24 | 26) {
+                // HDR and 10-bit targets: tone-mapped to 8 bits, with their range logged.
+                let Some(tex) = t.texture_of(*key) else { continue };
+                let bpp = match info.format { 2 => 16, 10 => 8, _ => 4 };
+                let mut raw = vec![0u8; w * h * bpp];
+                victory_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
+                let rgb: Vec<[f32; 3]> = raw.chunks_exact(bpp).map(|p| decode_hdr(info.format, p)).collect();
+                let finite = rgb.iter().flatten().filter(|v| v.is_finite());
+                let (mut max, mut sum, mut count, mut lit) = (0f32, 0f64, 0usize, 0usize);
+                for v in finite {
+                    max = max.max(*v);
+                    sum += f64::from(*v);
+                    count += 1;
+                    lit += usize::from(*v > 1e-4);
+                }
+                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                out.extend(rgb.iter().flat_map(|c| c.map(|v| if v.is_finite() && v > 0.0 { ((v / (1.0 + v)).sqrt() * 255.0) as u8 } else { 0 })));
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_f{}.ppm", info.memory as usize, info.format)), out);
+                tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, max, mean = sum / count.max(1) as f64, lit = lit as f64 / (rgb.len() * 3).max(1) as f64, "target dumped");
+                continue;
+            }
             if !matches!(info.format, 28 | 87 | 91 | 29) {
                 continue;
             }
             let Some(tex) = t.texture_of(*key) else { continue };
-            let (w, h) = (info.width as usize, info.height as usize);
             let mut px = vec![0u8; w * h * 4];
             victory_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut px, w * 4, w * h * 4);
             let bgra = matches!(info.format, 87 | 91);
@@ -396,6 +392,29 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 2]>) {
     });
 }
 
+/// One texel of an HDR or 10-bit colour target (DXGI 2, 10, 24, 26) as linear RGB.
+fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
+    let word = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+    // An unsigned small float: `mbits` mantissa bits over a 5-bit exponent.
+    let small = |v: u32, mbits: u32| {
+        let (e, m) = ((v >> mbits) & 0x1f, v & ((1 << mbits) - 1));
+        if e == 0 { m as f32 * 2f32.powi(-14 - mbits as i32) } else { (1.0 + m as f32 / (1 << mbits) as f32) * 2f32.powi(e as i32 - 15) }
+    };
+    match format {
+        2 => [0, 4, 8].map(|i| f32::from_bits(word(i))),
+        10 => [0, 2, 4].map(|i| {
+            let h = u32::from(u16::from_le_bytes([p[i], p[i + 1]]));
+            let v = small(h & 0x7fff, 10);
+            if h >> 15 == 1 { -v } else if (h >> 10) & 0x1f == 0x1f { f32::NAN } else { v }
+        }),
+        24 => [0, 10, 20].map(|s| ((word(0) >> s) & 0x3ff) as f32 / 1023.0),
+        _ => {
+            let v = word(0);
+            [small(v & 0x7ff, 6), small((v >> 11) & 0x7ff, 6), small(v >> 22, 5)]
+        }
+    }
+}
+
 /// A texture operation the native host does not do (copies, resolves), counted by the trace.
 pub(crate) fn dropped_op(what: &str, dst: This, src: This) {
     crate::list::DROPPED_KINDS[3].fetch_add(1, Ordering::Relaxed);
@@ -409,15 +428,21 @@ pub(crate) fn dropped_op(what: &str, dst: This, src: This) {
 fn trace_present(resource: This) {
         let stats = TRACE.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let ops = std::mem::take(&mut *DROPPED_OPS.lock().unwrap_or_else(|e| e.into_inner()));
+        let reasons = std::mem::take(&mut *DROP_REASONS.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut pipes = std::mem::take(&mut *DROP_PIPES.lock().unwrap_or_else(|e| e.into_inner()));
+        pipes.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        for (what, n) in &pipes {
+            tracing::info!(n, what, "draws dropped (no host pipeline, or an indirect execution)");
+        }
         let described: Vec<String> = with_title(|t| {
             stats
                 .iter()
-                .map(|(k, [d, c])| {
+                .map(|(k, [d, c, x])| {
                     let i = crate::resource::texture_info(*k as This);
                     let (f, w, h, a) = i.map_or((0, 0, 0, 0), |i| (i.format, i.width, i.height, i.memory as usize));
                     let mark = if *k == resource as usize { " PRESENTED" } else { "" };
                     let _ = &t;
-                    format!("{k:#x} fmt {f} {w}x{h} at {a:#x} draws {d} clears {c}{mark}")
+                    format!("{k:#x} fmt {f} {w}x{h} at {a:#x} draws {d} clears {c} dropped {x}{mark}")
                 })
                 .collect()
         })
@@ -432,12 +457,59 @@ fn trace_present(resource: This) {
             targets = ?described,
             dropped_ops = ?ops.iter().take(8).collect::<Vec<_>>(),
             dropped = ops.len(),
+            ?reasons,
             "frame targets"
         );
 }
 
+/// `VICTORY_TRACE_PRESENT=<every>`: the title resources `PresentX` has shown.
+static PRESENTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn present_every() -> Option<u32> {
+    static EVERY: OnceLock<Option<u32>> = OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("VICTORY_TRACE_PRESENT").ok().and_then(|v| v.parse().ok()))
+}
+
+/// `VICTORY_TRACE_PRESENT=<every>`: a draw into a texture the title has presented (its present
+/// pass), the first and then every `<every>`th, at most 12: its pipeline's shaders, root
+/// parameters and binding, which textures its tables hold and how much of each is non-zero, and
+/// the first bytes of its constant buffers, all as the draw is recorded.
+fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
+    use std::sync::atomic::AtomicU32;
+    static N: AtomicU32 = AtomicU32::new(0);
+    let Some(every) = present_every().map(|e| e.max(1)) else { return };
+    {
+        let shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !l.target_keys.iter().any(|k| shown.contains(k)) {
+            return;
+        }
+    }
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n % every != 0 || n / every >= 12 {
+        return;
+    }
+    let shaders: Vec<String> = crate::pipeline::native_stages(l.pipeline as This)
+        .map(|(stages, _)| stages.iter().map(|(s, sh)| format!("{s} {}", sh.hash)).collect())
+        .unwrap_or_default();
+    let targets: Vec<String> = l.target_keys.iter().map(|k| format!("{k:#x}")).collect();
+    tracing::info!(n, pipeline = format!("{:#x}", l.pipeline), ?shaders, ?targets, "present draw");
+    let (root, binding) = l.list.graphics_args();
+    if let Some(b) = binding {
+        // Filter, address u v w, mip LOD bias, anisotropy, comparison, border, min and max LOD.
+        let ps = b.ps.as_ref().map(|p| &p.static_samplers);
+        tracing::info!(vs = ?b.static_samplers, ?ps, "present draw static samplers");
+    }
+    t.host.trace_args(root, binding);
+}
+
 /// `PresentX` on title queue `queue`: title texture `resource` over the layer.
 pub(crate) fn present(queue: This, resource: This) {
+    if present_every().is_some() {
+        let mut shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !shown.contains(&(resource as usize)) {
+            shown.push(resource as usize);
+        }
+    }
     // Diagnostic: VICTORY_PRESENT_DELAY_MS slows every present, to tell a trigger that follows
     // frames from one that follows time.
     static DELAY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -464,17 +536,6 @@ pub(crate) fn present(queue: This, resource: This) {
 }
 
 /// Frames presented to the layer so far.
-/// For the window's figures: frames presented, draws recorded, draws dropped (no host
-/// pipeline), and the GPU's microseconds since the last call. Atomics only: no lock.
-pub fn hud() -> (u64, u64, u64, u64) {
-    (
-        crate::queue::presented(),
-        RECORDED.load(Ordering::Relaxed),
-        DROPPED.load(Ordering::Relaxed),
-        victory_metal::gfx::take_gpu_us(),
-    )
-}
-
 pub fn frames_presented() -> u64 {
     with_title(|t| t.surface().map_or(0, |s| s.frames())).unwrap_or(0)
 }
@@ -499,12 +560,13 @@ pub(crate) fn pipeline_released(pipeline: This) {
     with_title(|t| {
         t.pipelines.remove(&key);
         t.console_pipes.retain(|(k, _), _| *k != key);
+        t.thread_pipes.remove(&key);
     });
 }
 
 pub(crate) fn resource_released(res: This) {
     with_title(|t| {
-        t.host.forget_resource(res as usize);
+        t.host.release_resource(res as usize);
         t.texture_released(res as usize);
     });
 }
@@ -517,23 +579,24 @@ pub(crate) fn texture_created(res: This) {
     }
 }
 
-/// `OMSetRenderTargets`: the host textures of the views' resources.
+/// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
     with_list(this, |t, l| {
-        let keys: Vec<Option<usize>> = color
+        let views: Vec<Option<(usize, u32)>> = color
             .iter()
-            .map(|&h| crate::descriptor::rtv_record(h).map(|r| r.resource as usize))
+            .map(|&h| crate::descriptor::rtv_record(h).map(|r| (r.resource as usize, r.format())))
             .collect();
+        let keys: Vec<Option<usize>> = views.iter().map(|v| v.map(|(k, _)| k)).collect();
         let depth_key = crate::descriptor::dsv_record(depth).map(|r| r.resource as usize);
         let depth = depth_key.and_then(|k| t.texture_of(k));
         l.target_keys = keys.iter().flatten().copied().chain(depth_key).collect();
         // A view the host cannot make keeps its slot: binding the rest would move every later
         // target down one, and `SV_TargetN` would write a surface this pass does not own.
-        let made: Option<Vec<_>> = keys
+        let made: Option<Vec<_>> = views
             .iter()
-            .map(|slot| slot.and_then(|k| t.texture_of(k)))
+            .map(|slot| slot.and_then(|(k, named)| t.target_of(k, named)))
             .collect();
-        let Some(color) = made else {
+        let Some(made) = made else {
             l.targets_ready = false;
             l.targets = TargetFormats::default();
             l.target_keys.clear();
@@ -543,11 +606,12 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
         };
         l.targets_ready = true;
         l.targets = TargetFormats {
-            color: keys.iter().flatten().filter_map(|&k| t.format_of(k)).collect(),
+            color: made.iter().map(|(_, format)| *format).collect(),
             depth: depth_key.and_then(|k| t.format_of(k)),
         };
+        let color: Vec<_> = made.into_iter().map(|(texture, _)| texture).collect();
         // Debugging: no depth attachment at all.
-        let drop_depth = std::env::var_os("VICTORY_DEBUG_NO_DEPTH_ATTACH").is_some();
+        let drop_depth = env_set!("VICTORY_DEBUG_NO_DEPTH_ATTACH");
         if drop_depth {
             l.targets.depth = None;
         }
@@ -558,7 +622,9 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 /// `ClearRenderTargetView`. shortcut: the whole target, whatever rectangles the title passes.
 pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4]) {
     with_list(this, |t, l| {
-        if let Some(tex) = crate::descriptor::rtv_record(handle).and_then(|r| t.texture_of(r.resource as usize)) {
+        if let Some((tex, _)) = crate::descriptor::rtv_record(handle)
+            .and_then(|r| t.target_of(r.resource as usize, r.format()))
+        {
             if let Some(r) = crate::descriptor::rtv_record(handle) {
                 trace_bump(r.resource as usize, 1);
             }
@@ -666,7 +732,9 @@ pub(crate) fn mirror(handle: u64) {
                 let key = super::textures::placed_key(address, &res);
                 if !t.host.knows(key)
                     && let Some(info) = crate::resource::placed_info(address, &res)
+                    && let Some((pool, _)) = t.host.memory().resolve(address, 1)
                 {
+                    t.texture_placed(address, key, pool.id);
                     t.texture_created(key, info);
                     t.realize(key);
                 }
@@ -716,10 +784,36 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Metal> 
 /// Work dropped because its pipeline has no host pipeline.
 static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A draw into `l`'s targets that the host drops, counted per target for the trace.
+fn trace_drop(l: &MetalList) {
+    l.target_keys.iter().for_each(|&k| trace_bump(k, 2));
+}
+
+/// A dropped draw or execution, by what it was (its shaders and targets), for the frame trace.
+pub(crate) fn trace_drop_pipe(key: String) {
+    let mut d = DROP_PIPES.lock().unwrap_or_else(|e| e.into_inner());
+    match d.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, n)) => *n += 1,
+        None => d.push((key, 1)),
+    }
+}
+
+/// Work dropped since the last present, by reason, for the `VICTORY_TRACE_TARGETS` frame line.
+pub(crate) fn trace_reason(why: &'static str) {
+    if tracing_targets() {
+        let mut r = DROP_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+        match r.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, n)) => *n += 1,
+            None => r.push((why, 1)),
+        }
+    }
+}
+
 /// Counts a draw or dispatch the host drops, and warns the first time for each `why`.
 fn dropped(why: &'static str) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
     warn_once(why);
+    trace_reason(why);
 }
 
 /// A warning logged once per distinct `what` for the run.
@@ -756,7 +850,9 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let (recorded, encoded, no_pipeline, no_texture) = draw_counts();
     let (mesh, mesh_indirect, _, copies, _) = crate::list::dropped_kinds();
     let indirect = crate::list::indirect_dropped();
-    tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, "native draws so far");
+    let (r, heap_cleared) = with_title(|t| (t.host.backend.residency_counts(), t.host.cleared())).unwrap_or_default();
+    tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, heap_cleared, "native draws so far");
+    super::descriptor_trace::log(frame);
 }
 
 /// A title pipeline object's host pipeline: its shaders translated for the host, then converted.
@@ -773,11 +869,30 @@ fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> (Pipe<M
         }
     });
     let console = graphics.as_ref().is_some_and(|g| g.1);
-    if console && std::env::var_os("VICTORY_TRACE_BIND").is_some() {
+    if console && env_set!("VICTORY_TRACE_BIND") {
         tracing::info!(pipeline = key, ?targets, state = ?graphics.as_ref().map(|g| &g.0), "console pipeline state at its draw");
     }
     let graphics = graphics.map(|g| g.0);
     (make_host_pipe(t, stages, graphics), console)
+}
+
+/// The host pipeline of compute pipeline `key` for dispatches of thread counts, made at first
+/// use: its shader translated for them (`Options::thread_counts`).
+fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
+    if let Some(p) = t.thread_pipes.get(&key) {
+        return p.clone();
+    }
+    let (hash, shader) = crate::pipeline::native_threads(key as This);
+    let name = format!("compute {hash} by thread counts");
+    let made = match shader {
+        Ok(cs) => t.compute_pipe(&cs, &name),
+        Err(e) => {
+            t.refused_translation(&name, e);
+            Pipe::Refused
+        }
+    };
+    t.thread_pipes.insert(key, made.clone());
+    made
 }
 
 fn make_host_pipe(
@@ -858,16 +973,18 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     });
 }
 
-/// A dispatch of `ExecuteIndirect`: the group counts at title address `arguments`, read by the GPU.
-pub(crate) fn dispatch_indirect(this: This, arguments: u64) {
-    with_list(this, |t, l| match pipe(t, l.pipeline, &TargetFormats::default()) {
+/// `DispatchX` with thread counts (`crate::list::dispatch_x`). Without the translation for
+/// them it is dropped: run as group counts, its lanes past the counts would write over memory
+/// that is not theirs.
+pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
+    with_list(this, |t, l| match thread_pipe(t, l.pipeline) {
         Pipe::Compute(pso) => {
             l.list.set_compute_pipeline(&pso);
-            if let Err(e) = l.list.dispatch_indirect(arguments) {
-                tracing::warn!(error = %e, "indirect dispatch");
+            if let Err(e) = l.list.dispatch_threads(threads) {
+                tracing::warn!(error = %e, "dispatch of thread counts");
             }
         }
-        _ => dropped("a dispatch without a host compute pipeline"),
+        _ => dropped("a dispatch of thread counts without a host compute pipeline"),
     });
 }
 
@@ -985,9 +1102,12 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
 }
 
 /// Sets the draw pipeline, topology and bindings. Returns rectangle mode for a drawable pipeline.
-fn graphics(t: &mut MetalTitle, l: &mut MetalList) -> Option<bool> {
+/// `mesh`: the call is a mesh dispatch, which only a mesh pipeline runs (and a draw only a vertex
+/// pipeline).
+fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
     if !l.targets_ready {
         dropped("a draw of a pass whose render targets the host cannot make");
+        trace_drop(l);
         return None;
     }
     // A rectangle list (topology 17) of a guessed pipeline is drawn as instances of four
@@ -997,7 +1117,7 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList) -> Option<bool> {
     let made = match pipe(t, l.pipeline, &targets) {
         Pipe::Guess(g) => guess(t, l, &g, rect),
         p if rect => {
-            if std::env::var_os("VICTORY_TRACE_RECTS").is_some() {
+            if env_set!("VICTORY_TRACE_RECTS") {
                 tracing::info!(pipeline = ?l.pipeline, kind = ?std::mem::discriminant(&p), "rect draw of a pipeline that is not guessed");
             }
             warn_once("a rectangle-list draw of a described pipeline, drawn without its fourth corner");
@@ -1005,16 +1125,33 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList) -> Option<bool> {
         }
         Pipe::Skipped => {
             warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
+            trace_reason("a mesh pipeline");
+            trace_drop(l);
             return None;
         }
         p => p,
     };
     let Pipe::Render(pso, binding) = made else {
         dropped("a draw without a host render pipeline (refused or not translated)");
+        trace_drop(l);
+        if tracing_targets() {
+            let shaders: Vec<String> = crate::pipeline::native_stages(l.pipeline as This)
+                .map(|(stages, _)| stages.iter().map(|(s, sh)| format!("{s} {}", sh.hash)).collect())
+                .unwrap_or_default();
+            trace_drop_pipe(format!("{shaders:?} into {:?}", l.targets));
+        }
         return None;
     };
+    if pso.mesh_threads().is_some() != mesh {
+        dropped(if mesh { "a mesh dispatch of a vertex pipeline" } else { "a draw of a mesh pipeline" });
+        trace_drop(l);
+        return None;
+    }
     let topology = if rect {
         Some(victory_backend::resources::Topology::TriangleStrip)
+    } else if mesh {
+        // A mesh shader declares its own topology; the list's is unused.
+        Some(victory_backend::resources::Topology::Triangles)
     } else {
         super::state::topology(l.topology)
     };
@@ -1024,6 +1161,7 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList) -> Option<bool> {
             tracing::warn!(topology = l.topology, "a draw dropped for its primitive topology");
         }
         dropped("a draw of a primitive topology the host does not draw");
+        trace_drop(l);
         return None;
     };
     l.list.set_graphics_pipeline(&pso, topology);
@@ -1048,12 +1186,12 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         }
     }
     // Debugging: only indexed draws (the content), not the boot passes.
-    if std::env::var_os("VICTORY_DEBUG_ONLY_INDEXED").is_some() {
+    if env_set!("VICTORY_DEBUG_ONLY_INDEXED") {
         return;
     }
     with_list(this, |t, l| {
-        if let Some(rect) = graphics(t, l) {
-            if rect && std::env::var_os("VICTORY_TRACE_RECTS").is_some() {
+        if let Some(rect) = graphics(t, l, false) {
+            if rect && env_set!("VICTORY_TRACE_RECTS") {
                 static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap();
                 if seen.iter().filter(|&&p| p == l.pipeline as usize).count() < 3 {
@@ -1074,6 +1212,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
             match call {
                 Ok(()) => {
                     ENCODED.fetch_add(1, Ordering::Relaxed);
+                    trace_present_draw(t, l);
                     l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                 }
                 Err(e) => tracing::warn!(error = %e, "draw"),
@@ -1085,21 +1224,110 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
     with_list(this, |t, l| {
-        if let Some(rect) = graphics(t, l) {
+        if let Some(rect) = graphics(t, l, false) {
             if rect {
                 // shortcut: indexed rectangle lists are not drawn.
                 dropped("an indexed rectangle-list draw");
+                trace_drop(l);
                 return;
             }
             match l.list.draw_indexed_instanced(indices, instances, first, base, first_instance) {
                 Ok(()) => {
                     ENCODED.fetch_add(1, Ordering::Relaxed);
+                    trace_present_draw(t, l);
                     l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                 }
                 Err(e) => tracing::warn!(error = %e, "indexed draw"),
             }
         }
     });
+}
+
+/// `ExecuteIndirect` of a single-command signature: `max` draws or dispatches, record `i` at title
+/// address `records + i * stride`, each read on the GPU; with a count buffer at title address
+/// `count`, record `i` runs only if `i` is below the count, also read on the GPU (D3D12 runs
+/// min(count, max) records). False when the host cannot run it; the caller logs
+/// that. Rectangle lists drop here.
+pub(crate) fn execute_indirect(
+    this: This,
+    command: crate::signature::Command,
+    stride: u32,
+    max: u32,
+    records: u64,
+    count: Option<u64>,
+) -> bool {
+    use crate::signature::Command;
+    let at = |i: u32| records + u64::from(i) * u64::from(stride);
+    match command {
+        Command::DispatchMesh => {
+            RECORDED.fetch_add(u64::from(max), Ordering::Relaxed);
+            with_list(this, |t, l| {
+                if graphics(t, l, true).is_none() {
+                    return;
+                }
+                for i in 0..max {
+                    match l.list.dispatch_mesh_indirect(at(i), count.map(|c| (c, i))) {
+                        Ok(()) => {
+                            ENCODED.fetch_add(1, Ordering::Relaxed);
+                            l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
+                        }
+                        Err(e) => tracing::warn!(error = %e, "indirect mesh dispatch"),
+                    }
+                }
+                trace_present_draw(t, l);
+            });
+            true
+        }
+        Command::Dispatch => {
+            with_list(this, |t, l| match pipe(t, l.pipeline, &TargetFormats::default()) {
+                Pipe::Compute(pso) => {
+                    l.list.set_compute_pipeline(&pso);
+                    for i in 0..max {
+                        let r = match count {
+                            Some(c) => l.list.dispatch_indirect_counted(at(i), c, i),
+                            None => l.list.dispatch_indirect(at(i)),
+                        };
+                        if let Err(e) = r {
+                            tracing::warn!(error = %e, "indirect dispatch");
+                        }
+                    }
+                }
+                _ => dropped("a dispatch without a host compute pipeline"),
+            });
+            true
+        }
+        Command::Draw | Command::DrawIndexed => {
+            RECORDED.fetch_add(u64::from(max), Ordering::Relaxed);
+            with_list(this, |t, l| match graphics(t, l, false) {
+                // shortcut: a rectangle list's records count vertices of three-corner rectangles;
+                // drawing them needs the counts rewritten on the GPU first.
+                Some(true) => {
+                    dropped("an indirect rectangle-list draw");
+                    trace_drop(l);
+                    true
+                }
+                Some(false) => {
+                    for i in 0..max {
+                        let indexed = command == Command::DrawIndexed;
+                        let r = match count {
+                            Some(c) => l.list.draw_indirect_counted(at(i), indexed, c, i),
+                            None => l.list.draw_indirect(at(i), indexed),
+                        };
+                        match r {
+                            Ok(()) => {
+                                ENCODED.fetch_add(1, Ordering::Relaxed);
+                                l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
+                            }
+                            Err(e) => tracing::warn!(error = %e, "indirect draw"),
+                        }
+                    }
+                    true
+                }
+                None => true,
+            })
+            .unwrap_or(true)
+        }
+    }
 }
 
 pub(crate) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, words: &[u32]) {
@@ -1179,15 +1407,18 @@ pub(crate) fn copy_memory(this: This, dst: u64, src: u64, len: u64) {
 
 /// A bottom-of-pipe value write of `value`, `bytes` long.
 pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) -> bool {
-    if std::env::var_os("VICTORY_TRACE_WRITES").is_some() {
+    if env_set!("VICTORY_TRACE_WRITES") {
         let inside = pools().resolve(address, bytes as u64).is_some();
-        tracing::warn!("list write {value:#x} ({bytes} bytes) at {address:#x}, in a pool: {inside}");
+        tracing::warn!("list write {value:#x} ({bytes} bytes) at {address:#x}, in a pool: {inside}, list {this:p}");
     }
     with_list(this, |_, l| l.list.write_value(address, value, bytes)).is_some()
 }
 
 /// A wait for a memory value, recorded at the current position of the list.
 pub(crate) fn wait_value(this: This, w: Wait) {
+    if env_set!("VICTORY_TRACE_WRITES") {
+        tracing::warn!("list wait at {:#x} cmp {} ref {:#x}, list {this:p}", w.address, w.comparison, w.reference);
+    }
     with_list(this, |_, l| l.wait(w));
 }
 
@@ -1208,38 +1439,4 @@ pub(crate) fn locked<R>(f: impl FnOnce() -> R) -> R {
 /// Counters of the host for tests and the frame line.
 pub fn stats() -> Option<super::title::Stats> {
     with_title(|t| t.stats.clone())
-}
-
-#[cfg(test)]
-mod crash_tests {
-    use super::*;
-    use crate::native::memory::PoolInfo;
-
-    #[test]
-    fn reports_a_mapped_address_with_the_title_lock_held() {
-        let Some((memory, addresses)) =
-            with_title(|t| (t.host.memory(), t.host.crash_addresses()))
-        else {
-            return;
-        };
-        let address = 0x7000_0000;
-        let heap = 0x8000_0000;
-        let pool = PoolInfo {
-            id: usize::MAX,
-            base: 0x1000_0000,
-            len: 0x1_0000,
-            memory_entry: None,
-        };
-        memory.mapped(address, pool.len, &pool, 0);
-        addresses.set_buffer_view(heap, 3, address as u64, 64);
-        let description = {
-            let _title = lock();
-            describe(address as u64)
-        };
-        addresses.remove_heap(heap);
-        memory.pool_released(&pool);
-        let description = description.expect("a crash address report");
-        assert!(description.starts_with("in a pool,"), "{description}");
-        assert!(description.contains("heap 0x80000000[3]"), "{description}");
-    }
 }

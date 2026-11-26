@@ -233,10 +233,13 @@ pub unsafe fn run_entry_with(
         .unwrap_or(usize::MAX)
         .max(1 << 20);
     teb::set_image_base(image.base());
+    victory_platform::watch::set_image(image.base(), image.len());
     #[cfg(target_arch = "x86_64")]
     super::dump::start();
     #[cfg(target_arch = "x86_64")]
     super::dump::start_mem_watch();
+    #[cfg(target_arch = "x86_64")]
+    super::dump::start_hold_byte();
     #[cfg(target_arch = "x86_64")]
     super::dump::start_write_trap();
     #[cfg(target_arch = "x86_64")]

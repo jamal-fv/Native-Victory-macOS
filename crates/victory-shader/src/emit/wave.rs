@@ -21,6 +21,7 @@ use crate::ir::{EXEC, Inst, Program, Reg, Value};
 pub(crate) enum Op {
     AddU,
     AddF,
+    MulF,
     MinU,
     MaxU,
     MinI,
@@ -40,6 +41,7 @@ impl Op {
             // The low dwords of a 64-bit sum (the carry is not followed).
             "v_add_nc_u32" | "v_add_co_u32" => Op::AddU,
             "v_add_f32" => Op::AddF,
+            "v_mul_f32" => Op::MulF,
             "v_min_u32" => Op::MinU,
             "v_max_u32" => Op::MaxU,
             "v_min_i32" => Op::MinI,
@@ -58,6 +60,7 @@ impl Op {
         match self {
             Op::AddU | Op::Or | Op::Xor | Op::MaxU => k == 0,
             Op::AddF => k == 0 || k == 0x8000_0000,
+            Op::MulF => k == 0x3F80_0000,
             Op::MinU | Op::And => k == u32::MAX,
             Op::MinI => k == 0x7FFF_FFFF,
             Op::MaxI => k == 0x8000_0000,
@@ -69,7 +72,7 @@ impl Op {
 
     /// Counting a lane twice changes the result.
     fn counts(self) -> bool {
-        matches!(self, Op::AddU | Op::AddF | Op::Xor | Op::AddH)
+        matches!(self, Op::AddU | Op::AddF | Op::MulF | Op::Xor | Op::AddH)
     }
 }
 
@@ -125,7 +128,29 @@ pub(crate) enum Shape {
 pub(crate) struct Section {
     pub end: usize,
     pub shapes: HashMap<Value, Shape>,
+    /// The first step the simulation does not model, if any: why a value
+    /// the section leaves may have no shape.
+    pub why: Option<&'static str>,
 }
+
+/// A refusal of a value a section leaves: the first step not modelled.
+macro_rules! unfollowed {
+    ($what:literal) => {
+        concat!("a whole-wave section step the simulation does not follow: ", $what)
+    };
+}
+const EXEC_WRITE: &str = unfollowed!("an EXEC write that is no constant");
+const SCALAR: &str = unfollowed!("a scalar ALU result");
+const NOT_VALU: &str = unfollowed!("an instruction that is no VALU operation");
+const READLANE: &str = unfollowed!("a v_readlane at a lane it does not know");
+const VALU_SGPR: &str = unfollowed!("a VALU result in an SGPR");
+const DPP_LANES_OFF: &str = unfollowed!("a DPP step with lanes off");
+const DPP: &str = unfollowed!("a DPP control it does not model");
+const MODIFIERS: &str = unfollowed!("an operand or result modifier");
+const PERMLANE: &str = unfollowed!("a v_permlane with computed lane selects");
+const VALU: &str = unfollowed!("a VALU operation it does not model");
+/// Every step modelled, but the value is no single reduction or prefix.
+pub(crate) const NO_SHAPE: &str = unfollowed!("a value that is no reduction or prefix");
 
 /// Every whole-wave section of `block`, by start index.
 pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
@@ -162,8 +187,8 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         let Some(end) = end else {
             break;
         };
-        let shapes = simulate(&insts[i + 1..end], wave, saved);
-        out.insert(i, Section { end, shapes });
+        let (shapes, why) = simulate(&insts[i + 1..end], wave, saved);
+        out.insert(i, Section { end, shapes, why });
         i = end + 1;
     }
     out
@@ -312,7 +337,12 @@ fn half(op: Op, a: Sym, b: Option<Sym>, old: Sym) -> Sym {
     }
 }
 
-fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
+fn simulate(
+    insts: &[Inst],
+    wave: u32,
+    saved: Value,
+) -> (HashMap<Value, Shape>, Option<&'static str>) {
+    let mut why = None;
     let all = if wave == 64 {
         u64::MAX
     } else {
@@ -333,7 +363,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 .then(|| constant(inst))
                 .flatten();
             let Some(k) = lo else {
-                return shapes(vec, uni, wave);
+                return (shapes(vec, uni, wave), why.or(Some(EXEC_WRITE)));
             };
             exec = (if name == "s_mov_b64" {
                 k
@@ -348,17 +378,27 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 .then(|| constant(inst))
                 .flatten()
             else {
-                return shapes(vec, uni, wave);
+                return (shapes(vec, uni, wave), why.or(Some(EXEC_WRITE)));
             };
             exec = ((exec & 0xFFFF_FFFF) | ((k & 0xFFFF_FFFF) << 32)) & all;
             continue;
         }
         if let Fields::Sop { src, .. } = &inst.fields {
+            // A reduction can load its inactive-lane identity into an SGPR.
+            if name == "s_mov_b32"
+                && let Some(k) = constant(inst)
+                && let [(Reg::S(_), dst)] = inst.writes.as_slice()
+            {
+                uni.insert(*dst, Sym::K(k as u32));
+                continue;
+            }
             if name.starts_with("s_and_b")
                 && src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if inst.read(Reg::S(code)).is_some_and(|v| masked.contains(&v))))
                 && let Some(&(_, w)) = inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))
             {
                 masked.push(w);
+            } else {
+                why.get_or_insert(SCALAR);
             }
             for &(_, w) in &inst.writes {
                 uni.entry(w).or_insert(Sym::Unknown);
@@ -366,6 +406,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             continue;
         }
         let Fields::Valu(v) = &inst.fields else {
+            why.get_or_insert(NOT_VALU);
             for &(_, w) in &inst.writes {
                 vec.insert(w, vec![Sym::Unknown; wave as usize]);
             }
@@ -407,14 +448,16 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             };
             let x = lanes(src, &vec, &uni);
             if let Some(w) = inst.write(Reg::S(code)) {
-                let s = l
-                    .and_then(|l| x.get(l as usize).copied())
-                    .unwrap_or(Sym::Unknown);
-                uni.insert(w, s);
+                let s = l.and_then(|l| x.get(l as usize).copied());
+                if s.is_none() {
+                    why.get_or_insert(READLANE);
+                }
+                uni.insert(w, s.unwrap_or(Sym::Unknown));
             }
             continue;
         }
         let Some(Operand::Vector { reg: dreg, .. }) = v.dst else {
+            why.get_or_insert(VALU_SGPR);
             for &(_, w) in &inst.writes {
                 uni.insert(w, Sym::Unknown);
             }
@@ -437,6 +480,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
         let fetched: Option<Vec<Sym>> = match (v.dpp, &src0) {
             (Some(d), Some(s)) => {
                 if exec != all {
+                    why.get_or_insert(DPP_LANES_OFF);
                     vec.insert(dst, vec![Sym::Unknown; wave as usize]);
                     continue;
                 }
@@ -453,6 +497,9 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                         _ => ok = false,
                     }
                 }
+                if !ok {
+                    why.get_or_insert(DPP);
+                }
                 ok.then_some(f)
             }
             (None, Some(s)) => Some(s.clone()),
@@ -460,7 +507,10 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
         };
         let src = |k: usize| v.src.get(k).map(|o| lanes(o, &vec, &uni));
         let result: Vec<Sym> = match (name, fetched) {
-            _ if modifiers => vec![Sym::Unknown; wave as usize],
+            _ if modifiers => {
+                why.get_or_insert(MODIFIERS);
+                vec![Sym::Unknown; wave as usize]
+            }
             ("v_mov_b32", Some(a)) => a,
             ("v_bfrev_b32", Some(a)) => a
                 .into_iter()
@@ -511,7 +561,10 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                             })
                             .collect()
                     }
-                    _ => vec![Sym::Unknown; wave as usize],
+                    _ => {
+                        why.get_or_insert(PERMLANE);
+                        vec![Sym::Unknown; wave as usize]
+                    }
                 }
             }
             ("v_sub_nc_u32", Some(a)) => {
@@ -562,9 +615,15 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 (Some(op), Some(b)) => (0..wave as usize)
                     .map(|l| combine(op, a[l], b[l]))
                     .collect(),
-                _ => vec![Sym::Unknown; wave as usize],
+                _ => {
+                    why.get_or_insert(VALU);
+                    vec![Sym::Unknown; wave as usize]
+                }
             },
-            _ => vec![Sym::Unknown; wave as usize],
+            _ => {
+                why.get_or_insert(VALU);
+                vec![Sym::Unknown; wave as usize]
+            }
         };
         let merged = (0..wave as usize)
             .map(|l| {
@@ -577,7 +636,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             .collect();
         vec.insert(dst, merged);
     }
-    shapes(vec, uni, wave)
+    (shapes(vec, uni, wave), why)
 }
 
 fn constant(inst: &Inst) -> Option<u64> {

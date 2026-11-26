@@ -16,18 +16,63 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub start: u64,
     pub count: usize,
     /// View pairs of the pool-offset contract ([`super::addr`]) written into the heap's reserved
-    /// entries so far.
-    pub pairs: std::cell::Cell<usize>,
-    /// The page table of this heap (its view indices are the heap's own), kept current in place.
-    pub table: std::cell::RefCell<Option<super::addr::Table<B>>>,
+    /// entries so far, and the pairs' epoch they were written in.
+    pub pairs: std::cell::Cell<(u64, usize)>,
+    /// The page table built for this heap (its view indices are the heap's own) and the pool-table
+    /// generation it is current for.
+    pub table: std::cell::RefCell<Option<(u64, Rc<super::addr::Pages<B>>)>>,
     /// The title record (tag, view index, generation) each entry was last mirrored from.
     pub mirrored: std::cell::RefCell<std::collections::HashMap<usize, [u8; 12]>>,
-    /// The view-stride table translated shaders read as root SRV
-    /// `victory_shader::emit::VIEW_STRIDES`: a dword per entry up to `HEAP_VIEWS` (the element
-    /// size of the buffer view there, with the integer-format bits of a typed one; 0 for no
-    /// buffer view, where those shaders read the null view at `NULL_BUFFER_VIEW`). Resource heaps
-    /// with room for the null views at the end of `HEAP_VIEWS` only.
-    pub strides: Option<Rc<super::addr::Pages<B>>>,
+    pub images: std::cell::RefCell<Shown>,
+}
+
+/// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
+/// may be stale: an entry counts only while `of` still names the texture).
+#[derive(Default)]
+pub struct Shown {
+    of: std::collections::HashMap<usize, usize>,
+    entries: std::collections::HashMap<usize, Vec<usize>>,
+    /// The entries cleared when a texture was released, by its object's address.
+    gone: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl<B: GraphicsBackend> NativeHeap<B> {
+    /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
+    pub fn shows(&self, index: usize, resource: Option<usize>) {
+        let Shown { of, entries, .. } = &mut *self.images.borrow_mut();
+        match resource {
+            Some(r) => {
+                if of.insert(index, r) != Some(r) {
+                    entries.entry(r).or_default().push(index);
+                }
+            }
+            None => {
+                of.remove(&index);
+            }
+        }
+    }
+
+    /// The entries that show title texture `resource`, which they stop showing.
+    pub fn take_entries(&self, resource: usize) -> Vec<usize> {
+        let Shown { of, entries, gone } = &mut *self.images.borrow_mut();
+        let mut listed = entries.remove(&resource).unwrap_or_default();
+        listed.retain(|i| of.get(i) == Some(&resource));
+        listed.sort_unstable();
+        listed.dedup();
+        listed.iter().for_each(|i| {
+            of.remove(i);
+        });
+        if !listed.is_empty() {
+            gone.insert(resource, listed.clone());
+        }
+        listed
+    }
+
+    /// The entries [`Self::take_entries`] took when the texture last at `resource` was released,
+    /// once: the title has made a texture at that address again.
+    pub fn take_gone(&self, resource: usize) -> Vec<usize> {
+        self.images.borrow_mut().gone.remove(&resource).unwrap_or_default()
+    }
 }
 
 /// How a translated title shader's arguments are laid out (`victory_shader::emit::HostShader`):
@@ -142,8 +187,6 @@ pub struct ComputePso<B: GraphicsBackend> {
     pub pso: B::Pipeline,
     pub threads: [usize; 3],
     pub binding: Option<Binding>,
-    /// The title shader's name ("compute <hash>"), for error reports.
-    pub name: String,
 }
 
 /// One root parameter as the title set it.
@@ -206,8 +249,13 @@ pub enum Cmd<B: GraphicsBackend> {
         root: Vec<Option<Root<B>>>,
         heaps: Heaps<B>,
         groups: [usize; 3],
-        /// `ExecuteIndirect`: the title address of the group counts (`groups` unused).
+        /// The thread counts of a dispatch that gives them (`DispatchX` with thread dimensions),
+        /// for the pipeline's lanes to start EXEC by; `u32::MAX` for any other dispatch.
+        threads: [u32; 3],
+        /// `ExecuteIndirect`: the title address of the group counts, read on the GPU.
         indirect: Option<u64>,
+        /// `ExecuteIndirect` with a count buffer: its title address and this record's index.
+        count: Option<(u64, u32)>,
     },
     Copy {
         dst: u64,
@@ -234,6 +282,11 @@ pub enum Cmd<B: GraphicsBackend> {
         index: Option<(u64, bool)>,
         state: DrawState,
         call: DrawCall,
+        /// `ExecuteIndirect`: the title address of the argument record, read on the GPU (`call`
+        /// gives only its kind).
+        indirect: Option<u64>,
+        /// `ExecuteIndirect` with a count buffer: its title address and this record's index.
+        count: Option<(u64, u32)>,
     },
 }
 
@@ -245,13 +298,17 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 root,
                 heaps,
                 groups,
+                threads,
                 indirect,
+                count,
             } => Cmd::Dispatch {
                 pso: pso.clone(),
                 root: root.clone(),
                 heaps: heaps.clone(),
                 groups: *groups,
+                threads: *threads,
                 indirect: *indirect,
+                count: *count,
             },
             Cmd::Copy { dst, src, len } => Cmd::Copy {
                 dst: *dst,
@@ -278,6 +335,8 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 index,
                 state,
                 call,
+                indirect,
+                count,
             } => Cmd::Draw {
                 pso: pso.clone(),
                 binding: binding.clone(),
@@ -289,6 +348,8 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 index: *index,
                 state: *state,
                 call: *call,
+                indirect: *indirect,
+                count: *count,
             },
         }
     }
@@ -344,6 +405,12 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
 }
 
 impl<B: GraphicsBackend> NativeList<B> {
+    /// The graphics root parameters and binding the next draw takes (for traces).
+    #[cfg(target_os = "macos")]
+    pub(super) fn graphics_args(&self) -> (&[Option<Root<B>>], Option<&Binding>) {
+        (&self.state.graphics_root, self.state.graphics_binding.as_deref())
+    }
+
     /// `Reset`: forget everything recorded and set.
     pub fn reset(&mut self) {
         *self = NativeList::default();
@@ -465,6 +532,42 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// `Dispatch`. Needs the compute pipeline set.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) -> Result<(), String> {
+        self.dispatch_from([x as usize, y as usize, z as usize], [u32::MAX; 3], None, None)
+    }
+
+    /// `DispatchX` with thread counts, of a pipeline translated for them
+    /// (`victory_shader::emit::Options::thread_counts`): whole groups, rounded up, whose threads
+    /// past the counts start with EXEC off.
+    pub fn dispatch_threads(&mut self, threads: [u32; 3]) -> Result<(), String> {
+        let per = self.state.compute.as_ref().ok_or("dispatch without a compute pipeline")?.threads;
+        let groups = std::array::from_fn(|d| (threads[d] as usize).div_ceil(per[d]));
+        self.dispatch_from(groups, threads, None, None)
+    }
+
+    /// One dispatch of `ExecuteIndirect`: its group counts are the three words at title address
+    /// `record`, read on the GPU.
+    pub fn dispatch_indirect(&mut self, record: u64) -> Result<(), String> {
+        self.dispatch_from([0; 3], [u32::MAX; 3], Some(record), None)
+    }
+
+    /// Record `index` of an `ExecuteIndirect` of dispatches with a count buffer at title address
+    /// `count`: it runs only if `index` is below the count, read on the GPU when it runs.
+    pub fn dispatch_indirect_counted(
+        &mut self,
+        record: u64,
+        count: u64,
+        index: u32,
+    ) -> Result<(), String> {
+        self.dispatch_from([0; 3], [u32::MAX; 3], Some(record), Some((count, index)))
+    }
+
+    fn dispatch_from(
+        &mut self,
+        groups: [usize; 3],
+        threads: [u32; 3],
+        indirect: Option<u64>,
+        count: Option<(u64, u32)>,
+    ) -> Result<(), String> {
         let pso = self
             .state
             .compute
@@ -474,26 +577,10 @@ impl<B: GraphicsBackend> NativeList<B> {
             pso,
             root: self.state.compute_root.clone(),
             heaps: self.state.heaps.clone(),
-            groups: [x as usize, y as usize, z as usize],
-            indirect: None,
-        });
-        Ok(())
-    }
-
-    /// A dispatch of `ExecuteIndirect`: the group counts are the three `u32`s at title address
-    /// `arguments`, read on the GPU when the work runs. Needs the compute pipeline set.
-    pub fn dispatch_indirect(&mut self, arguments: u64) -> Result<(), String> {
-        let pso = self
-            .state
-            .compute
-            .clone()
-            .ok_or("indirect dispatch without a compute pipeline")?;
-        self.cmds.push(Cmd::Dispatch {
-            pso,
-            root: self.state.compute_root.clone(),
-            heaps: self.state.heaps.clone(),
-            groups: [0; 3],
-            indirect: Some(arguments),
+            groups,
+            threads,
+            indirect,
+            count,
         });
         Ok(())
     }
@@ -586,6 +673,63 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     fn draw_call(&mut self, call: DrawCall) -> Result<(), String> {
+        self.draw_from(call, None, None)
+    }
+
+    /// One draw of `ExecuteIndirect`: its counts are the record at title address `record`
+    /// (`D3D12_DRAW_INDEXED_ARGUMENTS` when `indexed`, else `D3D12_DRAW_ARGUMENTS`), read on the GPU.
+    pub fn draw_indirect(&mut self, record: u64, indexed: bool) -> Result<(), String> {
+        self.draw_indirect_from(record, indexed, None)
+    }
+
+    /// Record `index` of an `ExecuteIndirect` of draws with a count buffer at title address
+    /// `count`: it draws only if `index` is below the count, read on the GPU when it runs.
+    pub fn draw_indirect_counted(
+        &mut self,
+        record: u64,
+        indexed: bool,
+        count: u64,
+        index: u32,
+    ) -> Result<(), String> {
+        self.draw_indirect_from(record, indexed, Some((count, index)))
+    }
+
+    fn draw_indirect_from(
+        &mut self,
+        record: u64,
+        indexed: bool,
+        count: Option<(u64, u32)>,
+    ) -> Result<(), String> {
+        let call = if indexed {
+            DrawCall::Indexed {
+                index_count: 0,
+                instance_count: 0,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+                wide: self
+                    .state
+                    .index
+                    .ok_or("indexed draw without an index buffer")?
+                    .1,
+            }
+        } else {
+            DrawCall::Arrays {
+                vertex_count: 0,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            }
+        };
+        self.draw_from(call, Some(record), count)
+    }
+
+    fn draw_from(
+        &mut self,
+        call: DrawCall,
+        indirect: Option<u64>,
+        count: Option<(u64, u32)>,
+    ) -> Result<(), String> {
         let (pso, topology) = self
             .state
             .graphics
@@ -602,6 +746,8 @@ impl<B: GraphicsBackend> NativeList<B> {
             index: self.state.index,
             state: self.state.draw,
             call,
+            indirect,
+            count,
         });
         Ok(())
     }
@@ -619,6 +765,17 @@ impl<B: GraphicsBackend> NativeList<B> {
             first_vertex,
             first_instance,
         })
+    }
+
+    /// `DispatchMesh` of a mesh pipeline.
+    pub fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) -> Result<(), String> {
+        self.draw_call(DrawCall::Mesh { groups: [x, y, z] })
+    }
+
+    /// One `DispatchMesh` of `ExecuteIndirect`: its group counts are the record at title address
+    /// `record`, read on the GPU; with `count`, only if the record's index is below the count.
+    pub fn dispatch_mesh_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
+        self.draw_from(DrawCall::Mesh { groups: [0; 3] }, Some(record), count)
     }
 
     pub fn draw_indexed_instanced(

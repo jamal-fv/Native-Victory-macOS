@@ -8,7 +8,7 @@
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, decode};
 use super::list::{Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, Targets};
-use super::memory::{CrashAddresses, PoolTable};
+use super::memory::PoolTable;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -28,69 +28,68 @@ pub struct NativeHost<B: GraphicsBackend> {
     memory: Arc<PoolTable>,
     /// A buffer over each pool, made the first time the GPU needs it.
     buffers: RefCell<HashMap<usize, Rc<B::Buffer>>>,
+    /// The pool table's mappings as [`Self::mapping_list`] last read them, and their generation.
+    maps: RefCell<Option<(u64, Rc<[Mapping]>)>>,
+    /// Pools released whose buffers went, not yet taken by [`Self::released_pools`].
+    released: RefCell<Vec<usize>>,
     resources: RefCell<HashMap<usize, Res<B>>>,
     heaps: RefCell<Vec<Rc<NativeHeap<B>>>>,
     contract: RefCell<Contract<B>>,
-    crash_addresses: Arc<CrashAddresses>,
-    /// Descriptor slots whose buffer view named memory no pool held when the title wrote it
-    /// (views made before the title maps their pages): tried again when pools change.
-    unmapped: RefCell<std::collections::BTreeSet<u64>>,
-    /// The pool generation `unmapped` was last tried at.
-    unmapped_tried: std::cell::Cell<u64>,
     /// Draws and dispatches dropped because they read a root parameter the title never set.
     unset_roots: std::cell::Cell<u64>,
     /// Draws and clears dropped because none of their targets has a host texture.
     no_targets: std::cell::Cell<u64>,
+    /// Commands dropped because they name title memory outside every mapped pool.
+    unmapped: std::cell::Cell<u64>,
+    /// Heap entries cleared because the texture they showed was released.
+    cleared: std::cell::Cell<u64>,
+    /// Commands dropped because the host could not prepare them for another reason.
+    failed: std::cell::Cell<u64>,
     /// Passes handed to the backend.
     passes: std::cell::Cell<u64>,
+    /// With texture copy-back on: the keys dispatches had bound for unordered access, not yet
+    /// taken by [`Self::take_written`].
+    written: RefCell<Option<std::collections::HashSet<usize>>>,
+}
+
+/// Warns that a dropped command was a fill: a bottom-of-pipe value write, which another queue's
+/// list (or this queue's next segment) may wait for with no other way to go on.
+fn lost_fill<B: GraphicsBackend>(c: &Cmd<B>, why: &str) {
+    // Once per page: a title writes the same unmapped words every frame.
+    static PAGES: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if let Cmd::Fill { dst, len, value } = c {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if pages.len() < 50 && pages.insert(dst >> 12) {
+            tracing::warn!("native host drops a value write: byte {value:#x} x{len} at {dst:#x}: {why}");
+        }
+    }
 }
 
 /// How the error of a root parameter read with nothing set in it ends ([`NativeHost::execute`]
 /// drops that draw or dispatch alone).
 const NEVER_SET: &str = "was never set";
 
+/// How the error of title memory outside every mapped pool ends ([`NativeHost::execute`] drops
+/// that command alone).
+const NOT_MAPPED: &str = "is not in a mapped pool";
+
 /// The host's side of the pool-offset contract ([`super::addr`]).
 struct Contract<B: GraphicsBackend> {
     pairs: Pairs,
-    /// Tables replaced by one built whole (the changes they lacked were no longer kept), for the
-    /// work that may still read them.
-    // shortcut: kept for good; that happens only to a table that fell a whole journal behind.
-    retired: Vec<addr::Table<B>>,
     /// The memory the null view (pair 0) has, with size 0.
     null: Option<Rc<Pages<B>>>,
     /// A resource heap of the host's own, for shaders that need the pairs and the title bound none.
     heap: Option<Rc<NativeHeap<B>>>,
-    /// What the page tables did, for the log ([`NativeHost::log_tables`]).
-    stats: TableStats,
-    /// Tables built whole and brought up to date in place, for the life of the host.
-    builds: u64,
-    updates: u64,
 }
 
 impl<B: GraphicsBackend> Default for Contract<B> {
     fn default() -> Self {
         Contract {
             pairs: Pairs::default(),
-            retired: Vec::new(),
             null: None,
             heap: None,
-            stats: TableStats::default(),
-            builds: 0,
-            updates: 0,
         }
     }
-}
-
-/// Page-table work since the last log line.
-#[derive(Default)]
-struct TableStats {
-    /// Tables brought up to date in place, and the pages they rewrote.
-    updates: u64,
-    pages: u64,
-    /// Tables built whole, and how many of those because the changes they needed were dropped.
-    builds: u64,
-    lost: u64,
-    logged: Option<std::time::Instant>,
 }
 
 /// What one command resolved to: title addresses are made into buffers here, kept alive until the
@@ -103,8 +102,10 @@ struct Prep<B: GraphicsBackend> {
     vertex: Vec<(Rc<B::Buffer>, *const u8)>,
     index: Option<(Rc<B::Buffer>, *const u8)>,
     blit: Vec<(Rc<B::Buffer>, *const u8)>,
-    /// An indirect dispatch's group counts.
+    /// The `ExecuteIndirect` argument record.
     indirect: Option<(Rc<B::Buffer>, *const u8)>,
+    /// Its count buffer word and the record's index.
+    count: Option<(Rc<B::Buffer>, *const u8, u32)>,
     /// The resource heap the work needs in place of the one the title bound (none bound).
     heap: Option<Rc<NativeHeap<B>>>,
 }
@@ -141,51 +142,21 @@ impl<B: GraphicsBackend> NativeHost<B> {
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
         NativeHost {
             backend,
-            crash_addresses: Arc::new(CrashAddresses::new(memory.clone())),
             memory,
             buffers: RefCell::default(),
+            released: RefCell::default(),
+            maps: RefCell::default(),
             resources: RefCell::default(),
             heaps: RefCell::default(),
             contract: RefCell::default(),
-            unmapped: RefCell::default(),
-            unmapped_tried: std::cell::Cell::new(0),
             unset_roots: std::cell::Cell::new(0),
             no_targets: std::cell::Cell::new(0),
+            unmapped: std::cell::Cell::new(0),
+            cleared: std::cell::Cell::new(0),
+            failed: std::cell::Cell::new(0),
             passes: std::cell::Cell::new(0),
+            written: Default::default(),
         }
-    }
-
-    /// Makes the views that named unmapped memory again once pools have changed (the title maps
-    /// a view's pages after writing it): until then their entries name nothing.
-    fn retry_unmapped(&self) {
-        let generation = self.memory.generation();
-        if generation == self.unmapped_tried.get() || self.unmapped.borrow().is_empty() {
-            return;
-        }
-        self.unmapped_tried.set(generation);
-        let handles: Vec<u64> = self.unmapped.borrow().iter().copied().collect();
-        let mut made = 0usize;
-        for h in handles {
-            if matches!(self.mirror(h), Ok(true)) {
-                made += 1;
-            }
-        }
-        if made > 0 {
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
-                tracing::info!(made, left = self.unmapped.borrow().len(), "views of memory mapped since were made");
-            }
-        }
-    }
-
-    /// For crash reports: whether a pool holds `at`, and the buffer views over it.
-    pub fn describe(&self, at: u64) -> String {
-        self.crash_addresses.describe(at)
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn crash_addresses(&self) -> Arc<CrashAddresses> {
-        self.crash_addresses.clone()
     }
 
     /// Draws and clears dropped so far because none of their targets has a host texture.
@@ -196,6 +167,17 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// Draws and dispatches dropped so far because they read a root parameter never set.
     pub fn unset_roots(&self) -> u64 {
         self.unset_roots.get()
+    }
+
+    /// Commands dropped so far because they name title memory outside every mapped pool.
+    pub fn unmapped(&self) -> u64 {
+        self.unmapped.get()
+    }
+
+    /// Commands dropped so far because the host could not prepare them (not an unset root
+    /// parameter, not unmapped memory).
+    pub fn failed(&self) -> u64 {
+        self.failed.get()
     }
 
     /// Passes handed to the backend so far (compute, render and blit; a clear is a render pass).
@@ -210,16 +192,34 @@ impl<B: GraphicsBackend> NativeHost<B> {
 
     /// The buffer and pool-mapping address of `[addr, addr + len)` of title memory.
     pub fn resolve(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), String> {
-        let mut buffers = self.buffers.borrow_mut();
-        for gone in self.memory.take_released() {
-            buffers.remove(&gone);
-        }
+        self.forget_released();
         let (pool, ptr) = self
             .memory
             .resolve(addr, len)
-            .ok_or_else(|| format!("title address {addr:#x}+{len:#x} is not in a mapped pool"))?;
-        drop(buffers);
+            .ok_or_else(|| format!("title address {addr:#x}+{len:#x} {NOT_MAPPED}"))?;
         Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr))
+    }
+
+    /// Drops what the host keeps of pools released since the last call: their buffers, and their
+    /// view pairs (free for other pools from now on). [`Self::released_pools`] lists them.
+    fn forget_released(&self) {
+        let gone = self.memory.take_released();
+        if gone.is_empty() {
+            return;
+        }
+        let mut buffers = self.buffers.borrow_mut();
+        let mut c = self.contract.borrow_mut();
+        for &id in &gone {
+            buffers.remove(&id);
+            c.pairs.release(id);
+        }
+        self.released.borrow_mut().extend(gone);
+    }
+
+    /// Pools released since the last call (for what the title side keeps of them).
+    pub(crate) fn released_pools(&self) -> Vec<usize> {
+        self.forget_released();
+        std::mem::take(&mut self.released.borrow_mut())
     }
 
     /// The buffer over pool `id`, made the first time the GPU needs it.
@@ -242,7 +242,6 @@ impl<B: GraphicsBackend> NativeHost<B> {
             pso: self.backend.create_compute_pipeline(dxil)?,
             threads,
             binding: None,
-            name: String::new(),
         }))
     }
 
@@ -268,6 +267,13 @@ impl<B: GraphicsBackend> NativeHost<B> {
         self.resources
             .borrow_mut()
             .insert(key, Res::Texture(texture.clone()));
+        // The entries cleared when the texture last at this address was released are checked
+        // again: the record the title writes for the new one may equal the old one's.
+        for heap in self.heaps.borrow().iter() {
+            for index in heap.take_gone(key) {
+                heap.mirrored.borrow_mut().remove(&index);
+            }
+        }
     }
 
     /// A shader-visible heap over the title's descriptor memory at `start` (zeroed memory the title
@@ -291,34 +297,32 @@ impl<B: GraphicsBackend> NativeHost<B> {
         } else {
             count
         };
-        // Shaders that take buffer views at indices they compute read the view-stride table and,
-        // where it holds 0, the null views at the end of `HEAP_VIEWS` (`victory_shader::emit`,
-        // "Buffer views at computed heap indices"): the heap reaches that far when they fit
-        // past the title's entries and the contract's.
-        let views = victory_shader::emit::HEAP_VIEWS as usize;
-        let strided = kind == HeapKind::Resource && entries + 2 <= views;
-        let entries = if strided { views } else { entries };
-        let backend_heap = self.backend.create_heap(kind, entries)?;
-        let strides = if strided {
-            for i in [views - 2, views - 1] {
-                self.backend.clear_entry(&backend_heap, i);
-            }
-            Some(Rc::new(addr::Pages::new(&self.backend, views * 4)?))
-        } else {
-            None
-        };
         let heap = Rc::new(NativeHeap {
-            heap: backend_heap,
+            heap: self.backend.create_heap(kind, entries)?,
             kind,
             start,
             count,
             pairs: Default::default(),
             table: Default::default(),
             mirrored: Default::default(),
-            strides,
+            images: Default::default(),
         });
         self.heaps.borrow_mut().push(heap.clone());
         Ok(heap)
+    }
+
+    /// Each heap's descriptor records, `[start, end)` in the title's memory (its own view, which
+    /// the device's view calls and the title's stores write).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn heap_ranges(&self) -> Vec<(usize, usize)> {
+        self.heaps
+            .borrow()
+            .iter()
+            .map(|h| {
+                let end = h.start + h.count as u64 * Self::step(h.kind);
+                (h.start as usize, end as usize)
+            })
+            .collect()
     }
 
     /// The heap `handle` (a descriptor's address, a root table's) lies in, and the entry's index.
@@ -332,12 +336,36 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// The title released the heap whose descriptors start at `start`.
     pub fn drop_heap(&self, start: u64) {
         self.heaps.borrow_mut().retain(|h| h.start != start);
-        self.crash_addresses.remove_heap(start);
     }
 
     /// The title released resource object `key`: later views naming it decode to nothing.
     pub fn forget_resource(&self, key: usize) {
         self.resources.borrow_mut().remove(&key);
+    }
+
+    /// The title released texture `key` for good (its object's last reference, or the pool it was
+    /// placed in): besides [`Self::forget_resource`], the heap entries that show it are cleared.
+    /// Left as they were, they kept the host texture alive and resident until the title happened
+    /// to write another view there, so the memory the GPU holds wired grew with play time.
+    /// A cleared entry is written again when the title writes another record there, or makes a
+    /// texture at this address again ([`Self::register_texture`]). Its old record is not: it may
+    /// name the next object at this address, of a format the view cannot be made over.
+    pub fn release_resource(&self, key: usize) {
+        let texture = matches!(self.resources.borrow_mut().remove(&key), Some(Res::Texture(_)));
+        if !texture {
+            return;
+        }
+        for heap in self.heaps.borrow().iter() {
+            for index in heap.take_entries(key) {
+                self.backend.clear_entry(&heap.heap, index);
+                self.cleared.set(self.cleared.get() + 1);
+            }
+        }
+    }
+
+    /// Heap entries cleared so far because the texture they showed was released.
+    pub fn cleared(&self) -> u64 {
+        self.cleared.get()
     }
 
     /// Whether resource object `key` is registered (as a buffer or a texture).
@@ -350,8 +378,13 @@ impl<B: GraphicsBackend> NativeHost<B> {
     }
 
     /// The title wrote a view at descriptor `handle` (the call `descriptor::mirror` makes on
-    /// D3D12): decode its record and write the backend's entry. Stale or unsupported views leave
-    /// the entry as it was; returns whether an entry was written.
+    /// D3D12): decode its record and write the backend's entry; returns whether an entry was
+    /// written. A buffer view of memory in no pool gets the null view (no bytes) and the error:
+    /// left as it was, the entry would still show the buffer an earlier view named there, which
+    /// the title may have given to something else since, and the shader would read and write it.
+    /// The entry is not marked mirrored, so the real view is written once the memory is mapped.
+    /// Undecodable records and image or sampler views the host cannot make still leave the entry
+    /// as it was: a buffer in a texture or sampler entry is not something to hand the GPU.
     pub fn mirror(&self, handle: u64) -> Result<bool, String> {
         let found = self.heaps.borrow().iter().find_map(|h| {
             let at = handle.checked_sub(h.start)?;
@@ -362,10 +395,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
             return Ok(false);
         };
         let Some(view) = crate::descriptor::view(handle) else {
-            set_stride(&heap, index, 0);
             return Ok(false);
         };
-        set_stride(&heap, index, stride_word(&view));
         let resources = self.resources.borrow();
         let buffer_of = |r: usize| match resources.get(&r) {
             Some(Res::Buffer(a, n)) => Some((*a, *n)),
@@ -375,31 +406,30 @@ impl<B: GraphicsBackend> NativeHost<B> {
             return Ok(false);
         };
         match decoded {
-            Decoded::Buffer { addr, size } => match self.resolve(addr, u64::from(size)) {
-                Ok((buf, ptr)) => {
-                    self.backend.write_buffer(&heap.heap, index, &buf, ptr, size);
-                    self.crash_addresses.set_buffer_view(heap.start, index, addr, u64::from(size));
-                    self.unmapped.borrow_mut().remove(&handle);
-                }
-                Err(e) => {
-                    // Shaders taking it at a computed index read the null view instead.
-                    set_stride(&heap, index, 0);
-                    self.unmapped.borrow_mut().insert(handle);
-                    // Left as it was, the entry would still name the memory its last view
-                    // named, which the title may have handed to something else since: the
-                    // GPU's writes through it land there (title data overwritten).
-                    self.backend.clear_entry(&heap.heap, index);
-                    self.crash_addresses.remove_buffer_view(heap.start, index);
-                    heap.mirrored.borrow_mut().insert(index, record_at(handle));
-                    return Err(e);
-                }
-            },
+            Decoded::Buffer { addr, size } => {
+                let (buf, ptr) = match self.resolve(addr, u64::from(size)) {
+                    Ok(found) => found,
+                    Err(e) => {
+                        let null = self.null_view()?;
+                        self.backend.write_buffer(
+                            &heap.heap,
+                            index,
+                            &null.buf,
+                            null.ptr().cast_const(),
+                            0,
+                        );
+                        return Err(e);
+                    }
+                };
+                self.backend
+                    .write_buffer(&heap.heap, index, &buf, ptr, size);
+                heap.shows(index, None);
+            }
             Decoded::Image {
                 resource,
                 mips,
                 format,
             } => {
-                self.unmapped.borrow_mut().remove(&handle);
                 let Some(Res::Texture(tex)) = resources.get(&resource) else {
                     return Ok(false);
                 };
@@ -410,18 +440,21 @@ impl<B: GraphicsBackend> NativeHost<B> {
                             &ViewDesc {
                                 format,
                                 mips: (first as usize, count as usize),
-                                slices: (0, 1),
+                                // Every slice of an array (the backend cuts it to what is there):
+                                // one slice showed an array view's first alone.
+                                slices: (0, usize::MAX),
                             },
                         )?;
                         self.backend.write_texture(&heap.heap, index, &v, 0.0);
                     }
                     _ => self.backend.write_texture(&heap.heap, index, tex, 0.0),
                 }
-                self.crash_addresses.remove_buffer_view(heap.start, index);
+                heap.shows(index, Some(resource));
             }
             Decoded::Sampler { desc, lod_bias } => {
                 let s = self.backend.create_sampler(&desc)?;
                 self.backend.write_sampler(&heap.heap, index, &s, lod_bias);
+                heap.shows(index, None);
             }
         }
         heap.mirrored.borrow_mut().insert(index, record_at(handle));
@@ -432,6 +465,49 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// metadata for that table (or declares fewer entries).
     const TABLE_CHECK: usize = 16;
 
+    /// Turns the collection of GPU-written texture keys on or off.
+    pub(super) fn collect_written(&self, on: bool) {
+        *self.written.borrow_mut() = on.then(Default::default);
+    }
+
+    pub(super) fn collecting_written(&self) -> bool {
+        self.written.borrow().is_some()
+    }
+
+    /// The keys collected since the last call.
+    pub(super) fn take_written(&self) -> Vec<usize> {
+        self.written.borrow_mut().as_mut().map_or_else(Vec::new, |w| w.drain().collect())
+    }
+
+    /// Notes the textures the tables `root` binds hold unordered access views of: what a dispatch
+    /// may write. More than it does write (the shader may not use every entry).
+    ///
+    /// shortcut: a shader that indexes the descriptor heap itself, and pixel shader writes, are
+    /// not seen; add them when a title texture needs it.
+    fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        let mut written = self.written.borrow_mut();
+        let Some(written) = written.as_mut() else { return };
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(h, at)) = r else { continue };
+            if h.kind != HeapKind::Resource {
+                continue;
+            }
+            let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
+            for index in *at..end {
+                match crate::descriptor::view(h.start + index as u64 * Self::step(h.kind)) {
+                    Some(crate::descriptor::View::Unordered(r, ..)) => {
+                        written.insert(r);
+                    }
+                    Some(crate::descriptor::View::Placed(true, res, d)) if res[0] > 1 => {
+                        let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                        written.insert(super::textures::placed_key(address, &res));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// Mirrors again the entries of each table `root` binds whose title record changed since
     /// they were last mirrored. The title copies records into its shader-visible heaps with plain
     /// stores (the content draws' constant buffers, from frame ~700), which no device call reports,
@@ -440,12 +516,25 @@ impl<B: GraphicsBackend> NativeHost<B> {
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let check = table_check_count(slot, binding, Self::TABLE_CHECK);
-            for index in *at..(*at + check).min(h.count) {
-                let handle = h.start + index as u64 * Self::step(h.kind);
-                let record = record_at(handle);
+            let (mut checked, mut changed) = (0, 0);
+            let step = Self::step(h.kind) as usize;
+            let end = (*at + check).min(h.count);
+            // The whole span in one read (a system call each); entry by entry only if part of it
+            // cannot be read.
+            let mut span = vec![0u8; end.saturating_sub(*at) * step];
+            let whole = super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span);
+            for index in *at..end {
+                let handle = h.start + (index * step) as u64;
+                let record = if whole {
+                    span[(index - *at) * step..][..12].try_into().expect("12 bytes")
+                } else {
+                    record_at(handle)
+                };
+                checked += 1;
                 if h.mirrored.borrow().get(&index) == Some(&record) {
                     continue;
                 }
+                changed += 1;
                 // shortcut: views of resources the host has not realized yet are not made here
                 // (`glue::mirror` does that for device writes); such an entry stays as it was.
                 if let Err(e) = self.mirror(handle) {
@@ -454,18 +543,21 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 // Tried once per record, whatever the result.
                 h.mirrored.borrow_mut().insert(index, record);
             }
+            super::descriptor_trace::record(h.start, checked, changed);
         }
     }
 
     /// The arguments of a translated title shader: its user-data block, then its root views.
+    /// `threads`: the dispatch's thread counts, for a shader that reads them.
     fn translated_args(
         &self,
         root: &[Option<Root<B>>],
         b: &Binding,
         heap: Option<&Rc<NativeHeap<B>>>,
+        threads: [u32; 3],
         p: &mut Prep<B>,
     ) -> Result<(), String> {
-        use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
+        use victory_shader::emit::{DISPATCH_THREADS, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
         use victory_shader::RootType;
         let set = |slot: u8| {
             root.get(usize::from(slot))
@@ -476,6 +568,10 @@ impl<B: GraphicsBackend> NativeHost<B> {
         if b.dwords > 0 {
             let mut values = vec![0u32; b.dwords];
             for u in &b.user_data {
+                if u.slot == DISPATCH_THREADS {
+                    values[u.index as usize] = threads.get(u.dword as usize).copied().unwrap_or(u32::MAX);
+                    continue;
+                }
                 values[u.index as usize] = match (u.root, set(u.slot)?) {
                     (RootType::Constants, Root::Constants(c)) => {
                         c.get(u.dword as usize).copied().unwrap_or(0)
@@ -515,18 +611,6 @@ impl<B: GraphicsBackend> NativeHost<B> {
             args = args.constants(&values);
         }
         for &(slot, _) in &b.views {
-            if slot == victory_shader::emit::VIEW_STRIDES {
-                // The view-stride table of the resource heap the work indexes.
-                let h = p.heap.clone().or_else(|| heap.cloned());
-                let table = h
-                    .as_ref()
-                    .and_then(|h| h.strides.clone())
-                    .ok_or("a shader reads the view-stride table and its heap has none")?;
-                let gpu = self.backend.gpu_address(&table.buf, table.ptr().cast_const());
-                p.bufs.push(table.buf.clone());
-                args = args.address(gpu);
-                continue;
-            }
             let Root::View(a) = set(slot)? else {
                 return Err(format!("root parameter {slot} is not a root view"));
             };
@@ -539,9 +623,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
         Ok(())
     }
 
-    /// The page table of the pool-offset contract for `heap`, current for the pool table as it is
-    /// now: built whole the first time, then brought up to date in place, rewriting the pages whose
-    /// mappings changed since ([`addr::Table`]).
+    /// The page table of the pool-offset contract for `heap` and the pool table as it is now:
+    /// rebuilt, into a buffer of its own, when a pool or a mapping changed since it was made.
     fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
         if !addr::fits(heap.count) {
             return Err(format!(
@@ -549,127 +632,86 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 heap.count
             ));
         }
-        let mut slot = heap.table.borrow_mut();
+        if let Some((g, t)) = &*heap.table.borrow()
+            && *g == self.memory.generation()
+        {
+            return Ok(t.clone());
+        }
+        let (generation, maps) = self.mapping_list();
         let mut c = self.contract.borrow_mut();
-        let c = &mut *c;
-        if let Some(t) = slot.as_mut() {
-            if t.generation == self.memory.generation() {
-                return Ok(t.buffer().clone());
-            }
-            if let Some((generation, pages)) = self.memory.pages_since(t.generation) {
-                for &(page, target) in &pages {
-                    t.set(&self.backend, page, target, &mut c.pairs)?;
-                }
-                t.generation = generation;
-                c.stats.updates += 1;
-                c.stats.pages += pages.len() as u64;
-                c.updates += 1;
-                return Ok(t.buffer().clone());
-            }
-            c.stats.lost += 1;
-        }
-        let (generation, pages) = self.memory.pages();
-        let table = addr::Table::new(&self.backend, heap.count as u32, generation, &pages, &mut c.pairs)?;
-        c.stats.builds += 1;
-        c.builds += 1;
-        let buffer = table.buffer().clone();
-        if let Some(old) = slot.replace(table) {
-            c.retired.push(old);
-        }
-        Ok(buffer)
+        let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
+        let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
+        table.write(&words);
+        // The table it replaces stays with the submissions that read it ([`Pages`]).
+        *heap.table.borrow_mut() = Some((generation, table.clone()));
+        Ok(table)
     }
 
-    /// Page tables built whole and brought up to date in place so far.
-    pub fn page_table_work(&self) -> (u64, u64) {
-        let c = self.contract.borrow();
-        (c.builds, c.updates)
-    }
-
-    /// At most every five seconds, a line on what the page tables did since the last one.
-    fn log_tables(&self) {
+    /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the
+    /// contract only for the call.
+    fn null_view(&self) -> Result<Rc<Pages<B>>, String> {
         let mut c = self.contract.borrow_mut();
-        let c = &mut *c;
-        let s = &mut c.stats;
-        if s.logged.is_some_and(|t| t.elapsed().as_secs() < 5) || s.updates + s.builds == 0 {
-            return;
+        if c.null.is_none() {
+            c.null = Some(Rc::new(Pages::new(&self.backend, 1)?));
         }
-        let (mut blocks, mut grown, mut unpaired) = (0, 0, 0);
-        for h in self.heaps.borrow().iter().chain(c.heap.iter()) {
-            if let Some(t) = &*h.table.borrow() {
-                let (b, g) = t.size();
-                blocks += b;
-                grown += g;
-                unpaired += t.unpaired;
-            }
-        }
-        tracing::info!(
-            updates = s.updates,
-            pages = s.pages,
-            builds = s.builds,
-            lost = s.lost,
-            pairs = c.pairs.keys.len(),
-            unpaired,
-            blocks,
-            grown,
-            retired = c.retired.len(),
-            "page tables"
-        );
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        if unpaired > 0 {
-            WARNED.call_once(|| {
-                tracing::warn!(pairs = c.pairs.keys.len(), "page tables: no view pair was left for some pools; their pages read as null");
-            });
-        }
-        *s = TableStats {
-            logged: Some(std::time::Instant::now()),
-            ..TableStats::default()
-        };
+        Ok(c.null.clone().expect("made above"))
     }
 
     /// Writes the view pairs the table names into `heap`'s reserved entries (those it lacks).
     fn write_pairs(&self, heap: &NativeHeap<B>) -> Result<(), String> {
-        let mut c = self.contract.borrow_mut();
-        let have = heap.pairs.get();
+        let null = self.null_view()?;
+        let c = self.contract.borrow();
+        let (epoch, have) = heap.pairs.get();
+        let have = if epoch == c.pairs.epoch { have } else { 0 };
         let want = c.pairs.keys.len() + 1;
         for n in have..want {
             let index = addr::pair_index(heap.count as u32, n as u32) as usize;
-            let (buffer, ptr, size) = if n == 0 {
-                if c.null.is_none() {
-                    c.null = Some(Rc::new(Pages::new(&self.backend, 1)?));
+            // Pair 0, and a pair whose pool was released: the null view.
+            let (buffer, ptr, size) = match n.checked_sub(1).and_then(|k| c.pairs.keys[k]) {
+                None => (null.buf.clone(), null.ptr().cast_const(), 0),
+                Some(key) => {
+                    let buffer = self.pool_buffer(key.pool, key.base, key.len as usize)?;
+                    let (from, size) = Pairs::span(&key);
+                    (buffer, (key.base + from as usize) as *const u8, size)
                 }
-                let null = c.null.as_ref().expect("made above");
-                (null.buf.clone(), null.ptr().cast_const(), 0)
-            } else {
-                let key = c.pairs.keys[n - 1];
-                let buffer = self.pool_buffer(key.pool, key.base, key.len as usize)?;
-                let (from, size) = Pairs::span(&key);
-                (buffer, (key.base + from as usize) as *const u8, size)
             };
             // Both of the pair name the same bytes (the converter's descriptors are the same).
             for i in [index, index + 1] {
                 self.backend.write_buffer(&heap.heap, i, &buffer, ptr, size);
             }
         }
-        heap.pairs.set(want);
+        heap.pairs.set((c.pairs.epoch, want));
         Ok(())
     }
 
     /// The pair view and the offset in it of root view address `a` (see [`addr::root_view`]).
     fn root_view(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
-        let mapping = self.memory.resolve(a, 1).map(|(pool, address)| Mapping {
-            at: a,
-            len: 1,
-            pool: pool.id,
-            base: pool.base,
-            pool_len: pool.len as u64,
-            offset: (address as usize - pool.base) as u64,
-        });
-        addr::root_view(
-            mapping.as_slice(),
-            &mut self.contract.borrow_mut().pairs,
-            heap.count as u32,
-            a,
-        )
+        let (_, maps) = self.mapping_list();
+        addr::root_view(&maps, &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
+    }
+
+    /// The pool table as the page table builder reads it, and its generation: made again only
+    /// when the pool table changed.
+    fn mapping_list(&self) -> (u64, Rc<[Mapping]>) {
+        if let Some((g, maps)) = &*self.maps.borrow()
+            && *g == self.memory.generation()
+        {
+            return (*g, maps.clone());
+        }
+        let (generation, mappings) = self.memory.mappings();
+        let maps: Rc<[Mapping]> = mappings
+            .iter()
+            .map(|(at, len, pool, offset)| Mapping {
+                at: *at as u64,
+                len: *len as u64,
+                pool: pool.id,
+                base: pool.base,
+                pool_len: pool.len as u64,
+                offset: *offset as u64,
+            })
+            .collect();
+        *self.maps.borrow_mut() = Some((generation, maps.clone()));
+        (generation, maps)
     }
 
     /// What a shader that finds title memory through the page table is given besides its user data:
@@ -705,7 +747,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             pairs: Default::default(),
             table: Default::default(),
             mirrored: Default::default(),
-            strides: None,
+            images: Default::default(),
         });
         self.contract.borrow_mut().heap = Some(heap.clone());
         Ok(heap)
@@ -737,9 +779,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
     fn trace_draw(&self, root: &[Option<Root<B>>], binding: Option<&Binding>, dispatch: bool) {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-        if std::env::var_os("VICTORY_TRACE_TARGETS").is_none() || N[usize::from(dispatch)].fetch_add(1, Ordering::Relaxed) >= 6 {
+        if !env_set!("VICTORY_TRACE_TARGETS") || N[usize::from(dispatch)].fetch_add(1, Ordering::Relaxed) >= 6 {
             return;
         }
+        self.trace_args(root, binding);
+    }
+
+    /// The root parameters and binding [`Self::trace_draw`] logs, for any one draw.
+    pub(super) fn trace_args(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
         let read = |at: u64, n: usize| {
             let mut b = vec![0u8; n];
             let ok = super::safe_read(at as *const u8, &mut b);
@@ -777,7 +824,11 @@ impl<B: GraphicsBackend> NativeHost<B> {
                                 });
                                 tracing::info!(entry = k, resource = format!("{r:#x}"), counter, desc = ?d, texture = ?info.as_ref().map(|i| (i.format, i.width, i.height, i.memory as usize, i.size)), buffer = ?buffer, "table unordered view");
                             }
-                            Some(crate::descriptor::View::Placed(_, res, d)) => tracing::info!(entry = k, ?res, ?d, "table placed view"),
+                            Some(crate::descriptor::View::Placed(_, res, d)) => {
+                                let at = u64::from(d[10]) | u64::from(d[11]) << 32;
+                                let mem = if res[0] == 1 { read(at, 128) } else { String::new() };
+                                tracing::info!(entry = k, ?res, ?d, mem, "table placed view")
+                            }
                             Some(v) => tracing::info!(entry = k, ?v, "table view"),
                             None => {}
                         }
@@ -801,15 +852,20 @@ impl<B: GraphicsBackend> NativeHost<B> {
         static N: AtomicU32 = AtomicU32::new(0);
         static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        let start = START.get_or_init(std::time::Instant::now);
-        let Some(v) = std::env::var_os("VICTORY_TRACE_CONTENT") else { return };
         // `<dir>[,<seconds>[,<format>]]`: from that many seconds after the first draw on; with a
         // format, only the draws into render targets of that title format, boot passes included.
-        let v = v.to_string_lossy().into_owned();
-        let mut parts = v.split(',');
-        let dir = std::path::PathBuf::from(parts.next().unwrap_or_default());
-        let after: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let only: Option<u32> = parts.next().and_then(|s| s.parse().ok());
+        static OPTIONS: std::sync::OnceLock<Option<(std::path::PathBuf, u64, Option<u32>)>> = std::sync::OnceLock::new();
+        let Some((dir, after, only)) = OPTIONS.get_or_init(|| {
+            let v = std::env::var_os("VICTORY_TRACE_CONTENT")?.to_string_lossy().into_owned();
+            let mut parts = v.split(',');
+            let dir = std::path::PathBuf::from(parts.next().unwrap_or_default());
+            let after: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            Some((dir, after, parts.next().and_then(|s| s.parse().ok())))
+        }) else {
+            return;
+        };
+        let (after, only) = (*after, *only);
+        let start = START.get_or_init(std::time::Instant::now);
         if start.elapsed().as_secs() < after {
             return;
         }
@@ -949,17 +1005,29 @@ impl<B: GraphicsBackend> NativeHost<B> {
             index: None,
             blit: vec![],
             indirect: None,
+            count: None,
             heap: None,
         };
+        self.forget_released();
         match cmd {
             Cmd::Dispatch {
-                root, pso, heaps, groups, indirect,
+                root,
+                pso,
+                heaps,
+                groups,
+                threads,
+                indirect,
+                count,
             } => {
-                tracing::debug!(?groups, ?indirect, "dispatch");
                 if let Some(a) = indirect {
                     p.indirect = Some(self.resolve(*a, 12)?);
                 }
-                if std::env::var_os("VICTORY_TRACE_TARGETS").is_some() {
+                if let Some((a, index)) = count {
+                    let (b, at) = self.resolve(*a, 4)?;
+                    p.count = Some((b, at, *index));
+                }
+                tracing::debug!(?groups, "dispatch");
+                if env_set!("VICTORY_TRACE_TARGETS") {
                     static G: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if G.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
                         tracing::info!(?groups, threads = ?pso.threads, "dispatch");
@@ -967,9 +1035,10 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 }
                 self.trace_draw(root, pso.binding.as_ref(), true);
                 self.remirror_tables(root, pso.binding.as_ref());
+                self.note_written(root, pso.binding.as_ref());
                 match &pso.binding {
                 Some(b) => {
-                    self.translated_args(root, b, heaps.0.as_ref(), &mut p)?;
+                    self.translated_args(root, b, heaps.0.as_ref(), *threads, &mut p)?;
                     if b.memory {
                         self.memory_args(heaps.0.as_ref(), &mut p)?;
                     } else if let Some(h) = p.heap.clone() {
@@ -986,8 +1055,17 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 index,
                 call,
                 targets,
+                indirect,
+                count,
                 ..
             } => {
+                if let Some(a) = indirect {
+                    p.indirect = Some(self.resolve(*a, match call { DrawCall::Indexed { .. } => 20, DrawCall::Mesh { .. } => 12, DrawCall::Arrays { .. } => 16 })?);
+                }
+                if let Some((a, index)) = count {
+                    let (b, at) = self.resolve(*a, 4)?;
+                    p.count = Some((b, at, *index));
+                }
                 if !vertex.is_empty() {
                     self.trace_draw(root, binding.as_deref(), false);
                 }
@@ -995,13 +1073,13 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);
                 match binding {
                     Some(b) => {
-                        self.translated_args(root, b, heaps.0.as_ref(), &mut p)?;
+                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
                         if b.memory {
                             self.memory_args(heaps.0.as_ref(), &mut p)?;
                         }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
-                            self.translated_args(root, ps, heaps.0.as_ref(), &mut p)?;
+                            self.translated_args(root, ps, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
                             if ps.memory {
                                 self.memory_args(heaps.0.as_ref(), &mut p)?;
                             }
@@ -1041,12 +1119,12 @@ impl<B: GraphicsBackend> NativeHost<B> {
         waits: &[(&B::Fence, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
-        self.retry_unmapped();
+        let _counted = super::descriptor_trace::Submission;
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
         // waits for one of those then holds everything behind it for good. (A title shader's
         // metadata can name a root slot the title sets nothing in, 255 observed; what the console
-        // gives such a shader there is not known.) Any other error drops that command alone too.
+        // gives such a shader there is not known.) Any other error drops its command alone too.
         // A dropped command still ends the pass it would have ended: the commands either side of it
         // that it kept apart stay in two passes (`cut`), so the backend still orders their
         // accesses to pool buffers. `VICTORY_TRACE_TARGETS=1` warns at the first drop of each kind.
@@ -1056,7 +1134,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             (Cmd::Draw { targets: x, .. }, Cmd::Draw { targets: y, .. }) => x.same(y),
             _ => false,
         };
-        let trace = std::env::var_os("VICTORY_TRACE_TARGETS").is_some();
+        let trace = env_set!("VICTORY_TRACE_TARGETS");
         let mut cmds: Vec<&Cmd<B>> = Vec::new();
         let mut preps = Vec::new();
         // Whether a pass ends before the kept command of that index, and the commands dropped since
@@ -1102,14 +1180,31 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     }
                     dropped.push(c);
                 }
-                // Any other command the host cannot prepare is left out too, not the whole
-                // submission: the rest (other queues' waits on memory it writes, the fence
-                // signals) must still run.
+                // The GPU cannot reach that memory, so the command is not encoded (no GPU fault),
+                // but the rest of the piece still runs: refusing it all dropped its valid
+                // dispatches, copies and value writes too, and the title read their buffers stale.
+                Err(e) if e.ends_with(NOT_MAPPED) => {
+                    self.unmapped.set(self.unmapped.get() + 1);
+                    // Logged without a switch, as the refused piece was: each one at debug level.
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(error = %e, "native host drops work: a command names title memory outside every mapped pool (first time; each at debug level)");
+                    });
+                    tracing::debug!(error = %e, "native host drops a command at unmapped title memory");
+                    lost_fill(c, &e);
+                    dropped.push(c);
+                }
+                // Anything else the host cannot give one command (arguments that are not what the
+                // shader reads, a heap without room for the view pairs, a buffer not made) drops
+                // that command alone too: refusing the piece also dropped its value writes.
                 Err(e) => {
-                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
-                        tracing::warn!(error = %e, "a command was left out of a submission");
-                    }
+                    self.failed.set(self.failed.get() + 1);
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(error = %e, "native host drops work: a command the host could not prepare (first time; each at debug level)");
+                    });
+                    tracing::debug!(error = %e, "native host drops a command it could not prepare");
+                    lost_fill(c, &e);
                     dropped.push(c);
                 }
             }
@@ -1142,6 +1237,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             buffers.extend(p.index.iter().map(|b| &*b.0));
             buffers.extend(p.blit.iter().map(|b| &*b.0));
             buffers.extend(p.indirect.iter().map(|b| &*b.0));
+            buffers.extend(p.count.iter().map(|b| &*b.0));
         }
         if let Err(e) = self.backend.make_resident(queue, &buffers) {
             tracing::warn!(error = %e, "pool buffers were not made resident");
@@ -1174,7 +1270,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
                             },
                             groups: *groups,
                             threads_per_group: pso.threads,
-                            indirect: preps[k].indirect.as_ref().map(|b| (&*b.0, b.1)),
+                            indirect: preps[k].indirect.as_ref().map(|(b, p)| (&**b, *p)),
+                            count: preps[k].count.as_ref().map(|(b, p, i)| (&**b, *p, *i)),
                         }
                     })
                     .collect(),
@@ -1284,6 +1381,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
                                         .collect(),
                                     index_buffer: preps[k].index.as_ref().map(|(b, p)| (&**b, *p)),
                                     call: *call,
+                                    indirect: preps[k].indirect.as_ref().map(|(b, p)| (&**b, *p)),
+                                    count: preps[k].count.as_ref().map(|(b, p, i)| (&**b, *p, *i)),
                                 }
                             })
                             .collect(),
@@ -1292,31 +1391,12 @@ impl<B: GraphicsBackend> NativeHost<B> {
             });
         }
         self.passes.set(self.passes.get() + passes.len() as u64);
-        // The command buffer's label: the compute shaders it runs (a GPU hang names its buffer).
-        let mut names: Vec<&str> = Vec::new();
-        let mut draws = 0usize;
-        for c in &cmds {
-            match c {
-                Cmd::Dispatch { pso, .. } if !pso.name.is_empty() && !names.contains(&pso.name.as_str()) => {
-                    names.push(&pso.name);
-                }
-                Cmd::Draw { .. } => draws += 1,
-                _ => {}
-            }
-        }
-        let label = format!(
-            "{} commands, {draws} draws; {}",
-            cmds.len(),
-            names[..names.len().min(40)].join(", ")
-        );
-        self.log_tables();
         self.backend.submit_passes(
             queue,
             &PassSubmission {
                 waits,
                 passes: &passes,
                 signals,
-                label: Some(&label),
             },
         )
     }
@@ -1367,87 +1447,9 @@ fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> us
     count
 }
 
-/// Enters dword `index` of `heap`'s view-stride table (if it has one).
-fn set_stride<B: GraphicsBackend>(heap: &NativeHeap<B>, index: usize, word: u32) {
-    if let Some(t) = &heap.strides
-        && index < victory_shader::emit::HEAP_VIEWS as usize
-    {
-        // SAFETY: the table has a dword per index below `HEAP_VIEWS`.
-        unsafe { (t.ptr() as *mut u32).add(index).write_volatile(word) };
-    }
-}
-
-/// What the view-stride table holds for a view (as `descriptor::host` does on Windows, from the
-/// view description's words): a buffer view's element size, at least 1 (its structure stride, 4
-/// for a raw one, else its format's size), with `VIEW_INTEGER` (and `VIEW_SIGNED`) for a typed
-/// one of an integer format; 0 for anything else.
-fn stride_word(view: &crate::descriptor::View) -> u32 {
-    use crate::descriptor::View;
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    let (unordered, w): (bool, &[u32]) = match view {
-        View::Constant(..) => return 4,
-        View::Shader(_, Some(d)) => (false, &d[..]),
-        View::Unordered(_, _, Some(d)) => (true, &d[..]),
-        View::Placed(unordered, resource, d) if resource[0] == 1 => (*unordered, &d[..10]),
-        _ => return 0,
-    };
-    // The view dimension: buffer (1).
-    if w.get(1) != Some(&1) {
-        return 0;
-    }
-    let format = w[0];
-    // D3D12_SHADER_RESOURCE_VIEW_DESC: Buffer at byte 16 (stride word 7, flags 8);
-    // D3D12_UNORDERED_ACCESS_VIEW_DESC: Buffer at byte 8 (stride word 5, flags 8).
-    let (stride, flags) = if unordered { (w[5], w[8]) } else { (w[7], w[8]) };
-    let raw = flags & 1 != 0;
-    let (element, typed) = if stride > 0 {
-        (stride, false)
-    } else if raw {
-        (4, false)
-    } else {
-        (crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32), true)
-    };
-    let kind = match typed.then_some(format) {
-        Some(3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62) => VIEW_INTEGER,
-        Some(4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64) => VIEW_INTEGER | VIEW_SIGNED,
-        _ => 0,
-    };
-    element.max(1) | kind
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_root_view_does_not_snapshot_unrelated_mappings() {
-        use crate::native::memory::{PoolInfo, PoolObserver};
-        use victory_metal::metal::Metal;
-
-        let Ok(metal) = Metal::new() else { return };
-        let host = NativeHost::new(metal);
-        let buffer_at = 0x7000_0000;
-        let pool = PoolInfo {
-            id: 1,
-            base: 0x1_0000_0000,
-            len: 0x4_0000,
-            memory_entry: None,
-        };
-        host.memory.mapped(buffer_at, 0x1_0000, &pool, 0x2_0000);
-        host.memory.mapped(buffer_at + 0x2_0000, 0x1_0000, &pool, 0);
-        let heap = host.heap(HeapKind::Resource, 0, 8).unwrap();
-
-        assert_eq!(
-            host.root_view(&heap, buffer_at as u64 + 32),
-            (addr::pair_index(8, 1), 0x2_0020),
-        );
-        assert_eq!(
-            host.root_view(&heap, buffer_at as u64 + 0x1_0000),
-            (addr::pair_index(8, 0), 0),
-        );
-        assert_eq!(host.memory.mapping_snapshots(), 0);
-    }
 
     #[test]
     fn table_check_count_uses_shader_metadata_above_default() {
@@ -1464,5 +1466,22 @@ mod tests {
         assert_eq!(table_check_count(1, Some(&vs), 16), 16);
         assert_eq!(table_check_count(2, Some(&vs), 16), 30);
         assert_eq!(table_check_count(3, Some(&vs), 16), 19);
+    }
+
+    /// The mappings are read from the pool table once per generation, not at every root view.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_mapping_list_is_read_again_only_when_the_pool_table_changes() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        let Ok(metal) = victory_metal::metal::Metal::new() else { return };
+        let h = NativeHost::new(metal);
+        let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x10_0000, memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0);
+        let (g, a) = h.mapping_list();
+        let (_, b) = h.mapping_list();
+        assert!(Rc::ptr_eq(&a, &b));
+        h.memory().mapped(0x7001_0000, 0x1_0000, &pool, 0x1_0000);
+        let (g2, c) = h.mapping_list();
+        assert!(g2 != g && c.len() == 2);
     }
 }

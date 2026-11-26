@@ -30,6 +30,7 @@ pub enum Format {
     Bc3,
     Bc4,
     Bc5,
+    /// BC6H of unsigned half floats (DXGI `BC6H_UF16`).
     Bc6h,
     Bc7,
     R8Unorm,
@@ -65,6 +66,8 @@ pub enum Format {
     Bgr5a1Unorm,
     /// Metal's `ABGR4Unorm`.
     Abgr4Unorm,
+    /// BC6H of signed half floats (DXGI `BC6H_SF16`).
+    Bc6hSigned,
 }
 
 impl Format {
@@ -78,7 +81,7 @@ impl Format {
             D32FloatS8 => (1, 8),
             Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint => (1, 8),
             Bc1 | Bc1Srgb | Bc4 => (4, 8),
-            Bc2 | Bc3 | Bc3Srgb | Bc5 | Bc6h | Bc7 | Bc7Srgb => (4, 16),
+            Bc2 | Bc3 | Bc3Srgb | Bc5 | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
             R8Unorm | A8Unorm | R8Uint => (1, 1),
             R16Unorm | R16Float | R16Uint | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Snorm | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
             Rgba32Float | Rgba32Uint => (1, 16),
@@ -202,10 +205,9 @@ pub trait ResourceBackend: ComputeBackend {
     /// A texture SRV or UAV.
     fn write_texture(&self, heap: &Self::Heap, index: usize, tex: &Self::Texture, min_lod: f32);
     fn write_sampler(&self, heap: &Self::Heap, index: usize, s: &Self::Sampler, lod_bias: f32);
-    /// Entry `index` names nothing: a buffer view over no bytes (reads give 0, writes are
-    /// dropped where the shader checks bounds). For a view the host could not make, so the
-    /// entry does not keep naming what it named before.
-    fn clear_entry(&self, _heap: &Self::Heap, _index: usize) {}
+    /// Entry `index` names nothing any more: it reads as one never written, and what it kept
+    /// alive and resident is let go.
+    fn clear_entry(&self, heap: &Self::Heap, index: usize);
 
     fn create_texture(&self, desc: &TextureDesc) -> Result<Self::Texture, String>;
     fn create_texture_view(
@@ -503,6 +505,8 @@ pub enum DrawCall {
         first_instance: u32,
         wide: bool,
     },
+    /// `DispatchMesh` of a mesh pipeline: thread groups in x, y, z.
+    Mesh { groups: [u32; 3] },
 }
 
 /// A viewport as `RSSetViewports` takes it: top left, size, depth range.
@@ -539,6 +543,12 @@ pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
     pub vertex_buffers: Vec<(&'a B::Buffer, *const u8)>,
     pub index_buffer: Option<(&'a B::Buffer, *const u8)>,
     pub call: DrawCall,
+    /// `ExecuteIndirect`: the call's counts are read on the GPU from this title address (the
+    /// D3D12 argument records are Metal's indirect ones), and `call` gives only its kind.
+    pub indirect: Option<(&'a B::Buffer, *const u8)>,
+    /// `ExecuteIndirect` with a count buffer: the count's title address and this record's index.
+    /// The record runs only if the index is below the count, which the GPU reads when it runs.
+    pub count: Option<(&'a B::Buffer, *const u8, u32)>,
 }
 
 pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {

@@ -51,6 +51,11 @@ pub struct Program {
     /// hardware or a called fetch routine set up (user SGPRs, system values,
     /// vertex inputs).
     pub inputs: Vec<(Reg, Value)>,
+    /// Compute run by dispatches of thread counts
+    /// ([`Options::thread_counts`](crate::emit::Options)): EXEC on entry is
+    /// a lane mask of its own, the threads the dispatch launches, not every
+    /// lane. The translator sets it and structures the program again.
+    pub thread_counts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +126,48 @@ impl Inst {
     pub fn write(&self, reg: Reg) -> Option<Value> {
         self.writes.iter().find(|w| w.0 == reg).map(|w| w.1)
     }
+}
+
+/// `p` with each `s_cbranch_execz` that leaves for a bare `s_endpgm` block
+/// dropped: the lanes the branch would end run on to the program's end with
+/// EXEC off, as the console's do while their wave has a lane left. Only the
+/// wave whose every lane is off now runs that code too, which changes
+/// nothing but scalar memory writes (none allowed here). `None`: no such
+/// branch, or a scalar memory write.
+pub(crate) fn keep_lanes_to_end(p: &Program) -> Option<Program> {
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    if insts().any(|i| {
+        let n = i.name();
+        n.starts_with("s_store") || n.starts_with("s_buffer_store") || n.contains("atomic") && n.starts_with("s_")
+    }) {
+        return None;
+    }
+    let bare_end = |b: &Block| {
+        b.exit == Exit::End
+            && b.phis.is_empty()
+            && b.insts.iter().all(|i| matches!(i.name(), "s_endpgm" | "s_inst_prefetch" | "s_nop"))
+    };
+    let mut q = p.clone();
+    let mut changed = false;
+    for b in 0..q.blocks.len() {
+        let Exit::Branch { taken, not_taken } = q.blocks[b].exit else {
+            continue;
+        };
+        let end = &q.blocks[taken];
+        if taken == not_taken
+            || q.blocks[b].insts.last().map(Inst::name) != Some("s_cbranch_execz")
+            || !bare_end(end)
+            || end.preds.len() < 2
+        {
+            continue;
+        }
+        let k = end.preds.iter().position(|&x| x == b)?;
+        q.blocks[taken].preds.remove(k);
+        q.blocks[b].insts.pop();
+        q.blocks[b].exit = Exit::Jump(not_taken);
+        changed = true;
+    }
+    changed.then_some(q)
 }
 
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
@@ -292,6 +339,7 @@ pub fn build_bounded(
         vgprs,
         blocks,
         inputs,
+        thread_counts: false,
     })
 }
 

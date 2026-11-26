@@ -29,7 +29,6 @@
 //! memory and in the pool); any other page (a pool boundary, a hole) is a null page. [`build`] is the
 //! whole-table form of the same layout, for mappings taken as they are.
 
-use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::rc::Rc;
 use victory_backend::backend::ComputeBackend;
 
@@ -76,33 +75,50 @@ pub struct Mapping {
     pub offset: u64,
 }
 
-/// The view pairs made so far: pair `n` (n >= 1) is `keys[n - 1]`. Only ever grows, so a heap
-/// that has the first k pairs written only needs the ones after them.
+/// The view pairs made so far: pair `n` (n >= 1) is `keys[n - 1]`, `None` once its pool was
+/// released (the slot is free for the next pool). `epoch` changes whenever a slot that existed
+/// changes (released or reused), so a heap whose pairs were written in another epoch writes them
+/// all again; otherwise it only needs the ones after those it has.
 #[derive(Default, Debug)]
 pub struct Pairs {
-    pub keys: Vec<PairKey>,
-    /// The last key asked for and its pair: the pages of a table come mostly in runs of one pool.
-    last: Option<(PairKey, u32)>,
+    pub keys: Vec<Option<PairKey>>,
+    pub epoch: u64,
 }
 
 impl Pairs {
     fn pair(&mut self, key: PairKey) -> Option<u32> {
-        if let Some((k, pair)) = self.last
-            && k == key
-        {
-            return Some(pair);
-        }
-        let n = match self.keys.iter().rposition(|k| *k == key) {
+        let n = match self.keys.iter().rposition(|k| *k == Some(key)) {
             Some(n) => n,
-            None if self.keys.len() + 1 < PAIRS => {
-                self.keys.push(key);
-                self.keys.len() - 1
-            }
-            None => return None,
+            None => match self.keys.iter().position(Option::is_none) {
+                Some(n) => {
+                    self.keys[n] = Some(key);
+                    self.epoch += 1;
+                    n
+                }
+                None if self.keys.len() + 1 < PAIRS => {
+                    self.keys.push(Some(key));
+                    self.keys.len() - 1
+                }
+                None => {
+                    static FULL: std::sync::Once = std::sync::Once::new();
+                    FULL.call_once(|| {
+                        tracing::warn!(pairs = PAIRS - 1, "every title memory view pair is taken: pages of further pools read as zero and drop their writes (first time)");
+                    });
+                    return None;
+                }
+            },
         };
-        let pair = n as u32 + 1;
-        self.last = Some((key, pair));
-        Some(pair)
+        Some(n as u32 + 1)
+    }
+
+    /// Pool `pool` was released: its pairs are free for other pools.
+    pub fn release(&mut self, pool: usize) {
+        for k in &mut self.keys {
+            if k.is_some_and(|k| k.pool == pool) {
+                *k = None;
+                self.epoch += 1;
+            }
+        }
     }
 
     /// The bytes of the pool a pair shows: from `chunk * CHUNK`, a chunk and a page long, as far
@@ -354,35 +370,26 @@ pub fn lookup(words: &[u32], va: u64) -> Option<(u32, u32)> {
     (view != words[LEVEL_1]).then(|| (view, (va as u32).wrapping_sub(start)))
 }
 
-/// Zeroed, page-aligned host memory wrapped as a GPU buffer: the table, the null view.
+/// A zeroed GPU buffer of the host's own: the table, the null view. The backend owns its memory,
+/// so work submitted with it keeps it after the host replaced it (a table is replaced whenever a
+/// mapping changed, and the GPU may run work submitted with the old one much later: a queue held
+/// behind a wait).
 pub struct Pages<B: ComputeBackend> {
     pub buf: Rc<B::Buffer>,
     ptr: *mut u8,
-    layout: Layout,
+    len: usize,
 }
 
 impl<B: ComputeBackend> Pages<B> {
     /// `bytes` rounded up to 16 KiB (a page on Apple silicon; a multiple of every page size here).
     pub fn new(backend: &B, bytes: usize) -> Result<Pages<B>, String> {
-        let layout = Layout::from_size_align(bytes.max(1).next_multiple_of(1 << 14), 1 << 14)
-            .map_err(|e| e.to_string())?;
-        // SAFETY: a non-zero size.
-        let ptr = unsafe { alloc_zeroed(layout) };
-        if ptr.is_null() {
-            return Err(format!("no memory for {} bytes", layout.size()));
-        }
-        match backend.wrap_title_memory(ptr, layout.size()) {
-            Ok(buf) => Ok(Pages {
-                buf: Rc::new(buf),
-                ptr,
-                layout,
-            }),
-            Err(e) => {
-                // SAFETY: allocated above with this layout, not wrapped.
-                unsafe { dealloc(ptr, layout) };
-                Err(e)
-            }
-        }
+        let len = bytes.max(1).next_multiple_of(1 << 14);
+        let (buf, ptr) = backend.host_buffer(len)?;
+        Ok(Pages {
+            buf: Rc::new(buf),
+            ptr,
+            len,
+        })
     }
 
     pub fn ptr(&self) -> *mut u8 {
@@ -391,8 +398,8 @@ impl<B: ComputeBackend> Pages<B> {
 
     /// Writes `words` from the start.
     pub fn write(&self, words: &[u32]) {
-        assert!(words.len() * 4 <= self.layout.size());
-        // SAFETY: inside the allocation; the GPU does not read a table before it is bound.
+        assert!(words.len() * 4 <= self.len);
+        // SAFETY: inside the buffer `buf` keeps; the GPU does not read a table before it is bound.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), self.ptr.cast(), words.len()) };
     }
 
@@ -428,13 +435,6 @@ impl<B: ComputeBackend> Pages<B> {
         let at = self.ptr.cast::<u32>();
         // SAFETY: inside the allocation, aligned.
         (0..words).map(|i| unsafe { at.add(i).read_volatile() }).collect()
-    }
-}
-
-impl<B: ComputeBackend> Drop for Pages<B> {
-    fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout.
-        unsafe { dealloc(self.ptr, self.layout) };
     }
 }
 
@@ -477,7 +477,7 @@ mod tests {
     /// What the lookup says an address of the title is: the pair's view and where in the pool.
     fn resolve(words: &[u32], pairs: &Pairs, va: u64) -> Option<(usize, u64)> {
         let (view, offset) = lookup(words, va)?;
-        let key = pairs.keys[((view - FIRST) / 2 - 1) as usize];
+        let key = pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap();
         Some((key.pool, key.chunk * CHUNK + u64::from(offset)))
     }
 
@@ -516,7 +516,7 @@ mod tests {
             assert_eq!(r, (5, off), "{off:#x}");
             // The offset is inside the view of that pair (a chunk and a page long, to the pool's end).
             let (view, o) = lookup(&words, at + off).unwrap();
-            let key = pairs.keys[((view - FIRST) / 2 - 1) as usize];
+            let key = pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap();
             let (_, size) = Pairs::span(&key);
             assert!(u64::from(o) + 4 <= u64::from(size), "{off:#x}");
         }
@@ -562,5 +562,26 @@ mod tests {
         assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + (PAIRS as u64 * 2 - 1) * PAGE), None);
         // The pairs and the translator's own null views fit below the clamp.
         assert!(fits(1_000_000) && !fits(victory_shader::emit::NULL_BUFFER_VIEW as usize));
+    }
+
+    #[test]
+    fn a_released_pools_pairs_go_to_the_next_pools() {
+        let mut pairs = Pairs::default();
+        // Every pair taken.
+        let many: Vec<Mapping> = (0..PAIRS as u64)
+            .map(|i| map(0x10_0000_0000 + i * PAGE, PAGE, 100 + i as usize, PAGE, 0))
+            .collect();
+        build(&many, &mut pairs, FIRST);
+        assert_eq!(pairs.keys.len(), PAIRS - 1);
+        let fresh = map(0x20_0000_0000, PAGE, 999, PAGE, 0);
+        assert_eq!(resolve(&build(&[fresh], &mut pairs, FIRST), &pairs, 0x20_0000_0000), None);
+        // Pool 105 goes: its pair (6) is the new pool's, and heaps must write their pairs again.
+        let epoch = pairs.epoch;
+        pairs.release(105);
+        assert_ne!(pairs.epoch, epoch);
+        let words = build(&[fresh], &mut pairs, FIRST);
+        assert_eq!(resolve(&words, &pairs, 0x20_0000_0010), Some((999, 0x10)));
+        assert_eq!(lookup(&words, 0x20_0000_0000).unwrap().0, pair_index(FIRST, 6));
+        assert_eq!(pairs.keys.len(), PAIRS - 1);
     }
 }

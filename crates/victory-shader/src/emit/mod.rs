@@ -378,6 +378,10 @@ pub const ROOT_UAV_VIEW: u32 = 3;
 /// address's byte offset in the view [`ROOT_SRV_VIEW`] or [`ROOT_UAV_VIEW`]
 /// names.
 pub const ROOT_VIEW_OFFSET: u32 = 4;
+/// [`UserData::slot`] of a dword no root parameter fills: the host writes
+/// the dispatch's thread count in dimension [`UserData::dword`] (0 to 2)
+/// there ([`Options::thread_counts`]).
+pub const DISPATCH_THREADS: u8 = u8::MAX;
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +444,13 @@ pub struct Options {
     /// For the extra parameters: `copy_params[m] = n + 1` writes the values of `TEXCOORD` n to
     /// `TEXCOORD` m too (a pixel input split off one read two ways, [`HostShader::splits`]).
     pub copy_params: [u8; 32],
+    /// A compute program for dispatches that give thread counts, not group counts (the console's
+    /// `DispatchX` with thread dimensions): the last group in a dimension is partial. The host
+    /// runs whole groups, rounded up, and passes the counts ([`DISPATCH_THREADS`]); every thread
+    /// still runs, as the console's lanes do, but a thread past a count starts with EXEC off, so
+    /// it stores nothing and a count of EXEC leaves it out.
+    /// Guess: that is what the console's lanes past the count do (`docs/native-host.md`).
+    pub thread_counts: bool,
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -469,9 +480,14 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
         })?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let (p, st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    if options.thread_counts && native.stage == HwStage::Cs {
+        p.thread_counts = true;
+        st = structure::structure(&p);
+    }
     let guessed = graphics::is_guessed(&c);
-    let computed_buffers = guessed && options.zero_copy_memory;
+    let computed_buffers =
+        (guessed || native.stage == HwStage::Cs) && options.zero_copy_memory;
     let res = resource::track_graphics(
         &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
     )?;
@@ -599,6 +615,19 @@ pub fn emit_with(
     };
     let guessed = graphics::is_guessed(c);
     let l = match lower::lower_graphics(&parts(st, res), guessed) {
+        // A console wave the host splits needs both halves at each group
+        // barrier, and lanes that left early for the end never arrive.
+        // Kept on to the end with EXEC off (`ir::keep_lanes_to_end`), they do.
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if options.wave32_host
+                && native.stage == HwStage::Cs
+                && matches!(what, lower::DIVERGENT_EXCHANGE | lower::SPLIT_LDS) =>
+        {
+            let Some(q) = ir::keep_lanes_to_end(p) else {
+                return Err(e);
+            };
+            return emit_with(c, native, &q, &structure::structure(&q)?, io, res, options);
+        }
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
         // program kills them as the console does (`structure::killing`).
@@ -1581,6 +1610,39 @@ mod tests {
             fp16,
             pack2: false,
             row2: 0,
+        }
+    }
+
+    /// A 16-bit read of an input no stage data marks 16-bit is refused saying which: an f16
+    /// interpolation of it, or its high half.
+    #[test]
+    fn a_16_bit_read_of_a_32_bit_input_says_which() {
+        let program = |interp: [u32; 4], inputs: Vec<crate::native::PsInput>| {
+            let words = [
+                interp[0],
+                interp[1],
+                interp[2],
+                interp[3],
+                0x7E08_1703, // v_cvt_f32_f16 v4, v3
+                0xF800_180F,
+                0x0404_0404, // exp mrt0, v4, v4, v4, v4 done vm
+                0xBF81_0000,
+            ];
+            let isg1 = rows(&[("TEXCOORD", 0, true)], true);
+            let osg1 = rows(&[("SV_Target", 16, false)], false);
+            emit_pixel(&words, inputs, 1 << 1, &isg1, &osg1).unwrap_err().to_string()
+        };
+        // v_interp_p1ll_f16 v2, v0, attr0.x; v_interp_p2_f16 v3, v1, attr0.x, v2
+        let p1ll = [0xD742_0002, 0x0202_0000, 0xD75A_0003, 0x040A_0200];
+        // The same, both with `high`.
+        let high = [0xD742_0002, 0x0202_0100, 0xD75A_0003, 0x040A_0300];
+        let prefix = "a 16-bit read of a 32-bit input: ";
+        for (interp, inputs, why) in [
+            (p1ll, vec![texcoord(false)], "an f16 interpolation of an input not marked 16-bit"),
+            (high, vec![texcoord(false)], "the high half of an input not marked 16-bit"),
+        ] {
+            let err = program(interp, inputs);
+            assert!(err.contains(&format!("{prefix}{why}")), "{err}");
         }
     }
 

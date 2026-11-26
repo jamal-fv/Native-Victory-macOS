@@ -39,9 +39,7 @@ const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NO_MORE_FILES: u32 = 18;
-const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_DIR_NOT_EMPTY: u32 = 145;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -84,7 +82,6 @@ pub fn mount(root: &Path) -> Option<char> {
 }
 
 /// Gives `root` the letter the console fixes (`G`, `T`).
-#[allow(dead_code)] // for the loader integration that mounts the title's drives
 pub fn mount_at(letter: char, root: &Path) {
     let Ok(letter) = u8::try_from(letter.to_ascii_uppercase()) else {
         return;
@@ -144,25 +141,20 @@ pub(super) fn narrow_path(p: *const c_char) -> Option<PathBuf> {
     translate(&text.encode_utf16().collect::<Vec<_>>())
 }
 
-/// The Win32 error for an I/O failure.
+/// The Win32 error for an I/O failure ([`crate::win32_errors`], `ERROR_ACCESS_DENIED` for the
+/// rest). A missing file whose parent folder is missing too is `ERROR_PATH_NOT_FOUND`, as
+/// `CreateFileW` says.
 pub(crate) fn win32_error(e: &io::Error, path: &Path) -> u32 {
-    match e.kind() {
-        io::ErrorKind::NotFound => {
+    match crate::win32_errors::code(e) {
+        Some(ERROR_FILE_NOT_FOUND)
             if path
                 .parent()
-                .is_some_and(|p| !p.as_os_str().is_empty() && !p.exists())
-            {
-                ERROR_PATH_NOT_FOUND
-            } else {
-                ERROR_FILE_NOT_FOUND
-            }
+                .is_some_and(|p| !p.as_os_str().is_empty() && !p.exists()) =>
+        {
+            ERROR_PATH_NOT_FOUND
         }
-        io::ErrorKind::AlreadyExists => ERROR_FILE_EXISTS,
-        io::ErrorKind::PermissionDenied => ERROR_ACCESS_DENIED,
-        _ => match e.raw_os_error() {
-            Some(66) => ERROR_DIR_NOT_EMPTY,
-            _ => ERROR_ACCESS_DENIED,
-        },
+        Some(code) => code,
+        None => ERROR_ACCESS_DENIED,
     }
 }
 
@@ -172,6 +164,8 @@ pub(crate) fn win32_error(e: &io::Error, path: &Path) -> u32 {
 pub(crate) struct FileObject {
     file: File,
     position: AtomicU64,
+    /// Opened for `FILE_APPEND_DATA` without `FILE_WRITE_DATA`: every write goes to the end.
+    append: bool,
 }
 
 /// The host's metadata of the open file `handle`.
@@ -201,6 +195,8 @@ fn create(path: Option<PathBuf>, access: u32, disposition: u32, flags: u32) -> *
     let all = access & GENERIC_ALL != 0;
     let read = all || access & (GENERIC_READ | FILE_READ_DATA) != 0;
     let write = all || access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
+    let append =
+        !all && access & (GENERIC_WRITE | FILE_WRITE_DATA) == 0 && access & FILE_APPEND_DATA != 0;
     let existed = path.exists();
     let mut options = OpenOptions::new();
     options.read(read || !write).write(write);
@@ -238,6 +234,7 @@ fn create(path: Option<PathBuf>, access: u32, disposition: u32, flags: u32) -> *
             new_handle(Object::File(Arc::new(FileObject {
                 file,
                 position: AtomicU64::new(0),
+                append,
             })))
         }
         Err(e) => {
@@ -305,11 +302,19 @@ pub extern "system" fn ReadFile(
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    if len > 0 && buffer.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     if std::env::var_os("VICTORY_TRACE_FILES").is_some() {
         trace_read(&f.file, len);
     }
-    // SAFETY: the title's buffer of `len` bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(buffer, len as usize) };
+    let out = if len == 0 {
+        &mut []
+    } else {
+        // SAFETY: the title's buffer of `len` bytes.
+        unsafe { std::slice::from_raw_parts_mut(buffer, len as usize) }
+    };
     let ov = (!overlapped.is_null()).then(|| Overlapped(overlapped));
     let at = ov
         .as_ref()
@@ -350,18 +355,37 @@ pub extern "system" fn WriteFile(
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     };
-    // SAFETY: the title's buffer of `len` bytes.
-    let data = unsafe { std::slice::from_raw_parts(buffer, len as usize) };
+    if len > 0 && buffer.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let data = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: the title's buffer of `len` bytes.
+        unsafe { std::slice::from_raw_parts(buffer, len as usize) }
+    };
     let ov = (!overlapped.is_null()).then(|| Overlapped(overlapped));
-    let at = ov
-        .as_ref()
-        .map_or_else(|| f.position.load(Ordering::Relaxed), Overlapped::offset);
+    let at = if f.append {
+        // Append-only access writes at the end whatever the offset, as Windows does.
+        match f.file.metadata() {
+            Ok(m) => m.len(),
+            Err(_) => {
+                set_error(ERROR_ACCESS_DENIED);
+                return 0;
+            }
+        }
+    } else {
+        ov.as_ref()
+            .map_or_else(|| f.position.load(Ordering::Relaxed), Overlapped::offset)
+    };
     if f.file.write_all_at(data, at).is_err() {
         set_error(ERROR_ACCESS_DENIED);
         return 0;
     }
     match &ov {
         Some(ov) => ov.complete(data.len()),
+        None if f.append => f.position.store(at + data.len() as u64, Ordering::Relaxed),
         None => {
             f.position.fetch_add(data.len() as u64, Ordering::Relaxed);
         }
@@ -746,7 +770,14 @@ pub extern "system" fn FindNextFileW(handle: *mut c_void, data: *mut u8) -> i32 
 }
 
 pub extern "system" fn FindClose(handle: *mut c_void) -> i32 {
-    i32::from(lock(&HANDLES).remove(&(handle as usize)).is_some())
+    let mut handles = lock(&HANDLES);
+    if matches!(handles.get(&(handle as usize)), Some(Object::Find(_))) {
+        handles.remove(&(handle as usize));
+        1
+    } else {
+        set_error(ERROR_INVALID_HANDLE);
+        0
+    }
 }
 
 /// Names this module answers for.
@@ -787,6 +818,22 @@ pub(super) fn lookup(name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// File calls report what Windows would: a missing folder apart from a missing file, and
+    /// running out of descriptors apart from a refusal (`ERROR_ACCESS_DENIED` is the rest).
+    #[test]
+    fn host_errors_reach_file_calls_as_windows_reports_them() {
+        let missing = io::Error::from_raw_os_error(2);
+        let here = std::env::temp_dir().join("victory-no-such-file");
+        assert_eq!(win32_error(&missing, &here), ERROR_FILE_NOT_FOUND);
+        let nowhere = Path::new("/victory-no-such-folder/file");
+        assert_eq!(win32_error(&missing, nowhere), ERROR_PATH_NOT_FOUND);
+        let code = |errno| win32_error(&io::Error::from_raw_os_error(errno), &here);
+        assert_eq!(code(24), 4, "EMFILE: ERROR_TOO_MANY_OPEN_FILES");
+        assert_eq!(code(66), 145, "ENOTEMPTY: ERROR_DIR_NOT_EMPTY, as before");
+        assert_eq!(code(17), 80, "EEXIST: ERROR_FILE_EXISTS, as before");
+        assert_eq!(code(5), ERROR_ACCESS_DENIED, "EIO: the rest, as before");
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
@@ -831,6 +878,75 @@ mod tests {
         assert!(m("a?c", "abc"));
         assert!(!m("a?c", "ac"));
         assert!(!m("*.bin", "a.txt"));
+    }
+
+    /// `FILE_APPEND_DATA` alone writes at the end of the file, whatever the file pointer says.
+    #[test]
+    fn append_only_access_writes_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("log.txt"), b"abc").unwrap();
+        let letter = mount(dir.path()).unwrap();
+        let path = wide(&format!("{letter}:\\log.txt"));
+        let open = |access| {
+            let null = std::ptr::null_mut();
+            CreateFileW(path.as_ptr(), access, 0, null, OPEN_EXISTING, 0, null)
+        };
+        let h = open(FILE_APPEND_DATA);
+        assert_ne!(h, invalid_handle());
+        let mut count = 0u32;
+        let null = std::ptr::null_mut();
+        assert_eq!(WriteFile(h, b"de".as_ptr(), 2, &mut count, null), 1);
+        assert_eq!(WriteFile(h, b"f".as_ptr(), 1, &mut count, null), 1);
+        assert_eq!(super::super::CloseHandle(h), 1);
+        assert_eq!(std::fs::read(dir.path().join("log.txt")).unwrap(), b"abcdef");
+        // Write access as well: at the file pointer, as before.
+        let h = open(FILE_WRITE_DATA | FILE_APPEND_DATA);
+        assert_eq!(WriteFile(h, b"X".as_ptr(), 1, &mut count, null), 1);
+        assert_eq!(super::super::CloseHandle(h), 1);
+        assert_eq!(std::fs::read(dir.path().join("log.txt")).unwrap(), b"Xbcdef");
+    }
+
+    #[test]
+    fn zero_length_null_io_and_find_close_handle_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let letter = mount(dir.path()).unwrap();
+        let path = wide(&format!("{letter}:\\io.bin"));
+        let h = CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            0,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(h, invalid_handle());
+
+        // Zero-length reads and writes with a null buffer succeed without UB.
+        let mut count = 99u32;
+        assert_eq!(WriteFile(h, std::ptr::null(), 0, &mut count, std::ptr::null_mut()), 1);
+        assert_eq!(count, 0);
+        count = 99;
+        assert_eq!(ReadFile(h, std::ptr::null_mut(), 0, &mut count, std::ptr::null_mut()), 1);
+        assert_eq!(count, 0);
+
+        // Nonzero-length reads and writes with a null buffer fail with ERROR_INVALID_PARAMETER.
+        assert_eq!(WriteFile(h, std::ptr::null(), 4, &mut count, std::ptr::null_mut()), 0);
+        assert_eq!(super::super::GetLastError(), ERROR_INVALID_PARAMETER);
+        assert_eq!(ReadFile(h, std::ptr::null_mut(), 4, &mut count, std::ptr::null_mut()), 0);
+        assert_eq!(super::super::GetLastError(), ERROR_INVALID_PARAMETER);
+
+        // FindClose rejects non-Find handles without closing them.
+        assert_eq!(FindClose(h), 0);
+        assert_eq!(super::super::GetLastError(), ERROR_INVALID_HANDLE);
+        let payload = b"ok";
+        assert_eq!(WriteFile(h, payload.as_ptr(), 2, &mut count, std::ptr::null_mut()), 1);
+        assert_eq!(count, 2);
+        assert_eq!(super::super::CloseHandle(h), 1);
+
+        // FindClose on an invalid handle sets ERROR_INVALID_HANDLE.
+        assert_eq!(FindClose(invalid_handle()), 0);
+        assert_eq!(super::super::GetLastError(), ERROR_INVALID_HANDLE);
     }
 }
 

@@ -195,14 +195,32 @@ pub struct Title<B: PresentBackend> {
     /// Host pipelines of the console's pipelines (whose state names no target formats) by title
     /// pipeline object and the targets of the draw ([`super::console_state`]).
     pub console_pipes: HashMap<(usize, TargetFormats), Pipe<B>>,
+    /// Host pipelines of compute pipelines dispatched with thread counts (`DispatchX`), whose
+    /// shader is translated for that, by title pipeline object.
+    pub thread_pipes: HashMap<usize, Pipe<B>>,
     /// What the shader path did, and refused.
     pub shaders: super::shaders::ShaderStats,
     pub(super) libraries: super::shaders::Libraries<B>,
     pub(super) textures: super::textures::Textures<B>,
+    /// GPU-written textures waiting to be copied back into title memory.
+    pub(super) back: super::textures::Back<B>,
+    /// Sampled textures realized but not yet uploaded once.
+    pub(super) unloaded: std::collections::HashSet<usize>,
+    /// Keys of textures currently in the fast per-submission probe set (`hot > 0`).
+    pub(super) hot_keys: Vec<usize>,
+    /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
+    pub(super) hot_cursor: usize,
+    /// Keys of textures whose last upload was blank, probed after `hot_keys` until written.
+    pub(super) blank_keys: Vec<usize>,
+    pub(super) blank_cursor: usize,
+    /// Reusable scratch buffer for hot-texture probes (avoids per-submission allocations).
+    pub(super) probe_buf: Vec<u8>,
     /// Where `Present` shows frames, if the app gave a layer.
     pub(super) surface: Option<Rc<B::Surface>>,
     /// Title textures no view has named yet.
     pub(super) pending: HashMap<usize, super::textures::TextureInfo>,
+    /// Textures placed in title memory (no resource object), by address: their key and pool.
+    pub(super) placed: HashMap<u64, (usize, usize)>,
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
     held: Held<Rc<NativeList<B>>>,
@@ -218,15 +236,26 @@ pub struct Title<B: PresentBackend> {
 
 impl<B: PresentBackend> Title<B> {
     pub fn new(backend: B, memory: Arc<PoolTable>) -> Self {
+        let host = NativeHost::with_memory(backend, memory);
+        host.collect_written(std::env::var("VICTORY_TEXTURE_BACK").as_deref() == Ok("1"));
         Title {
-            host: NativeHost::with_memory(backend, memory),
+            host,
             pipelines: HashMap::new(),
             console_pipes: HashMap::new(),
+            thread_pipes: HashMap::new(),
             shaders: Default::default(),
             libraries: Default::default(),
             textures: Default::default(),
+            back: Default::default(),
+            unloaded: std::collections::HashSet::new(),
+            hot_keys: Vec::new(),
+            hot_cursor: 0,
+            blank_keys: Vec::new(),
+            blank_cursor: 0,
+            probe_buf: Vec::new(),
             surface: None,
             pending: HashMap::new(),
+            placed: HashMap::new(),
             queues: HashMap::new(),
             fences: HashMap::new(),
             requested: HashMap::new(),
@@ -270,19 +299,27 @@ impl<B: PresentBackend> Title<B> {
 
     /// Every title fence with a backend fence and the value it has completed: what the title's own
     /// copy of the value (read from memory) is raised to.
-    pub fn completed(&self) -> Vec<(usize, u64)> {
-        self.fences
+    pub fn completed(&mut self) -> Vec<(usize, u64)> {
+        let values = self
+            .fences
             .iter()
             .map(|(k, f)| (*k, self.host.backend.completed(f)))
-            .collect()
+            .collect();
+        // After the values are read: the work they cover is done, so what it wrote is in title
+        // memory before the title sees them.
+        self.copy_back();
+        values
     }
 
     /// Fence `key`'s completed value (made with `initial` if it has no backend fence yet).
     pub fn fence_value(&mut self, key: usize, initial: u64) -> u64 {
-        match self.fence(key, initial) {
+        let value = match self.fence(key, initial) {
             Ok(f) => self.host.backend.completed(&f).max(initial),
             Err(_) => initial,
-        }
+        };
+        // As in `completed`: read first, then copy back.
+        self.copy_back();
+        value
     }
 
     /// `ID3D12Fence::Signal`: the value is reached now; queues waiting for it go on.
@@ -364,6 +401,7 @@ impl<B: PresentBackend> Title<B> {
             held,
             actions,
             stats,
+            back,
             ..
         } = self;
         let memory = host.memory();
@@ -379,10 +417,13 @@ impl<B: PresentBackend> Title<B> {
                 return;
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-            if let Err(e) = host.execute(&q, &refs, &[], &[]) {
+            let ours = back.next(host, queue);
+            let signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
+            if let Err(e) = host.execute(&q, &refs, &[], &signals) {
                 stats.refused += 1;
                 tracing::warn!(error = %e, "a piece of title work was refused");
             }
+            back.submitted(host, ours);
         };
         let mut signal = |n: usize, _: u64| {
             match actions.get(&n) {
@@ -411,6 +452,11 @@ impl<B: PresentBackend> Title<B> {
         });
         stats.waited += done.waited.len() as u64;
         waiting.retain(|token, _| held.waits_for(*token));
+    }
+
+    /// The backend queue of each title queue made so far.
+    pub fn backend_queues(&self) -> impl Iterator<Item = (usize, &B::Queue)> {
+        self.queues.iter().map(|(k, q)| (*k, &**q))
     }
 
     /// Queues whose head has been held longer than `limit`: a line each, with the waits that do

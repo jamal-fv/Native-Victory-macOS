@@ -15,57 +15,39 @@ type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 pub struct Metal {
     pub(crate) dev: Dev,
-    pub(crate) msc: Msc,
+    /// Opened at creation when installed; shader compilation reports the error if absent.
+    pub(crate) msc: Result<Msc, String>,
     /// Heap residency by `MTLResidencySet` (macOS 15+); off = `useResource` per encoder.
     pub(crate) residency_sets: bool,
+    /// The title's pool buffers in one set on every queue too (`VICTORY_METAL_RESIDENCY_SETS=1`);
+    /// off = named by the encoders that use them.
+    pub(crate) pool_sets: bool,
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
-    /// Indirect dispatches' group counts, checked on the GPU first ([`Metal::clamp_groups`]).
-    pub(crate) clamp: std::cell::OnceCell<Option<(Retained<ProtocolObject<dyn MTLComputePipelineState>>, Retained<ProtocolObject<dyn MTLBuffer>>)>>,
-    pub(crate) clamp_next: std::cell::Cell<usize>,
+    /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
+    pub(crate) archive: std::cell::OnceCell<Option<crate::archive::Archive>>,
+    /// `VICTORY_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
+    pub(crate) trace_fails: bool,
+    /// Pipeline state pointer to name, kept only when tracing.
+    pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
+    pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
+    pub(crate) gate:
+        std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
+    /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
+    #[allow(clippy::type_complexity)]
+    pub(crate) samplers: std::cell::RefCell<
+        Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
+    >,
 }
 
-/// Slots of the clamped group counts (16 bytes each), used in turn.
-pub(crate) const CLAMP_SLOTS: usize = 1 << 16;
-/// The buffer index of the group-count kernel's source (and the next, its slot).
-pub(crate) const CLAMP_SOURCE: usize = 29;
-
-impl Metal {
-    /// The kernel that copies an indirect dispatch's three group counts into a slot of its own,
-    /// zeroing them when they cannot be a dispatch the title meant (a count past 65535, or more
-    /// than 2^22 groups): counts read from memory nothing wrote (the work that writes them
-    /// dropped) made dispatches the GPU's watchdog ended as a hang, and its victims' fences with
-    /// them. And the slot it writes next.
-    pub(crate) fn clamp_groups(
-        &self,
-    ) -> Option<(&ProtocolObject<dyn MTLComputePipelineState>, &ProtocolObject<dyn MTLBuffer>, usize)> {
-        let made = self.clamp.get_or_init(|| {
-            let src = "#include <metal_stdlib>\nusing namespace metal;\n\
-                kernel void victory_clamp_groups(device const uint* s [[buffer(29)]], device uint* d [[buffer(30)]]) {\n\
-                  uint x = s[0], y = s[1], z = s[2];\n\
-                  ulong n = ulong(x) * ulong(y) * ulong(z);\n\
-                  bool bad = x > 65535u || y > 65535u || z > 65535u || n > (1ul << 22);\n\
-                  d[0] = bad ? 0u : x; d[1] = bad ? 0u : y; d[2] = bad ? 0u : z;\n\
-                }\n";
-            let lib = self
-                .dev
-                .newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(src), None)
-                .map_err(|e| eprintln!("metal: no group-count kernel: {}", e.localizedDescription()))
-                .ok()?;
-            let f = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("victory_clamp_groups"))?;
-            let pso = self.dev.newComputePipelineStateWithFunction_error(&f).ok()?;
-            let buf = self
-                .dev
-                .newBufferWithLength_options(CLAMP_SLOTS * 16, MTLResourceOptions::StorageModePrivate)?;
-            Some((pso, buf))
-        });
-        let (pso, buf) = made.as_ref()?;
-        let slot = self.clamp_next.get();
-        self.clamp_next.set((slot + 1) % CLAMP_SLOTS);
-        Some((pso, buf, slot * 16))
-    }
+/// Seconds since the first `Metal::new` (about process start), for the failure trace.
+pub(crate) fn since_start() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
 /// Counters of residency work.
@@ -73,6 +55,15 @@ impl Metal {
 pub struct ResidencyCounts {
     /// `useResource` calls on title buffers (compute, render and blit encoders).
     pub use_resource: u64,
+    /// Resources named to encoders for descriptor heaps without sets.
+    pub heap_resources: u64,
+    /// The most entries naming a resource, and the most distinct allocations they name, seen in
+    /// one heap named to an encoder.
+    pub heap_entries: u64,
+    pub heap_allocations: u64,
+    /// The most bytes one heap's set held when it was committed (the heap buffer and everything
+    /// its entries name: resident while a command buffer that uses the heap runs).
+    pub heap_set_bytes: u64,
     /// Buffers added to the pool set.
     pub added: u64,
     /// Queues the pool set was added to.
@@ -101,16 +92,22 @@ static LIBRARIES: AtomicU64 = AtomicU64::new(0);
 
 pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// Whether the pool residency set was added to it.
+    /// Whether the host orders its work: residency sets are in use (the heaps' own, and the
+    /// pool's once it was added to the queue).
     pub(crate) std::cell::Cell<bool>,
-    /// With the set, encoders no longer name the buffers they reach by address, and Metal's hazard
-    /// tracking cannot see those accesses: command buffers wait for the one before through this
-    /// event (and encoders within one through a fence), counted by `.3`.
-    pub(crate) Retained<ProtocolObject<dyn MTLEvent>>,
+    /// With sets, encoders no longer name what they reach through a heap or by address, and
+    /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
+    /// through this event (and encoders within one through a fence), counted by `.3`.
+    /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
+    pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
 );
 pub struct Fence(pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>);
-pub struct Pipeline(pub(crate) Retained<ProtocolObject<dyn MTLComputePipelineState>>);
+pub struct Pipeline(
+    pub(crate) Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// The shader's static samplers, which its argument buffer points at.
+    pub(crate) Option<crate::gfx::StaticSamplers>,
+);
 
 /// A wrapped range of title memory.
 pub struct Buffer {
@@ -135,26 +132,102 @@ impl Buffer {
     }
 }
 
+/// `MTLResidencySet` exists (macOS 15 and later).
+fn sets_supported(dev: &Dev) -> bool {
+    dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:))
+}
+
+/// The Mac's memory in bytes (`hw.memsize`), 0 if it cannot be read.
+fn physical_memory() -> u64 {
+    let (mut bytes, mut len) = (0u64, size_of::<u64>());
+    // SAFETY: `hw.memsize` is a 64-bit value, written into `bytes`.
+    let read = unsafe {
+        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    if read == 0 { bytes } else { 0 }
+}
+
+/// `(the heaps' residency sets, the pool's set on the queues)` for `VICTORY_METAL_RESIDENCY_SETS`
+/// (`asked`) on a Mac with `memory` bytes.
+///
+/// What a descriptor heap names is resident through the heap's own set, given to each command
+/// buffer that uses the heap, so residency follows the frame. Naming it to every encoder with
+/// `useResource` instead (`0`) cost the kernel about 155 ms per drawing render pass in GTA VI's
+/// world, whose heap names 37,000 allocations. The title's pool buffers stay named by the
+/// encoders that use them: in a set on the queue (`1`) all of title memory (about 6.7 GB) is
+/// resident for the whole process, which on an 18 GB Mac preceded
+/// `kIOGPUCommandBufferCallbackErrorTimeout` and `...OutOfMemory`.
+///
+/// Guess: the heaps' sets are safe from 32 GiB. The world's heap set holds 17 to 18 GB, more
+/// than a 16 or 18 GB Mac has, and none has run it: until one has, a smaller Mac keeps
+/// `useResource` unless `heap` asks for the sets.
+fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, bool) {
+    match asked {
+        Some("0") => (false, false),
+        Some("heap") => (supported, false),
+        Some(_) => (supported, supported),
+        None => (supported && memory >= 32 << 30, false),
+    }
+}
+
+impl Queue {
+    /// The value the queue's order event has reached and the number of command buffers encoded
+    /// with it: equal when every one of them has finished (0 and 0 when the host does not order).
+    pub fn order_state(&self) -> (u64, u64) {
+        (self.2.signaledValue(), self.3.get())
+    }
+}
+
 impl Metal {
     /// The system GPU and the installed converter (`VICTORY_MSC_DYLIB` overrides its path).
+    /// Succeeds even if the converter is not installed so non-shader Metal operations still work;
+    /// shader pipeline creation returns the load error instead of panicking.
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
-        let residency_sets = std::env::var_os("VICTORY_METAL_NO_RESIDENCY_SETS").is_none()
-            && dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:));
+        let asked = std::env::var("VICTORY_METAL_RESIDENCY_SETS").ok();
+        let memory = physical_memory();
+        let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let mode = match (residency_sets, pool_sets) {
+                (false, _) => "useResource per encoder",
+                (true, false) => "a set per heap",
+                (true, true) => "a set per heap and the pool's on the queues",
+            };
+            tracing::info!(
+                mode,
+                memory_gb = memory >> 30,
+                switch = asked.as_deref().unwrap_or("unset"),
+                "metal: residency of what descriptor heaps name (VICTORY_METAL_RESIDENCY_SETS: 0, heap or 1)"
+            );
+        });
         Ok(Metal {
             dev,
-            msc: Msc::open_default(),
+            msc: Msc::try_open_default(),
             residency_sets,
+            pool_sets,
             pool_set: Default::default(),
             counts: Default::default(),
-            clamp: Default::default(),
-            clamp_next: Default::default(),
+            archive: Default::default(),
+            trace_fails: {
+                since_start();
+                std::env::var_os("VICTORY_TRACE_GPU_FAILS").is_some()
+            },
+            pipe_names: Default::default(),
+            trace_enc: Default::default(),
+            gate: Default::default(),
+            samplers: Default::default(),
         })
+    }
+
+    pub(crate) fn msc(&self) -> Result<&Msc, String> {
+        self.msc.as_ref().map_err(Clone::clone)
     }
 
     fn compute_from(
         &self,
         converted: Result<(i32, Vec<u8>), crate::msc::ConvError>,
+        layout: Option<&RootLayout>,
     ) -> Result<Pipeline, String> {
         let (_, lib) = converted.map_err(|e| e.to_string())?;
         let l = self.load_library(&lib)?;
@@ -164,17 +237,40 @@ impl Metal {
             .next()
             .ok_or("converted library is empty")?;
         let f = l.newFunctionWithName(&name).ok_or("no function")?;
-        let p = self
-            .dev
-            .newComputePipelineStateWithFunction_error(&f)
-            .map_err(|e| e.localizedDescription().to_string())?;
-        Ok(Pipeline(p))
+        let p = match self.archive() {
+            Some(a) => a.compute(&self.dev, &f)?,
+            None => self
+                .dev
+                .newComputePipelineStateWithFunction_error(&f)
+                .map_err(|e| e.localizedDescription().to_string())?,
+        };
+        Ok(Pipeline(p, self.static_samplers(layout)?))
     }
 
-    /// Heap residency through `MTLResidencySet` (`true`) or `useResource` in every encoder (`false`).
+    /// The pipeline archive, if the cache is on.
+    pub(crate) fn archive(&self) -> Option<&crate::archive::Archive> {
+        self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
+    }
+
+    /// All residency through `MTLResidencySet` (`true`: the heaps' sets and the pool's on the
+    /// queues, where the system has sets) or `useResource` in every encoder (`false`).
     pub fn with_residency_sets(mut self, on: bool) -> Metal {
-        self.residency_sets = on;
+        self.residency_sets = on && sets_supported(&self.dev);
+        self.pool_sets = self.residency_sets;
         self
+    }
+
+    /// The heaps' sets alone, whatever the Mac's memory: what [`Metal::new`] chooses on a large one.
+    pub fn with_heap_sets(mut self) -> Metal {
+        self.residency_sets = sets_supported(&self.dev);
+        self.pool_sets = false;
+        self
+    }
+
+    /// Metal's own estimate of how much GPU memory this device can keep
+    /// resident at once, in bytes (`recommendedMaxWorkingSetSize`).
+    pub fn recommended_working_set(&self) -> u64 {
+        self.dev.recommendedMaxWorkingSetSize()
     }
 
     /// A metallib image to a library. shortcut: it goes through a file (no dispatch_data here); one
@@ -204,8 +300,11 @@ impl ComputeBackend for Metal {
 
     fn create_queue(&self) -> Result<Queue, String> {
         let q = self.dev.newCommandQueue().ok_or("newCommandQueue failed")?;
-        let order = self.dev.newEvent().ok_or("newEvent failed")?;
-        Ok(Queue(q, std::cell::Cell::new(false), order, std::cell::Cell::new(0)))
+        let order = self.dev.newSharedEvent().ok_or("newSharedEvent failed")?;
+        // With the heaps' sets alone the host orders the queue's work from the start; with the
+        // pool's set too, from when that set joins the queue (`make_resident`).
+        let ordered = self.residency_sets && !self.pool_sets;
+        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0)))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
@@ -234,8 +333,22 @@ impl ComputeBackend for Metal {
         })
     }
 
+    fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
+        let buf = self
+            .dev
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .ok_or("no host buffer")?;
+        let base = buf.contents().as_ptr().cast::<u8>();
+        let buffer = Buffer {
+            buf,
+            base,
+            resident: Default::default(),
+        };
+        Ok((buffer, base))
+    }
+
     fn make_resident(&self, queue: &Queue, buffers: &[&Buffer]) -> Result<(), String> {
-        if !self.residency_sets {
+        if !self.pool_sets {
             return Ok(());
         }
         let set = {
@@ -273,8 +386,15 @@ impl ComputeBackend for Metal {
         b.buf.gpuAddress() + (title as usize - b.base as usize) as u64
     }
 
+    fn name_pipeline(&self, p: &Pipeline, name: &str) {
+        if self.trace_fails {
+            let key = Retained::as_ptr(&p.0) as *const u8 as usize;
+            self.pipe_names.borrow_mut().insert(key, name.to_string());
+        }
+    }
+
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Pipeline, String> {
-        self.compute_from(self.msc.convert(dxil, None))
+        self.compute_from(self.msc()?.convert(dxil, None), None)
     }
 
     fn create_compute_pipeline_with(
@@ -282,7 +402,10 @@ impl ComputeBackend for Metal {
         dxil: &[u8],
         layout: &RootLayout,
     ) -> Result<Pipeline, String> {
-        self.compute_from(self.msc.convert_with(dxil, None, Some(layout)))
+        self.compute_from(
+            self.msc()?.convert_with(dxil, None, Some(layout)),
+            Some(layout),
+        )
     }
 
     fn submit(&self, queue: &Queue, work: &Submission<'_, Self>) -> Result<(), String> {
@@ -293,7 +416,6 @@ impl ComputeBackend for Metal {
                 waits: work.waits,
                 passes: &[Pass::Compute(work.dispatches)],
                 signals: work.signals,
-                label: None,
             },
         )
     }
@@ -383,6 +505,7 @@ mod tests {
             groups: [N / 64, 1, 1],
             threads_per_group: [64, 1, 1],
             indirect: None,
+            count: None,
         }
     }
 
@@ -500,5 +623,40 @@ mod tests {
         );
         // SUBS is even: the last write is array 0.
         assert!((0..N).all(|i| mem.get(0, i) == SUBS as u32));
+    }
+
+    /// The heaps' sets are the default only from 32 GiB (the world's set holds 17 to 18 GB), `heap`
+    /// forces them on any Mac, `0` names everything per encoder and `1` adds the pool's queue set.
+    #[test]
+    fn the_default_residency_mode_follows_the_macs_memory() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(residency_mode(None, true, 18 * GIB), (false, false));
+        assert_eq!(residency_mode(None, true, 32 * GIB), (true, false));
+        assert_eq!(residency_mode(None, false, 64 * GIB), (false, false));
+        assert_eq!(residency_mode(Some("heap"), true, 16 * GIB), (true, false));
+        assert_eq!(residency_mode(Some("heap"), false, 16 * GIB), (false, false));
+        assert_eq!(residency_mode(Some("0"), true, 64 * GIB), (false, false));
+        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, true));
+        assert!(physical_memory() >= GIB);
+    }
+
+    #[test]
+    fn missing_msc_returns_error_instead_of_panicking() {
+        let mut m = Metal::new().expect("Metal device available on macOS");
+        m.msc = crate::msc::Msc::open("/nonexistent/libmetalirconverter.dylib");
+        // Non-shader operations still succeed without MSC.
+        let q = m.create_queue().unwrap();
+        let f = m.create_fence(0).unwrap();
+        m.signal(&f, 1);
+        assert_eq!(m.completed(&f), 1);
+        drop(q);
+        // Shader conversion returns an Err instead of panicking.
+        assert!(m.create_compute_pipeline(AFFINE).is_err());
+    }
+
+    #[test]
+    fn recommended_working_set_is_nonzero_on_real_hardware() {
+        let m = Metal::new().expect("Metal device available on macOS");
+        assert!(m.recommended_working_set() > 0);
     }
 }

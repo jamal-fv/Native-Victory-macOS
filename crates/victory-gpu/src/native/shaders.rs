@@ -31,23 +31,38 @@ pub fn options() -> Options {
 
 /// A console shader container as DXIL for the native host.
 pub fn translate(container: &[u8]) -> Result<HostShader, String> {
-    victory_shader::emit::translate_with(container, options()).map_err(|e| e.to_string())
+    translate_cached(container, options())
+}
+
+/// [`victory_shader::emit::translate_with`] through the on-disk cache (`shader_cache::native_shader`):
+/// `o` is part of the key.
+fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
+    crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
+        victory_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
+    })
+}
+
+/// A compute shader's container translated for dispatches of thread counts
+/// (`Options::thread_counts`).
+pub fn translate_threads(container: &[u8]) -> Result<HostShader, String> {
+    translate_cached(container, Options { thread_counts: true, ..options() })
 }
 
 /// A guessed vertex shader's container translated to draw rectangle lists (`Options::rect_list`).
 pub fn translate_rect(container: &[u8]) -> Result<HostShader, String> {
-    victory_shader::emit::translate_with(container, Options { rect_list: true, ..options() }).map_err(|e| e.to_string())
+    translate_cached(container, Options { rect_list: true, ..options() })
 }
 
 /// A guessed vertex shader's container translated for rectangle lists or not, writing the
 /// `TEXCOORD` parameters in `extra` (bit n) too: those its pixel shader reads and it does not write.
 pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> Result<HostShader, String> {
-    victory_shader::emit::translate_with(container, Options { rect_list: rect, extra_params: extra, copy_params, ..options() })
-        .map_err(|e| e.to_string())
+    translate_cached(container, Options { rect_list: rect, extra_params: extra, copy_params, ..options() })
 }
 
 /// What the host cannot give a translated shader (the reason is the refusal's); `memory`: it can
-/// give the page table (compute and guessed graphics shaders).
+/// give the page table (compute and guessed graphics shaders). A shader that indexes the resource
+/// heap itself is not refused here: the bound heaps are at the converter's heap slots for every
+/// stage (`bind_root_render`, `bind_root` in `victory-metal`).
 pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
     if shader.memory_writes {
         return Some("marks the pages it writes (translated without zero_copy_memory)");
@@ -57,9 +72,6 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
     }
     if shader.view_addresses || shader.view_marks {
         return Some("needs view addresses or write marks");
-    }
-    if shader.heap {
-        return Some("indexes the descriptor heap itself");
     }
     None
 }
@@ -138,7 +150,10 @@ impl<B: PresentBackend> Title<B> {
     /// The compute pipeline of a translated shader: from the cache when its DXIL was converted
     /// before, else converted now. [`Pipe::Refused`] (counted) when the host cannot run it.
     pub fn compute_pipe(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
-        if let Some(why) = unsupported(shader, true) {
+        // shortcut: compute shaders indexing the heap itself stay refused (graphics ones run);
+        // lift it once a compute value test reads a heap-indexed view.
+        let why = unsupported(shader, true).or(shader.heap.then_some("indexes the descriptor heap itself"));
+        if let Some(why) = why {
             self.shaders.refuse(name, why.into());
             return Pipe::Refused;
         }
@@ -167,6 +182,7 @@ impl<B: PresentBackend> Title<B> {
         match made {
             Ok(pso) => {
                 self.shaders.pipelines += 1;
+                self.host.backend.name_pipeline(&pso, name);
                 Pipe::Compute(Rc::new(ComputePso {
                     pso,
                     threads,
@@ -241,7 +257,7 @@ impl<B: PresentBackend> Title<B> {
             return Pipe::Refused;
         }
         let color_state = g.color_state();
-        if std::env::var_os("VICTORY_TRACE_PIPES").is_some() {
+        if env_set!("VICTORY_TRACE_PIPES") {
             tracing::info!(name, stencil = ?g.stencil(), depth = ?g.depth_test(), ?color_state, "guessed pipeline state");
         }
         let vs_binding = Binding::of(vs);
