@@ -88,9 +88,9 @@ extern __thread u64 rt_resume_ret_va;
 extern __thread int rt_resume_call;
 void rt_resume_enter(Cpu *c) __attribute__((noreturn));
 /* An integer divide error (#DE) in lifted code: the registers are spilled and `ip` is the guest address of the
- * instruction. Raises EXCEPTION_INT_DIVIDE_BY_ZERO (or EXCEPTION_INT_OVERFLOW when the divisor was not zero) through the
- * fault hook; without a hook it traps. A handler that continues execution re-runs the instruction. */
-void rt_de(Cpu *c, u64 ip, int overflow) __attribute__((noreturn));
+ * instruction. With VICTORY_SKIP_DIV0 (default on) soft-returns so host udiv continues (SIGFPE soft-skips).
+ * Otherwise raises EXCEPTION_INT_DIVIDE_BY_ZERO / INT_OVERFLOW through the fault hook (noreturn path). */
+void rt_de(Cpu *c, u64 ip, int overflow);
 #define RT_DE(ip, ovf) do { SPILL(); rt_de(c, (ip) - IMAGE_BASE + (u64)IMG, (ovf)); } while (0)
 /* The guest frame that called a host function which called back into the guest (rt_call_guest): an unwind that
  * reaches the callback's bottom (a zero return address at `slot`) continues in the frame that made the host call,

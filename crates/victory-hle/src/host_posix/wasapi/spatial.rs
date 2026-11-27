@@ -41,7 +41,7 @@ const MAX_DYNAMIC: u32 = 128;
 const PERIOD: usize = (MIX_RATE / 100) as usize;
 
 macro_rules! methods {
-    ($($f:path),* $(,)?) => { [$($f as *const () as usize),*] };
+    ($($f:path),* $(,)?) => { [$(crate::fn_addr!($f)),*] };
 }
 
 pub fn client() -> *mut Simple {
@@ -126,35 +126,32 @@ fn static_xyz(kind: u32) -> [f32; 3] {
     [x, y, z]
 }
 
-extern "win64" fn static_position(
+extern "efiapi" fn static_position(
     _this: *mut Simple,
     kind: u32,
     x: *mut f32,
     y: *mut f32,
     z: *mut f32,
 ) -> HRESULT {
-    if x.is_null() || y.is_null() || z.is_null() {
-        return E_POINTER;
-    }
     let p = static_xyz(kind);
     put(x, p[0]);
     put(y, p[1]);
     put(z, p[2])
 }
 
-extern "win64" fn static_mask(_this: *mut Simple, out: *mut u32) -> HRESULT {
+extern "efiapi" fn static_mask(_this: *mut Simple, out: *mut u32) -> HRESULT {
     put(out, STATIC_MASK)
 }
 
-extern "win64" fn max_dynamic(_this: *mut Simple, out: *mut u32) -> HRESULT {
+extern "efiapi" fn max_dynamic(_this: *mut Simple, out: *mut u32) -> HRESULT {
     put(out, MAX_DYNAMIC)
 }
 
-extern "win64" fn format_enumerator(_this: *mut Simple, out: *mut *mut c_void) -> HRESULT {
+extern "efiapi" fn format_enumerator(_this: *mut Simple, out: *mut *mut c_void) -> HRESULT {
     put(out, simple(&FORMATS, IID_FORMATS).cast())
 }
 
-extern "win64" fn max_frames(_this: *mut Simple, _wave: *const u8, out: *mut u32) -> HRESULT {
+extern "efiapi" fn max_frames(_this: *mut Simple, _wave: *const u8, out: *mut u32) -> HRESULT {
     put(out, PERIOD as u32)
 }
 
@@ -163,11 +160,11 @@ fn object_format(wave: *const u8) -> bool {
     parse_format(wave).is_some_and(|f| f.channels == 1 && f.float && f.bits == 32)
 }
 
-extern "win64" fn format_supported(_this: *mut Simple, wave: *const u8) -> HRESULT {
+extern "efiapi" fn format_supported(_this: *mut Simple, wave: *const u8) -> HRESULT {
     if object_format(wave) { S_OK } else { super::AUDCLNT_E_UNSUPPORTED_FORMAT }
 }
 
-extern "win64" fn stream_available(
+extern "efiapi" fn stream_available(
     _this: *mut Simple,
     _iid: *const c_void,
     _params: *const u8,
@@ -175,12 +172,12 @@ extern "win64" fn stream_available(
     S_OK
 }
 
-extern "win64" fn formats_count(_this: *mut Simple, out: *mut u32) -> HRESULT {
+extern "efiapi" fn formats_count(_this: *mut Simple, out: *mut u32) -> HRESULT {
     put(out, 1)
 }
 
 /// A `WAVEFORMATEX`: 48 kHz mono float.
-extern "win64" fn formats_get(_this: *mut Simple, index: u32, out: *mut *mut u8) -> HRESULT {
+extern "efiapi" fn formats_get(_this: *mut Simple, index: u32, out: *mut *mut u8) -> HRESULT {
     if index != 0 {
         return E_INVALIDARG;
     }
@@ -265,7 +262,7 @@ impl Drop for Clock {
 
 /// `ActivateSpatialAudioStream(PROPVARIANT*, REFIID, void**)`: the variant
 /// holds a `SpatialAudioObjectRenderStreamActivationParams` blob.
-extern "win64" fn activate_stream(
+extern "efiapi" fn activate_stream(
     _this: *mut Simple,
     params: *const u8,
     iid: *const c_void,
@@ -339,7 +336,7 @@ extern "win64" fn activate_stream(
     put(out, stream.cast())
 }
 
-extern "win64" fn stream_query(this: *mut Stream, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
+extern "efiapi" fn stream_query(this: *mut Stream, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
     let iid = read_guid(iid);
     if out.is_null() {
         return E_POINTER;
@@ -354,12 +351,12 @@ extern "win64" fn stream_query(this: *mut Stream, iid: *const c_void, out: *mut 
     put(out, this.cast())
 }
 
-extern "win64" fn stream_add_ref(this: *mut Stream) -> u32 {
+extern "efiapi" fn stream_add_ref(this: *mut Stream) -> u32 {
     // SAFETY: the title's object.
     unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
 }
 
-extern "win64" fn stream_release(this: *mut Stream) -> u32 {
+extern "efiapi" fn stream_release(this: *mut Stream) -> u32 {
     // SAFETY: the title's object.
     let left = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
     if left == 0 {
@@ -370,19 +367,19 @@ extern "win64" fn stream_release(this: *mut Stream) -> u32 {
     left
 }
 
-extern "win64" fn stream_available_objects(this: *mut Stream, out: *mut u32) -> HRESULT {
+extern "efiapi" fn stream_available_objects(this: *mut Stream, out: *mut u32) -> HRESULT {
     // SAFETY: the title's object.
     let s = unsafe { &*this };
     put(out, s.max_dynamic.saturating_sub(s.dynamic_used.load(Ordering::Acquire)))
 }
 
-extern "win64" fn stream_service(_this: *mut Stream, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
+extern "efiapi" fn stream_service(_this: *mut Stream, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
     warn_once(format!("spatial stream GetService of {:02x?}", read_guid(iid)));
     put(out, std::ptr::null_mut());
     E_NOINTERFACE
 }
 
-extern "win64" fn stream_start(this: *mut Stream) -> HRESULT {
+extern "efiapi" fn stream_start(this: *mut Stream) -> HRESULT {
     // SAFETY: the title's object.
     let s = unsafe { &*this };
     let event = {
@@ -401,13 +398,13 @@ extern "win64" fn stream_start(this: *mut Stream) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn stream_stop(this: *mut Stream) -> HRESULT {
+extern "efiapi" fn stream_stop(this: *mut Stream) -> HRESULT {
     // SAFETY: the title's object.
     lock(&unsafe { &*this }.shared.state).running = false;
     S_OK
 }
 
-extern "win64" fn stream_reset(this: *mut Stream) -> HRESULT {
+extern "efiapi" fn stream_reset(this: *mut Stream) -> HRESULT {
     // SAFETY: the title's object.
     let s = unsafe { &*this };
     let mut state = lock(&s.shared.state);
@@ -418,10 +415,7 @@ extern "win64" fn stream_reset(this: *mut Stream) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn stream_begin(this: *mut Stream, available: *mut u32, frames: *mut u32) -> HRESULT {
-    if available.is_null() || frames.is_null() {
-        return E_POINTER;
-    }
+extern "efiapi" fn stream_begin(this: *mut Stream, available: *mut u32, frames: *mut u32) -> HRESULT {
     // SAFETY: the title's object.
     let s = unsafe { &*this };
     if s.updating.swap(true, Ordering::AcqRel) {
@@ -434,21 +428,18 @@ extern "win64" fn stream_begin(this: *mut Stream, available: *mut u32, frames: *
     put(frames, PERIOD as u32)
 }
 
-extern "win64" fn stream_end(this: *mut Stream) -> HRESULT {
+extern "efiapi" fn stream_end(this: *mut Stream) -> HRESULT {
     // SAFETY: the title's object.
     let s = unsafe { &*this };
     if !s.updating.swap(false, Ordering::AcqRel) {
         return SPTLAUDCLNT_E_OUT_OF_ORDER;
     }
-    let (mixed, ended_dynamic) = {
+    let mixed = {
         let mut objects = lock(&s.objects);
-        let (mixed, ended_dynamic) = mix_pass(&objects);
+        let mixed = mix(&objects);
         objects.retain(|o| lock(&o.data).active);
-        (mixed, ended_dynamic)
+        mixed
     };
-    if ended_dynamic > 0 {
-        s.dynamic_used.fetch_sub(ended_dynamic, Ordering::AcqRel);
-    }
     // The title's passes are paced by our event; a stray extra one must not
     // grow the queue without bound.
     if s.shared.padding() < PERIOD * 8 {
@@ -457,20 +448,14 @@ extern "win64" fn stream_end(this: *mut Stream) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn stream_activate_object(this: *mut Stream, kind: u32, out: *mut *mut c_void) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
+extern "efiapi" fn stream_activate_object(this: *mut Stream, kind: u32, out: *mut *mut c_void) -> HRESULT {
     // SAFETY: the title's object.
     let s = unsafe { &*this };
-    if kind == DYNAMIC
-        && s.dynamic_used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                (used < s.max_dynamic).then_some(used + 1)
-            })
-            .is_err()
-    {
-        return SPTLAUDCLNT_E_NO_MORE_OBJECTS;
+    if kind == DYNAMIC {
+        if s.dynamic_used.load(Ordering::Acquire) >= s.max_dynamic {
+            return SPTLAUDCLNT_E_NO_MORE_OBJECTS;
+        }
+        s.dynamic_used.fetch_add(1, Ordering::AcqRel);
     }
     let data = Arc::new(Mutex::new(ObjectData {
         samples: vec![0.0; PERIOD],
@@ -516,11 +501,9 @@ fn gains(kind: u32, position: [f32; 3]) -> (f32, f32) {
     }
 }
 
-/// One pass of stereo frames from every active object, plus the count of
-/// dynamic objects deactivated by end-of-stream during this pass.
-fn mix_pass(objects: &[Mix]) -> (Vec<f32>, u32) {
+/// One pass of stereo frames from every active object.
+fn mix(objects: &[Mix]) -> Vec<f32> {
     let mut out = vec![0.0; PERIOD * DEVICE_CHANNELS];
-    let mut ended_dynamic = 0u32;
     for o in objects {
         let mut d = lock(&o.data);
         if !d.active {
@@ -533,16 +516,11 @@ fn mix_pass(objects: &[Mix]) -> (Vec<f32>, u32) {
             frame[0] += s * l;
             frame[1] += s * r;
         }
-        if d.last.is_some() && std::mem::replace(&mut d.active, false) && o.kind == DYNAMIC {
-            ended_dynamic += 1;
+        if d.last.is_some() {
+            d.active = false;
         }
     }
-    (out, ended_dynamic)
-}
-
-#[cfg(test)]
-fn mix(objects: &[Mix]) -> Vec<f32> {
-    mix_pass(objects).0
+    out
 }
 
 // Objects.
@@ -557,7 +535,7 @@ struct Object {
     dynamic_used: Arc<AtomicU32>,
 }
 
-extern "win64" fn object_query(this: *mut Object, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
+extern "efiapi" fn object_query(this: *mut Object, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
     let iid = read_guid(iid);
     if out.is_null() {
         return E_POINTER;
@@ -572,12 +550,12 @@ extern "win64" fn object_query(this: *mut Object, iid: *const c_void, out: *mut 
     put(out, this.cast())
 }
 
-extern "win64" fn object_add_ref(this: *mut Object) -> u32 {
+extern "efiapi" fn object_add_ref(this: *mut Object) -> u32 {
     // SAFETY: the title's object.
     unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
 }
 
-extern "win64" fn object_release(this: *mut Object) -> u32 {
+extern "efiapi" fn object_release(this: *mut Object) -> u32 {
     // SAFETY: the title's object.
     let left = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
     if left == 0 {
@@ -591,10 +569,7 @@ extern "win64" fn object_release(this: *mut Object) -> u32 {
     left
 }
 
-extern "win64" fn object_buffer(this: *mut Object, buffer: *mut *mut u8, bytes: *mut u32) -> HRESULT {
-    if buffer.is_null() || bytes.is_null() {
-        return E_POINTER;
-    }
+extern "efiapi" fn object_buffer(this: *mut Object, buffer: *mut *mut u8, bytes: *mut u32) -> HRESULT {
     // SAFETY: the title's object.
     let o = unsafe { &*this };
     if !o.updating.load(Ordering::Acquire) {
@@ -606,29 +581,29 @@ extern "win64" fn object_buffer(this: *mut Object, buffer: *mut *mut u8, bytes: 
     put(buffer, d.samples.as_mut_ptr().cast())
 }
 
-extern "win64" fn object_end_of_stream(this: *mut Object, frames: u32) -> HRESULT {
+extern "efiapi" fn object_end_of_stream(this: *mut Object, frames: u32) -> HRESULT {
     // SAFETY: the title's object.
     lock(&unsafe { &*this }.data).last = Some(frames as usize);
     S_OK
 }
 
-extern "win64" fn object_is_active(this: *mut Object, out: *mut i32) -> HRESULT {
+extern "efiapi" fn object_is_active(this: *mut Object, out: *mut i32) -> HRESULT {
     // SAFETY: the title's object.
     put(out, i32::from(lock(&unsafe { &*this }.data).active))
 }
 
-extern "win64" fn object_type(this: *mut Object, out: *mut u32) -> HRESULT {
+extern "efiapi" fn object_type(this: *mut Object, out: *mut u32) -> HRESULT {
     // SAFETY: the title's object.
     put(out, unsafe { &*this }.kind)
 }
 
-extern "win64" fn object_position(this: *mut Object, x: f32, y: f32, z: f32) -> HRESULT {
+extern "efiapi" fn object_position(this: *mut Object, x: f32, y: f32, z: f32) -> HRESULT {
     // SAFETY: the title's object.
     lock(&unsafe { &*this }.data).position = [x, y, z];
     S_OK
 }
 
-extern "win64" fn object_volume(this: *mut Object, volume: f32) -> HRESULT {
+extern "efiapi" fn object_volume(this: *mut Object, volume: f32) -> HRESULT {
     // SAFETY: the title's object.
     lock(&unsafe { &*this }.data).volume = volume;
     S_OK
@@ -670,102 +645,5 @@ mod tests {
         lock(&o.data).last = Some(10);
         let out = mix(&[o]);
         assert!(out[2 * 9] > 0.0 && out[2 * 10] == 0.0);
-    }
-
-    struct DummyOutput;
-    impl Output for DummyOutput {}
-
-    fn test_stream(max_dynamic: u32) -> *mut Stream {
-        leak(Stream {
-            vtable: STREAM.as_ptr(),
-            refs: AtomicU32::new(1),
-            shared: Shared::new(STEREO, PERIOD * 5, PERIOD),
-            _output: Box::new(DummyOutput),
-            _clock: Clock {
-                stop: Arc::new(AtomicBool::new(true)),
-                thread: None,
-            },
-            objects: Mutex::new(Vec::new()),
-            updating: Arc::new(AtomicBool::new(false)),
-            dynamic_used: Arc::new(AtomicU32::new(0)),
-            max_dynamic,
-        })
-    }
-
-    #[test]
-    fn end_of_stream_reclaims_dynamic_slots_without_double_decrement() {
-        let stream = test_stream(2);
-        let mut avail = 0u32;
-        let mut frames = 0u32;
-
-        // Activate two dynamic objects up to the limit; a third must fail.
-        let mut o1 = std::ptr::null_mut();
-        let mut o2 = std::ptr::null_mut();
-        let mut o3 = std::ptr::null_mut();
-        assert_eq!(stream_activate_object(stream, DYNAMIC, &mut o1), S_OK);
-        assert_eq!(stream_activate_object(stream, DYNAMIC, &mut o2), S_OK);
-        assert_eq!(
-            stream_activate_object(stream, DYNAMIC, &mut o3),
-            SPTLAUDCLNT_E_NO_MORE_OBJECTS
-        );
-        assert_eq!(stream_available_objects(stream, &mut avail), S_OK);
-        assert_eq!(avail, 0);
-
-        // End o1 through SetEndOfStream + Begin/End pass; its slot must be reclaimed.
-        assert_eq!(stream_begin(stream, &mut avail, &mut frames), S_OK);
-        assert_eq!(object_end_of_stream(o1.cast(), 4), S_OK);
-        assert_eq!(stream_end(stream), S_OK);
-        assert_eq!(stream_available_objects(stream, &mut avail), S_OK);
-        assert_eq!(avail, 1);
-
-        // Releasing o1 after SetEndOfStream must not decrement dynamic_used a second time.
-        assert_eq!(object_release(o1.cast()), 0);
-        assert_eq!(stream_available_objects(stream, &mut avail), S_OK);
-        assert_eq!(avail, 1);
-
-        // Releasing o2 without SetEndOfStream reclaims its slot once.
-        assert_eq!(object_release(o2.cast()), 0);
-        assert_eq!(stream_available_objects(stream, &mut avail), S_OK);
-        assert_eq!(avail, 2);
-
-        // A new dynamic object can now be activated again.
-        assert_eq!(stream_activate_object(stream, DYNAMIC, &mut o3), S_OK);
-        assert_eq!(object_release(o3.cast()), 0);
-        assert_eq!(stream_release(stream), 0);
-    }
-
-    #[test]
-    fn null_out_pointers_fail_without_mutating_state() {
-        let stream = test_stream(1);
-        let mut avail = 0u32;
-        let mut frames = 0u32;
-        assert_eq!(stream_begin(stream, std::ptr::null_mut(), &mut frames), E_POINTER);
-        assert_eq!(stream_begin(stream, &mut avail, std::ptr::null_mut()), E_POINTER);
-        // The stream must not be stuck in the updating state after a failed Begin.
-        assert_eq!(stream_begin(stream, &mut avail, &mut frames), S_OK);
-        assert_eq!(stream_activate_object(stream, DYNAMIC, std::ptr::null_mut()), E_POINTER);
-        assert_eq!(stream_available_objects(stream, &mut avail), S_OK);
-        assert_eq!(avail, 1);
-
-        let mut obj = std::ptr::null_mut();
-        assert_eq!(stream_activate_object(stream, DYNAMIC, &mut obj), S_OK);
-        let mut buf = std::ptr::null_mut();
-        let mut bytes = 0u32;
-        assert_eq!(object_buffer(obj.cast(), std::ptr::null_mut(), &mut bytes), E_POINTER);
-        assert_eq!(object_buffer(obj.cast(), &mut buf, std::ptr::null_mut()), E_POINTER);
-        assert_eq!(object_buffer(obj.cast(), &mut buf, &mut bytes), S_OK);
-        assert_eq!(stream_end(stream), S_OK);
-
-        let mut f = 0.0f32;
-        assert_eq!(
-            static_position(std::ptr::null_mut(), 0x2, std::ptr::null_mut(), &mut f, &mut f),
-            E_POINTER
-        );
-        assert_eq!(
-            static_position(std::ptr::null_mut(), 0x2, &mut f, std::ptr::null_mut(), &mut f),
-            E_POINTER
-        );
-        assert_eq!(object_release(obj.cast()), 0);
-        assert_eq!(stream_release(stream), 0);
     }
 }

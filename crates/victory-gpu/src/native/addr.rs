@@ -21,18 +21,13 @@
 //! * `Options::zero_copy_memory`: the shader marks no pages and binds no bitmap, so the table is
 //!   all the host binds besides the heap.
 //!
-//! A heap's table ([`Table`]) is built whole once and then kept current in place: when the pool
-//! table changed, the host rewrites the entries of the pages whose mappings changed, in the buffer
-//! the GPU reads (as a console's GPU sees the title map and unmap pages at once). At 64 KiB a page
-//! and 8 bytes an entry, 16 GiB of mappings is 2 MiB of words. A 64 KiB title page shows a pool only
-//! if all of it shows one run of that pool (one mapping, or mappings that follow each other in title
-//! memory and in the pool); any other page (a pool boundary, a hole) is a null page. [`build`] is the
-//! whole-table form of the same layout, for mappings taken as they are.
+//! The table is rebuilt (into a new buffer: the GPU may still read the old one) when the pool table
+//! changed since it was made. shortcut: whole, not incrementally; at 64 KiB a page and 8 bytes an
+//! entry, 16 GiB of mappings is 2 MiB of words. A 64 KiB title page that is not wholly inside one
+//! mapping of one pool (mappings of 16 KiB granularity, or a pool boundary) is a null page.
 
 use std::rc::Rc;
 use victory_backend::backend::ComputeBackend;
-
-use super::memory::PageTarget;
 
 /// Bytes of a title page of the table (the console's allocation granularity).
 pub const PAGE: u64 = 1 << 16;
@@ -174,188 +169,14 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
     words
 }
 
-/// Blocks a [`Table`] has room for at first (two MiB of entries, besides level 1); it doubles when
-/// the title's mappings reach more 256 MiB regions than that.
-const FIRST_BLOCKS: usize = 64;
-/// Blocks any table can use: one per level-1 entry, and the null block.
-const MAX_BLOCKS: usize = LEVEL_1 + 1;
-
-/// The page table of one resource heap (its view indices are that heap's), kept current in place:
-/// the host writes only the pages whose mappings changed ([`super::memory::PoolTable::pages_since`])
-/// into the buffer the GPU reads, as the console's own page tables change under GPU work when the
-/// title maps memory. Rebuilding a table for every change of the pool table (each mapping the
-/// title's streaming makes) cost a snapshot of every mapping and a new buffer, under the pool and
-/// title locks, many times per submission; and a buffer superseded more than a few times behind the
-/// GPU was freed while queued work still read it. A buffer that must grow is copied into one twice
-/// its size, and the old one is kept for the work that may still read it.
-pub struct Table<B: ComputeBackend> {
-    pages: Rc<Pages<B>>,
-    /// Superseded buffers, for the work queued before they were.
-    // shortcut: kept as long as the table; it grows a few times at most (it doubles, to MAX_BLOCKS).
-    old: Vec<Rc<Pages<B>>>,
-    /// Level 1 as the buffer has it: the block of each 256 MiB of title addresses (0: none).
-    level1: Vec<u32>,
-    /// Blocks in use, the null block 0 included, and blocks the buffer has room for.
-    blocks: usize,
-    capacity: usize,
-    /// The heap's title entries: its pair 0 (the null view) is at this index.
-    first: u32,
-    /// The pool-table generation the table is current for.
-    pub generation: u64,
-    /// Pages left null because no view pair was left for their pool and chunk.
-    pub unpaired: u64,
-}
-
-impl<B: ComputeBackend> Table<B> {
-    /// The table of a heap of `first` title entries, showing `pages` (current for `generation`).
-    pub fn new(
-        backend: &B,
-        first: u32,
-        generation: u64,
-        pages: &[(u64, PageTarget)],
-        pairs: &mut Pairs,
-    ) -> Result<Table<B>, String> {
-        let mut table = Table {
-            pages: Rc::new(Self::alloc(backend, first, FIRST_BLOCKS)?),
-            old: Vec::new(),
-            level1: vec![0; LEVEL_1],
-            blocks: 1,
-            capacity: FIRST_BLOCKS,
-            first,
-            generation,
-            unpaired: 0,
-        };
-        for &(page, target) in pages {
-            table.set(backend, page, Some(target), pairs)?;
-        }
-        Ok(table)
-    }
-
-    /// The buffer the GPU reads now.
-    pub fn buffer(&self) -> &Rc<Pages<B>> {
-        &self.pages
-    }
-
-    /// Blocks in use (the null block included) and superseded buffers kept.
-    pub fn size(&self) -> (usize, usize) {
-        (self.blocks, self.old.len())
-    }
-
-    /// A buffer with room for `blocks` blocks: level 1 all block 0, every entry the null view.
-    fn alloc(backend: &B, first: u32, blocks: usize) -> Result<Pages<B>, String> {
-        let words = LEVEL_1 + blocks * BLOCK;
-        let pages = Pages::new(backend, words * 4)?;
-        let null = pair_index(first, 0);
-        let mut block = vec![0u32; BLOCK];
-        for e in block.chunks_exact_mut(2) {
-            e[0] = null;
-        }
-        for b in 0..blocks {
-            pages.write_at(LEVEL_1 + b * BLOCK, &block);
-        }
-        Ok(pages)
-    }
-
-    fn at(block: usize, page: u64) -> usize {
-        LEVEL_1 + block * BLOCK + 2 * ((page >> 16) as usize & 0xFFF)
-    }
-
-    /// Writes what the 64 KiB title page `page` shows (`None`: nothing, the null view). Pages above
-    /// 40 bits are never looked up (the translator sends them to block 0).
-    pub fn set(
-        &mut self,
-        backend: &B,
-        page: u64,
-        target: Option<PageTarget>,
-        pairs: &mut Pairs,
-    ) -> Result<(), String> {
-        if page >> 40 != 0 {
-            return Ok(());
-        }
-        let null = [pair_index(self.first, 0), 0];
-        let entry = match target {
-            None => null,
-            Some(t) => {
-                let key = PairKey {
-                    pool: t.pool,
-                    base: t.base,
-                    len: t.pool_len,
-                    chunk: t.pool_at / CHUNK,
-                };
-                match pairs.pair(key) {
-                    Some(pair) => {
-                        let in_view = t.pool_at - key.chunk * CHUNK;
-                        [pair_index(self.first, pair), (page as u32).wrapping_sub(in_view as u32)]
-                    }
-                    None => {
-                        self.unpaired += 1;
-                        null
-                    }
-                }
-            }
-        };
-        let l1 = (page >> 28) as usize;
-        if self.level1[l1] != 0 {
-            self.pages.write_entry(Self::at(self.level1[l1] as usize, page), entry);
-            return Ok(());
-        }
-        if entry == null {
-            // Its block is the null block already.
-            return Ok(());
-        }
-        if self.blocks == self.capacity {
-            self.grow(backend)?;
-        }
-        let block = self.blocks;
-        self.blocks += 1;
-        // The new block's entries are null already: the entry, then level 1 points at the block (so
-        // a lookup never reads a block before its entry is in).
-        self.pages.write_entry(Self::at(block, page), entry);
-        self.pages.write_at(l1, &[block as u32]);
-        self.level1[l1] = block as u32;
-        Ok(())
-    }
-
-    fn grow(&mut self, backend: &B) -> Result<(), String> {
-        let capacity = (self.capacity * 2).min(MAX_BLOCKS);
-        if capacity <= self.capacity {
-            return Err("a page table has a block for every 256 MiB already".into());
-        }
-        let bigger = Self::alloc(backend, self.first, capacity)?;
-        bigger.copy_from(&self.pages, LEVEL_1 + self.blocks * BLOCK);
-        let old = std::mem::replace(&mut self.pages, Rc::new(bigger));
-        self.old.push(old);
-        self.capacity = capacity;
-        Ok(())
-    }
-
-    /// The words the GPU reads, as far as they are in use (for tests and checks).
-    pub fn words(&self) -> Vec<u32> {
-        self.pages.read(LEVEL_1 + self.blocks * BLOCK)
-    }
-}
-
 /// A root SRV or UAV address as the translator's root views want it (`emit`, "Root SRVs and root
 /// UAVs"): the heap index of the view pair's SRV (the UAV is the next entry) and the byte offset of
-/// the address in the view. The first containing mapping wins. An unmapped address gets the null
-/// view at offset 0.
+/// the address in the view. An address no mapping shows is the null view at offset 0.
 pub fn root_view(maps: &[Mapping], pairs: &mut Pairs, first: u32, address: u64) -> (u32, u32) {
-    let mapping = maps.iter().find(|m| address >= m.at && address - m.at < m.len);
-    mapped_root_view(mapping, pairs, first, address)
-}
-
-/// Root view in a pool-table snapshot: starts are strictly increasing and no range extends
-/// past the next start, so only the last mapping starting at or before the address can contain it.
-#[cfg(test)]
-fn sorted_root_view(maps: &[Mapping], pairs: &mut Pairs, first: u32, address: u64) -> (u32, u32) {
-    let end = maps.partition_point(|m| m.at <= address);
-    let mapping = maps[..end].last().filter(|m| address - m.at < m.len);
-    mapped_root_view(mapping, pairs, first, address)
-}
-
-pub(super) fn mapped_root_view(mapping: Option<&Mapping>, pairs: &mut Pairs, first: u32, address: u64) -> (u32, u32) {
     let null = (pair_index(first, 0), 0);
-    let Some(m) = mapping else { return null };
+    let Some(m) = maps.iter().find(|m| address >= m.at && address - m.at < m.len) else {
+        return null;
+    };
     let pool_at = m.offset + (address - m.at);
     let key = PairKey {
         pool: m.pool,
@@ -366,30 +187,6 @@ pub(super) fn mapped_root_view(mapping: Option<&Mapping>, pairs: &mut Pairs, fir
     match pairs.pair(key) {
         Some(pair) => (pair_index(first, pair), (pool_at - key.chunk * CHUNK) as u32),
         None => null,
-    }
-}
-
-/// `VICTORY_TRACE_ROOT_SPAN`: how far from `address` the title's range stays linear in the pool the
-/// mapping holding it shows (the next mappings start where the last ended, in the same pool, at the
-/// pool offset that follows), up to `limit` bytes; the mapping holding `address`, and the one the
-/// title has at the end of the run (`None`: nothing mapped there). `None` if nothing holds `address`.
-/// `sorted`: indices of `maps` by address.
-pub fn linear_run(
-    maps: &[Mapping],
-    sorted: &[usize],
-    address: u64,
-    limit: u64,
-) -> Option<(u64, Mapping, Option<Mapping>)> {
-    let m = *maps.iter().find(|m| address >= m.at && address - m.at < m.len)?;
-    let (mut end, mut pool_end) = (m.at + m.len, m.offset + m.len);
-    loop {
-        let from = sorted.partition_point(|&i| maps[i].at < end);
-        let mut at_end = sorted[from..].iter().map(|&i| maps[i]).take_while(|n| n.at == end);
-        let first = at_end.clone().next();
-        match at_end.find(|n| n.pool == m.pool && n.offset == pool_end) {
-            Some(n) if end - address < limit => (end, pool_end) = (end + n.len, pool_end + n.len),
-            _ => return Some((end - address, m, first)),
-        }
     }
 }
 
@@ -439,40 +236,6 @@ impl<B: ComputeBackend> Pages<B> {
         // SAFETY: inside the buffer `buf` keeps; the GPU does not read a table before it is bound.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), self.ptr.cast(), words.len()) };
     }
-
-    /// Writes `words` from word `index` on, each word in one store (the GPU may be reading them).
-    pub fn write_at(&self, index: usize, words: &[u32]) {
-        assert!((index + words.len()) * 4 <= self.layout.size());
-        let at = self.ptr.cast::<u32>();
-        for (i, &w) in words.iter().enumerate() {
-            // SAFETY: inside the allocation, aligned (the allocation is page aligned).
-            unsafe { at.add(index + i).write_volatile(w) };
-        }
-    }
-
-    /// Writes the two-word entry at the even word `index` in one store, so a lookup the GPU makes
-    /// meanwhile sees the old entry or the new one, not half of each.
-    pub fn write_entry(&self, index: usize, entry: [u32; 2]) {
-        assert!(index.is_multiple_of(2) && (index + 2) * 4 <= self.layout.size());
-        let value = u64::from(entry[0]) | u64::from(entry[1]) << 32;
-        // SAFETY: inside the allocation, 8-byte aligned (an even word of a page-aligned allocation).
-        unsafe { self.ptr.cast::<u64>().add(index / 2).write_volatile(value.to_le()) };
-    }
-
-    /// Copies the first `words` words of `other` here.
-    pub fn copy_from(&self, other: &Pages<B>, words: usize) {
-        assert!(words * 4 <= self.layout.size() && words * 4 <= other.layout.size());
-        // SAFETY: inside both allocations, which are distinct.
-        unsafe { std::ptr::copy_nonoverlapping(other.ptr.cast::<u32>(), self.ptr.cast::<u32>(), words) };
-    }
-
-    /// The first `words` words.
-    pub fn read(&self, words: usize) -> Vec<u32> {
-        assert!(words * 4 <= self.layout.size());
-        let at = self.ptr.cast::<u32>();
-        // SAFETY: inside the allocation, aligned.
-        (0..words).map(|i| unsafe { at.add(i).read_volatile() }).collect()
-    }
 }
 
 #[cfg(test)]
@@ -495,61 +258,6 @@ mod tests {
         assert_eq!(root_view(&maps, &mut pairs, first, 0x20_0000_0010).0, pair_index(first, 2));
         // Nothing mapped: the null view.
         assert_eq!(root_view(&maps, &mut pairs, first, 0x30_0000_0000), (pair_index(first, 0), 0));
-    }
-
-    #[test]
-    fn sorted_root_views_match_linear_lookup_at_mapping_and_chunk_boundaries() {
-        let start = (1 << 32) + 100;
-        let maps = [
-            map(start, 0, 1, 16, 0),
-            map(start + 2, 8, 2, CHUNK + 4, CHUNK - 4),
-            map(start + 10, 3, 3, 32, 17),
-            map(start + 14, 0, 4, 16, 0),
-            map(start + 17, 2, 2, CHUNK + 4, 1),
-        ];
-        // Try every prefix so each mapping is also tested as the final entry, and the table can be empty.
-        for len in 0..=maps.len() {
-            let maps = &maps[..len];
-            let (mut sorted, mut linear) = (Pairs::default(), Pairs::default());
-            for address in (start - 1..=start + 20).chain([0, u64::MAX]) {
-                assert_eq!(
-                    sorted_root_view(maps, &mut sorted, FIRST, address),
-                    root_view(maps, &mut linear, FIRST, address),
-                    "len {len}, address {address:#x}"
-                );
-                assert_eq!(sorted.keys, linear.keys);
-            }
-        }
-    }
-
-    #[test]
-    fn root_view_uses_the_first_match_in_an_unsorted_slice() {
-        let maps = [map(12, 4, 1, 32, 23), map(10, 10, 2, 16, 0)];
-        let mut pairs = Pairs::default();
-        assert_eq!(root_view(&maps, &mut pairs, FIRST, 13), (pair_index(FIRST, 1), 24));
-        assert_eq!(pairs.keys[0].unwrap().pool, 1);
-    }
-
-    #[test]
-    fn a_linear_run_follows_mappings_that_continue_the_pool() {
-        // 64 KiB of pool 10 at its offset 0x10000, the next 64 KiB continuing it, then a 64 KiB
-        // that is pool 10 elsewhere (an alias), then pool 11.
-        let maps = [
-            map(0x8_0000_0000, PAGE, 10, 1 << 30, 0x1_0000),
-            map(0x8_0002_0000, PAGE, 10, 1 << 30, 0x9_0000),
-            map(0x8_0001_0000, PAGE, 10, 1 << 30, 0x2_0000),
-            map(0x8_0003_0000, PAGE, 11, PAGE, 0),
-        ];
-        let mut sorted: Vec<usize> = (0..maps.len()).collect();
-        sorted.sort_by_key(|&i| maps[i].at);
-        let (run, m, next) = linear_run(&maps, &sorted, 0x8_0000_0100, 1 << 20).unwrap();
-        assert_eq!((run, m.offset), (2 * PAGE - 0x100, 0x1_0000));
-        assert_eq!(next.map(|n| n.offset), Some(0x9_0000));
-        // Stops once the limit is reached; nothing mapped is None.
-        assert_eq!(linear_run(&maps, &sorted, 0x8_0000_0100, 0x100).unwrap().0, PAGE - 0x100);
-        let (run, _, next) = linear_run(&maps, &sorted, 0x8_0003_0000, 1 << 20).unwrap();
-        assert_eq!((run, next.is_none()), (PAGE, true));
-        assert!(linear_run(&maps, &sorted, 0x9_0000_0000, 1 << 20).is_none());
     }
 
     /// Where a heap of a thousand title entries has its pairs.

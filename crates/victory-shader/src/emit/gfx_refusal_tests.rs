@@ -49,39 +49,6 @@ fn packed_fmac_takes_constant_operands() {
     }
 }
 
-/// Joins of values with no DXIL form are all found by one lowering pass, however many there are:
-/// a pass for each made pixel shaders with some hundreds of them take 40 s instead of 0.2 s.
-/// Here a branch's arm copies a descriptor's dword (nothing the host has) to 32 SGPRs, each
-/// joined after it with what it held on entry and copied to a VGPR nothing reads.
-#[test]
-fn joins_without_a_value_are_found_in_one_pass() {
-    use crate::native::tests::{fspx, fspx_resource};
-    let program = |joins: u32| {
-        let mut code = vec![
-            0xBE85_0380, // s_mov_b32 s5, 0
-            0xF408_0202,
-            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
-            0xBE8C_0380, // s_mov_b32 s12, 0
-            0xBF06_800C, // s_cmp_eq_u32 s12, 0
-            0xBF85_0000 | joins, // s_cbranch_scc1 past the arm
-        ];
-        code.extend((0..joins).map(|k| 0xBE80_0308 | (20 + k) << 16)); // s_mov_b32 s(20 + k), s8
-        code.extend((0..joins).map(|k| 0x7E00_0200 | (1 + k) << 17 | (20 + k))); // v_mov_b32 v(1 + k), s(20 + k)
-        code.extend([
-            0xE070_0000,
-            0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
-            0xBF81_0000, // s_endpgm
-        ]);
-        let table = [fspx_resource(3, 3, 0, 0, 4, 0)];
-        let part = fspx(&bytes_of(&code), 5 << 1, [1, 1, 1], true, &table);
-        crate::dxbc::build(&[(FourCC::ACCC, &part)])
-    };
-    for joins in [1, 32] {
-        translate_with(&program(joins), Options::default()).unwrap();
-        assert_eq!(lower::PASSES.get(), 2, "{joins} joins");
-    }
-}
-
 #[test]
 fn guessed_pixel_computed_buffer_loads_use_title_memory() {
     let mut meta = [0u8; 0x30];
@@ -912,19 +879,6 @@ fn refusal2_pixel_system_inputs_lower_when_declared() {
     }
 }
 
-#[test]
-fn signed_flbit_i64_lowers_in_pixel_shader() {
-    let code = [
-        0xBF06_8002, // s_cmp_eq_u32 s2, 0
-        0xBE84_1800, // s_flbit_i32_i64 s4, s[0:1]
-        0x7E00_0204, // v_mov_b32 v0, s4
-        0x7E02_02FD, // v_mov_b32 v1, src_scc
-        0xF800_180F, 0x0100_0100, // exp mrt0 v0, v1, v0, v1 done vm
-        0xBF81_0000,
-    ];
-    lower_ps(&code, false, vec![root_const(0, 3)], vec![], 0, 0, vec![], false).unwrap();
-}
-
 /// `s_absdiff_i32` translates (values: `victory-gpu` `addr_tests`).
 #[test]
 fn absdiff_translates() {
@@ -987,27 +941,6 @@ fn lds_instructions_addressed_by_m0_translate() {
     );
 }
 
-/// Some of the title's compute programs append to a counter in LDS without setting M0 (the counter
-/// at 0 + offset, zeroed and read there by address): M0 read before it is written is LDS address 0,
-/// not "a hardware SGPR input".
-#[test]
-fn an_append_with_m0_never_set_addresses_lds_from_0() {
-    use crate::native::tests::{fspx, fspx_resource};
-    let code = [
-        0xBE85_0380, // s_mov_b32 s5, 0
-        0xF408_0202,
-        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
-        0xD8F8_0004, 0x0100_0000, // ds_append v1 offset:4
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0xE070_0000,
-        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
-        0xBF81_0000, // s_endpgm
-    ];
-    let resources = [fspx_resource(3, 3, 0, 0, 4, 0)];
-    let part = fspx(&bytes_of(&code), 1 << 15 | 5 << 1, [32, 1, 1], true, &resources);
-    translate_with(&crate::dxbc::build(&[(FourCC::ACCC, &part)]), Options::default()).unwrap();
-}
-
 /// A loaded buffer descriptor whose stride the program clears (`s_and_b32` of dword 1 with
 /// 0xc000ffff, a title's form) is the loaded view read raw, the index adding nothing (RDNA2 ISA
 /// 8.1.5): its dword loads translate, by index or by offset. A mask that clears only part of the
@@ -1053,55 +986,6 @@ fn a_descriptor_with_its_stride_cleared_reads_the_loaded_view_raw() {
     assert!(base.contains("dword 1 masked or merged"), "{base}");
     let format = refused(program(0xC000_FFFF, typed));
     assert!(format.contains("dword 1 masked or merged"), "{format}");
-}
-
-/// A buffer descriptor made raw (stride cleared, records times max(stride, 1), bounds in bytes:
-/// a title's form before typed loads too) read by a typed load that names its own format
-/// (`tbuffer_load_format_*`, by offset) is the loaded view read by bytes. A
-/// `buffer_load_format_*`, which reads the view's elements by its format, stays refused.
-#[test]
-fn a_descriptor_made_raw_serves_a_typed_load_of_its_own_format() {
-    use crate::native::tests::{fspx, fspx_resource};
-    let program = |load: u32| {
-        let code = [
-            0xBE85_0380, // s_mov_b32 s5, 0
-            0xF408_0202,
-            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
-            0xF408_0302,
-            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
-            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-            0x9390_FF0D,
-            0x000E_0010, // s_bfe_u32 s16, s13, 0x000e0010
-            0x8490_8110, // s_max_u32 s16, s16, 1
-            0x870D_FF0D,
-            0xC000_FFFF, // s_and_b32 s13, s13, 0xc000ffff
-            0x870F_FF0F,
-            0xCFFF_FFFF, // s_and_b32 s15, s15, 0xcfffffff
-            0x930E_100E, // s_mul_i32 s14, s14, s16
-            0x880F_FF0F,
-            0x3000_0000, // s_or_b32 s15, s15, 0x30000000
-            load,
-            0x8003_0100, // v1 from v0 through s[12:15], offen
-            0xBF8C_3F70, // s_waitcnt vmcnt(0)
-            0xE070_0000,
-            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
-            0xBF81_0000, // s_endpgm
-        ];
-        let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
-        let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
-        translate_with(&crate::dxbc::build(&[(FourCC::ACCC, &part)]), Options::default())
-    };
-    // tbuffer_load_format_x v1, v0, s[12:15], 0 offen format:[BUF_FMT_16_FLOAT]
-    program(0xE868_1000).unwrap();
-    // The same descriptor's dword loads translated before.
-    program(0xE030_1000).unwrap();
-    // buffer_load_format_x v1, v0, s[12:15], 0 offen
-    match program(0xE000_1000) {
-        Err(ShaderError::Unsupported { what, .. }) => {
-            assert!(what.contains("dword 1 masked or merged"), "{what}")
-        }
-        r => panic!("{:?}", r.err()),
-    }
 }
 
 #[test]
@@ -1852,22 +1736,6 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
     })
 }
 
-#[test]
-fn signed_i16_add_and_sub_lower_with_and_without_clamp() {
-    for (opcode, opsel) in [(0x30d, 0b0001), (0x30e, 0b1010)] {
-        for clamp in [false, true] {
-            let setup = [
-                0x7E02_02FF, 0xA1B2_C3D4, // v1: old destination
-                0x7E04_02FF, 0x7FFF_8000, // v2: 32767 high, -32768 low
-                0x7E06_02FF, 0x0001_0001, // v3: 1 in either half
-                0xD400_0001 | opcode << 16 | u32::from(clamp) << 15 | opsel << 11,
-                0x0002_0702, // v1 = op(v2, v3)
-            ];
-            store_cs(4, &setup, [0xE070_0000, 0x8002_0100]).unwrap();
-        }
-    }
-}
-
 /// Typed stores of one, two or three channels write the whole element (0 in
 /// the channels they do not name: `stride_tests` runs one), so they lower as
 /// the four-channel store does.
@@ -2417,52 +2285,46 @@ fn compute_root_constants_reach_the_user_data() {
     assert!(err.to_string().contains("a hardware SGPR input"), "{err}");
 }
 
-fn whole_wave_minimum(
-    setup: &[u32],
-    identity: u32,
-    selectors: u32,
-) -> Result<super::HostShader, ShaderError> {
-    use crate::native::tests::{fspx, fspx_resource};
-    let mut code = vec![
-        0xBE85_0380, // s_mov_b32 s5, 0
-        0xF408_0202,
-        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0x7D82_0085, // v_cmp_lt_u32 vcc_lo, 5, v0
-        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
-        0xBE82_3DC1, // s_or_saveexec_b32 s2, -1
-    ];
-    code.extend_from_slice(setup);
-    code.extend([0xD501_0001, 0x000A_0000 | identity]); // v_cndmask_b32 v1, identity, v0, s2
-    if identity == 255 {
-        code.push(i32::MAX as u32);
-    }
-    // Each row of 16 reduces in four butterflies.
-    for ctrl in [0xB1, 0x4E, 0x141, 0x140] {
-        code.extend([0x2202_02FA, 0xFF00_0001 | ctrl << 8]); // v_min_i32_dpp v1, v1, v1
-    }
-    code.extend([
-        0xD778_0002,
-        selectors,   // v_permlanex16_b32 v2, v1, src1, src2
-        0x2202_0501, // v_min_i32 v1, v1, v2
-        0xBEFE_0302, // s_mov_b32 exec_lo, s2
-        0xBEFE_030C, // s_mov_b32 exec_lo, s12
-        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
-        0xE070_1000,
-        0x8002_0103, // buffer_store_dword v1, v3, s[8:11], 0 offen
-        0xBF81_0000, // s_endpgm
-    ]);
-    let resources = [fspx_resource(3, 3, 0, 0, 4, 0)];
-    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
-    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
-    translate_with(&container, Options::default())
-}
-
 /// Reduce the active lanes with signed min. Each inactive lane contributes INT_MAX,
 /// supplied either directly to v_cndmask or through an SGPR in the whole-wave section.
 #[test]
 fn a_whole_wave_minimum_accepts_a_scalar_literal_identity() {
-    let minimum = |setup: &[u32], identity| whole_wave_minimum(setup, identity, 0x0305_8301);
+    use crate::native::tests::{fspx, fspx_resource};
+    let minimum = |setup: &[u32], identity: u32| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7D82_0085, // v_cmp_lt_u32 vcc_lo, 5, v0
+            0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+            0xBE82_3DC1, // s_or_saveexec_b32 s2, -1
+        ];
+        code.extend_from_slice(setup);
+        code.extend([0xD501_0001, 0x000A_0000 | identity]); // v_cndmask_b32 v1, identity, v0, s2
+        if identity == 255 {
+            code.push(i32::MAX as u32);
+        }
+        // Each row of 16 reduces in four butterflies.
+        for ctrl in [0xB1, 0x4E, 0x141, 0x140] {
+            code.extend([0x2202_02FA, 0xFF00_0001 | ctrl << 8]); // v_min_i32_dpp v1, v1, v1
+        }
+        code.extend([
+            0xD778_0002,
+            0x0305_8301, // v_permlanex16_b32 v2, v1, -1, -1
+            0x2202_0501, // v_min_i32 v1, v1, v2
+            0xBEFE_0302, // s_mov_b32 exec_lo, s2
+            0xBEFE_030C, // s_mov_b32 exec_lo, s12
+            0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+            0xE070_1000,
+            0x8002_0103, // buffer_store_dword v1, v3, s[8:11], 0 offen
+            0xBF81_0000, // s_endpgm
+        ]);
+        let resources = [fspx_resource(3, 3, 0, 0, 4, 0)];
+        let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+        let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+        translate_with(&container, Options::default())
+    };
     let direct = minimum(&[], 255).expect("literal identity");
     let moved = minimum(&[0xBE86_03FF, 0x7FFF_FFFF], 6).expect("s_mov_b32 s6, INT_MAX");
     assert_eq!(moved.dxil, direct.dxil);
@@ -2485,35 +2347,6 @@ fn a_whole_wave_minimum_accepts_a_scalar_literal_identity() {
     let dynamic = minimum(&[0xBE86_0302], 6); // s_mov_b32 s6, s2 (saved EXEC)
     assert!(matches!(dynamic, Err(ShaderError::Unsupported { what, .. })
         if what.ends_with("a scalar ALU result")));
-}
-
-#[test]
-fn a_whole_wave_minimum_requires_constant_sgpr_permlane_selectors() {
-    let setup = [
-        0xBE86_03C1, // s_mov_b32 s6, -1
-        0xBE87_03FF,
-        0x7654_3210, // s_mov_b32 s7, 0x76543210
-    ];
-
-    // s2 holds the saved EXEC mask from the lane comparison.
-    let err = whole_wave_minimum(&setup, 255, 0x001C_0501) // v_permlanex16_b32 v2, v1, s2, s7
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ShaderError::Unsupported {
-                what: "a whole-wave section step the simulation does not follow: a v_permlane with computed lane selects",
-                ..
-            }
-        ),
-        "{err}"
-    );
-
-    let direct = whole_wave_minimum(&[], 255, 0x0305_8301) // v_permlanex16_b32 v2, v1, -1, -1
-        .expect("inline selectors lower");
-    let moved = whole_wave_minimum(&setup, 255, 0x001C_0D01) // v_permlanex16_b32 v2, v1, s6, s7
-        .expect("constant SGPR selectors lower");
-    assert_eq!(moved.dxil, direct.dxil);
 }
 
 /// A value a whole-wave section leaves without a shape is refused naming the
@@ -2604,107 +2437,12 @@ fn a_cross_lane_operation_outside_compute_says_which_and_where() {
     }
 }
 
-/// A pixel program reads lane 31 of a whole-wave minimum in a second section: every lane of
-/// the first section's result holds the minimum, so the lane read is the reduction itself, with
-/// no read of a console lane (`WaveReadLaneAt`) in the host's wave. Outside a section too.
+/// A `v_mul_f32` butterfly over the wave, as `WaveActiveProduct` expands, is
+/// the product of the lanes: it lowers like the sum and min/max sections.
 #[test]
-fn a_pixel_program_reads_a_lane_of_a_whole_wave_reduction_as_the_reduction() {
-    let mut code = vec![
-        0xBE82_3DC1, // s_or_saveexec_b32 s2, -1
-        0xD501_0001, 0x000A_00C1, // v_cndmask_b32 v1, -1, v0, s2
-    ];
-    // Each row of 16 reduces in four butterflies.
-    for ctrl in [0xB1, 0x4E, 0x141, 0x140] {
-        code.extend([0x2602_02FA, 0xFF00_0001 | ctrl << 8]); // v_min_u32_dpp v1, v1, v1
-    }
-    code.extend([
-        0xD778_0002, 0x0305_8301, // v_permlanex16_b32 v2, v1, -1, -1
-        0x2602_0501, // v_min_u32 v1, v1, v2
-        0xBEFE_0302, // s_mov_b32 exec_lo, s2
-        0xBE83_3DC1, // s_or_saveexec_b32 s3, -1
-        0xD760_0004, 0x0001_3F01, // v_readlane_b32 s4, v1, 31
-        0xBEFE_0303, // s_mov_b32 exec_lo, s3
-        0x7E02_0204, // v_mov_b32 v1, s4
-        0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
-        0xBF81_0000, // s_endpgm
-    ]);
-    // The same read outside a section, under the program's EXEC.
-    let mut bare = code.clone();
-    bare.retain(|&w| w != 0xBE83_3DC1 && w != 0xBEFE_0303);
-    for code in [code, bare] {
-        let l = lower_ps(&code, false, vec![], vec![], 0, 0, vec![], false).expect("lowers");
-        assert!(!l.wave_active_calls.is_empty());
-        assert!(l.wave_read_lane_calls.is_empty(), "{:?}", l.wave_read_lane_calls);
-    }
-}
-
-/// A wave64 pixel program's loop carries a mask that is SCC's all-or-nothing on entry and
-/// `s_mov_b64 -1` on the way round. The structure cannot join it (it is not a function of fixed
-/// lane bits), and the host's lanes are not the console's, but data of every lane or none is that
-/// bit in any lane. Any other constant stays refused.
-#[test]
-fn a_pixel_program_joins_a_loop_mask_of_all_lanes_or_none_on_the_hosts_lanes() {
-    let program = |back: u32| {
-        [
-            0x7E08_0500, // v_readfirstlane_b32 s4, v0
-            0xBF06_8004, // s_cmp_eq_u32 s4, 0
-            0x8586_80C1, // s_cselect_b64 s[6:7], -1, 0
-            0xBE88_0383, // s_mov_b32 s8, 3
-            0x7E02_0280, // v_mov_b32 v1, 0
-            // loop:
-            0x4A04_0281, // v_add_nc_u32 v2, 1, v1
-            0xD501_0001, 0x001A_0501, // v_cndmask_b32 v1, v1, v2, s[6:7]
-            0xBE86_0400 | back, // s_mov_b64 s[6:7], back
-            0x8088_8108, // s_sub_u32 s8, s8, 1
-            0xBF07_8008, // s_cmp_lg_u32 s8, 0
-            0xBF85_FFF9, // s_cbranch_scc1 loop
-            0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
-            0xBF81_0000, // s_endpgm
-        ]
-    };
-    let ps = |code: &[u32]| lower_ps(code, true, vec![], vec![], 0, 0, vec![], false);
-    ps(&program(0xC1)).unwrap_or_else(|e| panic!("-1: {e}"));
-    ps(&program(0x80)).unwrap_or_else(|e| panic!("0: {e}"));
-    let err = ps(&program(0x81)).err().expect("1 is some lanes").to_string();
-    assert!(err.contains("data, on the host's lanes"), "{err}");
-}
-
-/// A register holding data is reused as a mask in an if's then part, and the else part, a block
-/// further down, first clears its own lanes' bits of it (`s_andn2` by EXEC). No lane that skipped
-/// the then part reads the data, so the join needs no bit from that edge. With `s_and` by EXEC
-/// the else lanes read it, and that stays refused.
-#[test]
-fn a_pixel_program_joins_data_an_else_part_clears_with_its_exec() {
-    let program = |clear: u32| {
-        [
-            0x7E00_0500, // v_readfirstlane_b32 s0, v0
-            0xD404_0001, 0x0002_0300, // v_cmp_gt_f32 s1, v0, v1
-            0xBE82_3C01, // s_and_saveexec_b32 s2, s1
-            0xBF88_0001, // s_cbranch_execz else
-            0xBE80_03C1, // s_mov_b32 s0, -1
-            // else:
-            0x8A7E_7E02, // s_andn2_b32 exec_lo, s2, exec_lo
-            0xBF88_0004, // s_cbranch_execz end
-            0xD401_0003, 0x0002_0500, // v_cmp_lt_f32 s3, v0, v2
-            clear,       // s_andn2_b32 (or s_and_b32) s0, s0, exec_lo
-            0x8800_0300, // s_or_b32 s0, s0, s3
-            // end:
-            0xBEFE_0302, // s_mov_b32 exec_lo, s2
-            0xD501_0001, 0x0002_0300, // v_cndmask_b32 v1, v0, v1, s0
-            0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
-            0xBF81_0000, // s_endpgm
-        ]
-    };
-    let ps = |code: &[u32]| lower_ps(code, false, vec![], vec![], 0, 0, vec![], false);
-    ps(&program(0x8A00_7E00)).unwrap_or_else(|e| panic!("s_andn2: {e}"));
-    let err = ps(&program(0x8700_7E00)).err().expect("s_and keeps the data").to_string();
-    assert!(err.contains("data, on the host's lanes"), "{err}");
-}
-
-/// A WaveActiveProduct butterfly, followed by an optional step before restoring EXEC.
-fn whole_wave_product(step: &[u32]) -> Result<super::HostShader, ShaderError> {
+fn whole_wave_float_products_lower() {
     use crate::native::tests::{fspx, fspx_resource};
-    let mut code = vec![
+    let code = [
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
         0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -2722,107 +2460,15 @@ fn whole_wave_product(step: &[u32]) -> Result<super::HostShader, ShaderError> {
         0xD778_0002,
         0x0305_8301, // v_permlanex16_b32 v2, v1, -1, -1
         0x1002_0501, // v_mul_f32_e32 v1, v1, v2
-    ];
-    code.extend_from_slice(step);
-    code.extend([
         0xBEFE_0302, // s_mov_b32 exec_lo, s2
         0xE070_0000,
         0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
         0xBF81_0000, // s_endpgm
-    ]);
+    ];
     let resources = [fspx_resource(3, 3, 0, 0, 4, 0)];
     let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
     let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
-    translate_with(&container, Options::default())
-}
-
-#[test]
-fn whole_wave_float_products_lower() {
-    let product = whole_wave_product(&[]).expect("pure wave product");
-    let dead_move = whole_wave_product(&[0x7E04_0280]).expect("v_mov_b32 v2, 0");
-    assert_eq!(product.dxil, dead_move.dxil);
-}
-
-#[test]
-fn whole_wave_sections_refuse_unmodeled_effects_at_the_instruction() {
-    for (name, step) in [
-        ("buffer_store_dword", &[0xE070_0004, 0x8002_0100][..]),
-        ("buffer_atomic_add", &[0xE0C8_4004, 0x8002_0000]), // glc, unused result in v0
-        ("global_store_dword", &[0xDC70_8000, 0x007D_0100]),
-        ("image_store", &[0xF020_9F08, 0x0002_0100]),
-        ("exp", &[0xF800_1890, 0x0000_0000]), // exp null, done vm
-        ("ds_write_b32", &[0xD834_0000, 0x0000_0001]),
-        ("s_barrier", &[0xBF8A_0000]),
-        ("s_setreg_imm32_b32", &[0xBA80_0881, 3]), // change FP rounding mode
-    ] {
-        let err = whole_wave_product(step).err();
-        assert!(
-            matches!(err, Some(ShaderError::Unsupported { offset: 68, what }) if what == name),
-            "{name}: {err:?}"
-        );
-    }
-}
-
-/// A wave64 compute program of `threads` lanes with five root-constant SGPRs (`s[2:3]` an
-/// address), through `emit_with` as `translate_with` runs it on a 32-lane host.
-fn emit_wave64_cs(words: &[u32], threads: u32, lds: bool) -> Result<super::HostShader, ShaderError> {
-    let native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: true,
-        vgprs: 16,
-        layout: vec![root_const(0, 5)],
-        used: vec![],
-        io: StageIo::Cs(ComputeIo { rsrc2: u32::from(lds) << 15 | 5 << 1, threads: [threads, 1, 1] }),
-        code: bytes_of(words),
-    };
-    let p = ir::build(&native.code, true, native.vgprs)?;
-    let st = structure::structure(&p)?;
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    let io = io::raise(&p, &native)?;
-    let mut empty = b"DXBC".to_vec();
-    empty.extend([0; 16]);
-    empty.extend([1, 0, 0, 0]);
-    empty.extend(32u32.to_le_bytes());
-    empty.extend(0u32.to_le_bytes());
-    let c = Container::parse(&empty)?;
-    super::emit_with(&c, &native, &p, &st, &io, &res, Options { wave32_host: true, ..Options::default() })
-}
-
-/// Lanes below 40 read lane 35 and `exec_hi` as data behind an EXEC branch (`lockstep.rs`): the
-/// halves no longer meet at the exchange on the fast path, so the lockstep one translates it.
-pub(crate) const LOCKSTEP_READLANE: &[u32] = &[
-    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
-    0x4A06_00FF,
-    0x0000_03E8, // v_add_nc_u32 v3, 1000, v0
-    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
-    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
-    0xBF88_0008, // s_cbranch_execz 8
-    0xD760_0006,
-    0x0001_4703, // v_readlane_b32 s6, v3, 35
-    0x7E04_0206, // v_mov_b32 v2, s6
-    0xDC70_8000,
-    0x0002_0201, // global_store_dword v1, v2, s[2:3]
-    0x7E04_027F, // v_mov_b32 v2, exec_hi
-    0xDC70_8100,
-    0x0002_0201, // global_store_dword v1, v2, s[2:3] offset:256
-    0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
-    0xBF81_0000, // s_endpgm
-];
-
-#[test]
-fn a_lane_read_behind_an_exec_branch_translates_in_lockstep() {
-    if let Err(e) = emit_wave64_cs(LOCKSTEP_READLANE, 64, false) {
+    if let Err(e) = translate_with(&container, Options::default()) {
         panic!("{e}");
     }
-}
-
-#[test]
-fn divergent_readlane_in_a_two_wave_group_is_refused() {
-    // Only local IDs 0..40 enter the branch. They should all read 1035 from lane 35;
-    // the second console wave skips the branch and cannot join a group-wide barrier.
-    let err = emit_wave64_cs(LOCKSTEP_READLANE, 128, false).err();
-    assert!(
-        matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
-        "expected a divergent exchange refusal, got {err:?}",
-    );
 }

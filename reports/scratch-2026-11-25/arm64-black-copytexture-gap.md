@@ -1,0 +1,1 @@
+../../../../reports/scratch-2026-11-25/arm64-black-copytexture-gap.md

@@ -166,22 +166,6 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if env_set!("VICTORY_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
-    // One submission at a time, in the order they came: the lock below is let go while the
-    // textures are read, and the next submission must not overtake this one meanwhile.
-    static ORDER: Mutex<()> = Mutex::new(());
-    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-    // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
-    // test's submission with textures read but not yet uploaded would upset: there the lock is
-    // kept from the probes to the uploads (`Title::submit`).
-    let unlocked = !cfg!(test);
-    if unlocked {
-        let jobs = with_title(|t| t.sync_jobs()).unwrap_or_default();
-        for batch in super::textures::batches(jobs) {
-            // Without the lock: the title's other threads go on recording.
-            let prepared = super::textures::prepare(&batch);
-            with_title(|t| t.sync_apply(prepared));
-        }
-    }
     with_title(|t| {
         if t.ensure_queue(queue as usize).is_err() {
             return;
@@ -191,11 +175,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let list = crate::list::native(l);
             segments.extend(list.lock().unwrap_or_else(|e| e.into_inner()).segments());
         }
-        if unlocked {
-            t.submit_synced(queue as usize, segments);
-        } else {
-            t.submit(queue as usize, segments);
-        }
+        t.submit(queue as usize, segments);
         // `VICTORY_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
         // interval, so the title's first store into each is seen.
         if super::descriptor_trace::sites() {
@@ -347,7 +327,7 @@ fn dump_title_memory(stats: &std::collections::HashMap<usize, [u32; 3]>) {
 /// `VICTORY_DUMP_TARGETS=<dir>,<seconds>`: once, at the first present after that many seconds,
 /// every 8-bit colour target drawn to since the last present is written as `<dir>/t<n>.ppm`; HDR
 /// and 10-bit targets (DXGI 2, 10, 24, 26) are tone-mapped into `..._f<format>.ppm`, their range logged.
-fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
+fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>, presented: Option<usize>) {
     use std::sync::atomic::AtomicBool;
     static DONE: AtomicBool = AtomicBool::new(false);
     static LAST: Mutex<Option<u64>> = Mutex::new(None);
@@ -368,13 +348,31 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
         return;
     }
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    // Prefer max-draws colour RT (293: presented/largest were clear; content RTs had draws).
+    let full = std::env::var_os("VICTORY_DUMP_FULL").is_some();
+    let mut keys: Vec<usize> = stats.keys().copied().collect();
+    keys.sort_by_key(|k| {
+        let draws = stats.get(k).map(|[d, _, _]| *d).unwrap_or(0);
+        let area = crate::resource::texture_info(*k as This)
+            .map(|i| (i.width as u64).saturating_mul(i.height as u64))
+            .unwrap_or(0);
+        std::cmp::Reverse((draws, area))
+    });
+    let mut dumped = 0usize;
     with_title(|t| {
-        for (n, key) in stats.keys().enumerate() {
-            let Some(info) = crate::resource::texture_info(*key as This) else { continue };
+        for (n, key) in keys.into_iter().enumerate() {
+            if !full && dumped > 0 {
+                break;
+            }
+            let Some(info) = crate::resource::texture_info(key as This) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
+            let is_presented = presented == Some(key);
+            if !full && dumped == 0 && w.saturating_mul(h) > 3840 * 2160 {
+                tracing::info!(n, key = format!("{key:#x}"), w, h, "target dump skipped (>4K)");
+                continue;
+            }
             if matches!(info.format, 2 | 10 | 24 | 26) {
-                // HDR and 10-bit targets: tone-mapped to 8 bits, with their range logged.
-                let Some(tex) = t.texture_of(*key) else { continue };
+                let Some(tex) = t.texture_of(key) else { continue };
                 let bpp = match info.format { 2 => 16, 10 => 8, _ => 4 };
                 let mut raw = vec![0u8; w * h * bpp];
                 victory_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
@@ -389,25 +387,28 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 }
                 let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
                 out.extend(rgb.iter().flat_map(|c| c.map(|v| if v.is_finite() && v > 0.0 { ((v / (1.0 + v)).sqrt() * 255.0) as u8 } else { 0 })));
-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_f{}.ppm", info.memory as usize, info.format)), out);
-                tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, max, mean = sum / count.max(1) as f64, lit = lit as f64 / (rgb.len() * 3).max(1) as f64, "target dumped");
+                let path = std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_f{}.ppm", info.memory as usize, info.format));
+                tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, max, mean = sum / count.max(1) as f64, lit = lit as f64 / (rgb.len() * 3).max(1) as f64, presented = is_presented, "target dumped");
+                let _ = std::thread::Builder::new().name("victory-dump".into()).spawn(move || { let _ = std::fs::write(path, out); });
+                dumped += 1;
                 continue;
             }
             if !matches!(info.format, 28 | 87 | 91 | 29) {
                 continue;
             }
-            let Some(tex) = t.texture_of(*key) else { continue };
+            let Some(tex) = t.texture_of(key) else { continue };
             let mut px = vec![0u8; w * h * 4];
             victory_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut px, w * 4, w * h * 4);
             let bgra = matches!(info.format, 87 | 91);
-            let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-            out.extend(px.as_chunks::<4>().0.iter().flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
-            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}.ppm", info.memory as usize)), out);
-            // The alpha channel as grey.
-            let mut alpha = format!("P6\n{w} {h}\n255\n").into_bytes();
-            alpha.extend(px.as_chunks::<4>().0.iter().flat_map(|p| [p[3], p[3], p[3]]));
-            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_alpha.ppm", info.memory as usize)), alpha);
-            tracing::info!(n, key = format!("{key:#x}"), w, h, "target dumped");
+            let mem = info.memory as usize;
+            let dir = dir.clone();
+            tracing::info!(n, key = format!("{key:#x}"), w, h, presented = is_presented, "target dumped");
+            let _ = std::thread::Builder::new().name("victory-dump".into()).spawn(move || {
+                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                out.extend(px.as_chunks::<4>().0.iter().flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{mem:x}.ppm")), out);
+            });
+            dumped += 1;
         }
     });
 }
@@ -439,107 +440,8 @@ fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
 pub(crate) fn dropped_op(what: &str, dst: This, src: This) {
     crate::list::DROPPED_KINDS[3].fetch_add(1, Ordering::Relaxed);
     warn_once("a texture copy or resolve");
-    // Once per operation and title formats (0: a buffer or not a texture), so a refused kind of
-    // copy shows what it was.
-    static SEEN: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
-    let format = |r: This| crate::resource::texture_info(r).map_or(0, |i| i.format);
-    let key = (what.to_owned(), format(src), format(dst));
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&key) {
-        tracing::warn!(what, src_format = key.1, dst_format = key.2, "a texture copy refused (first of this kind)");
-        seen.push(key);
-    }
-    drop(seen);
     if tracing_targets() {
         DROPPED_OPS.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{what} {src:?}->{dst:?}"));
-    }
-}
-
-/// `VICTORY_TRACE_RECORD_WRITERS`: one compute program's dispatches since the last present, run
-/// or dropped: the buffers its tables hold for unordered access (title memory start and size),
-/// and the textures they hold as shader resources and for unordered access.
-#[derive(Default)]
-struct RecordDispatches {
-    buffers: std::collections::BTreeSet<(u64, u64)>,
-    reads: std::collections::BTreeSet<usize>,
-    writes: std::collections::BTreeSet<usize>,
-}
-
-/// `VICTORY_TRACE_RECORD_WRITERS`: the compute dispatches since the last present by program and
-/// outcome, and each indirect mesh execution's first record address with its records and how
-/// many had a group count of 0 in title memory as the execution was recorded.
-#[derive(Default)]
-struct RecordTrace {
-    dispatches: std::collections::BTreeMap<String, RecordDispatches>,
-    executions: std::collections::BTreeMap<u64, [u64; 2]>,
-}
-
-static RECORD_TRACE: Mutex<Option<RecordTrace>> = Mutex::new(None);
-
-fn tracing_record_writers() -> bool {
-    env_set!("VICTORY_TRACE_RECORD_WRITERS")
-}
-
-/// The records and zero records of the executions whose first record is inside one of `buffers`.
-fn records_in(buffers: &std::collections::BTreeSet<(u64, u64)>, executions: &std::collections::BTreeMap<u64, [u64; 2]>) -> [u64; 2] {
-    executions
-        .iter()
-        .filter(|(at, _)| buffers.iter().any(|&(start, size)| (start..start.saturating_add(size)).contains(at)))
-        .fold([0; 2], |a, (_, n)| [a[0] + n[0], a[1] + n[1]])
-}
-
-#[cfg(test)]
-#[test]
-fn records_are_counted_for_the_buffers_that_hold_their_first_record() {
-    let executions = [(0x1000, [4, 4]), (0x1ff4, [2, 1]), (0x2000, [8, 0])].into_iter().collect();
-    assert_eq!(records_in(&[(0x1000, 0x1000)].into_iter().collect(), &executions), [6, 5]);
-    assert_eq!(records_in(&[(0x1000, 0x1000), (0x1800, 0x1000)].into_iter().collect(), &executions), [14, 5]);
-    assert_eq!(records_in(&[(0x3000, 0x10), (u64::MAX, 2)].into_iter().collect(), &executions), [0, 0]);
-}
-
-fn trace_record_dispatch(t: &MetalTitle, l: &MetalList, outcome: &str) {
-    if !tracing_record_writers() {
-        return;
-    }
-    let (buffers, reads, writes) = t.host.table_views(l.list.compute_args());
-    let mut trace = RECORD_TRACE.lock().unwrap_or_else(|e| e.into_inner());
-    let d = trace.get_or_insert_default().dispatches.entry(format!("{:?} {outcome}", stage_hashes(l.pipeline))).or_default();
-    d.buffers.extend(buffers);
-    d.reads.extend(reads);
-    d.writes.extend(writes);
-}
-
-/// `VICTORY_TRACE_RECORD_WRITERS`, at each present: the frame's indirect mesh records and how
-/// many were 0 as recorded (the GPU may still write them: a culling pass that ran fills them
-/// later, one that was dropped never does); each compute program whose tables hold a record
-/// buffer for unordered access, with the records in those buffers and the textures it reads;
-/// and for each such texture, the compute programs that hold it for unordered access.
-#[inline(never)]
-fn trace_record_writers() {
-    let Some(trace) = RECORD_TRACE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    let total = trace.executions.values().fold([0u64; 2], |a, n| [a[0] + n[0], a[1] + n[1]]);
-    if total[0] == 0 {
-        return;
-    }
-    let texture = |r: usize| {
-        let i = crate::resource::texture_info(r as This);
-        let (f, w, h) = i.map_or((0, 0, 0), |i| (i.format, i.width, i.height));
-        format!("{r:#x} fmt {f} {w}x{h}")
-    };
-    tracing::info!(records = total[0], zero = total[1], "mesh records");
-    let mut read = std::collections::BTreeSet::new();
-    for (name, d) in &trace.dispatches {
-        let n = records_in(&d.buffers, &trace.executions);
-        if n[0] == 0 {
-            continue;
-        }
-        read.extend(&d.reads);
-        let reads: Vec<String> = d.reads.iter().map(|&r| texture(r)).collect();
-        tracing::info!(records = n[0], zero = n[1], holder = name, ?reads, "mesh record buffer holder");
-    }
-    for r in read {
-        let writers: Vec<&String> = trace.dispatches.iter().filter(|(_, d)| d.writes.contains(&r)).map(|(n, _)| n).collect();
-        tracing::info!(texture = texture(r), ?writers, "texture read by a mesh record buffer holder");
     }
 }
 
@@ -566,7 +468,7 @@ fn trace_present(resource: This) {
                 .collect()
         })
         .unwrap_or_default();
-        dump_targets(&stats);
+        dump_targets(&stats, Some(resource as usize));
         dump_title_memory(&stats);
         let pi = crate::resource::texture_info(resource);
         tracing::info!(
@@ -576,7 +478,6 @@ fn trace_present(resource: This) {
             targets = ?described,
             dropped_ops = ?ops.iter().take(8).collect::<Vec<_>>(),
             dropped = ops.len(),
-            copies = COPIES[1].swap(0, Ordering::Relaxed),
             ?reasons,
             "frame targets"
         );
@@ -622,6 +523,7 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 
 /// `PresentX` on title queue `queue`: title texture `resource` over the layer.
 pub(crate) fn present(queue: This, resource: This) {
+    let at = std::time::Instant::now();
     if present_every().is_some() {
         let mut shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
         if !shown.contains(&(resource as usize)) {
@@ -637,9 +539,6 @@ pub(crate) fn present(queue: This, resource: This) {
     if ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
-    if tracing_record_writers() {
-        trace_record_writers();
-    }
     if tracing_targets() {
         trace_present(resource);
     }
@@ -654,6 +553,17 @@ pub(crate) fn present(queue: This, resource: This) {
         }
         _ => {}
     }
+    super::perf::presented(at);
+}
+
+/// Frames, draws recorded, draws dropped, GPU µs since last hud call — for the window title bar.
+pub fn hud() -> (u64, u64, u64, u64) {
+    (
+        crate::queue::presented(),
+        RECORDED.load(Ordering::Relaxed),
+        DROPPED.load(Ordering::Relaxed),
+        victory_metal::gfx::take_gpu_us(),
+    )
 }
 
 /// Frames presented to the layer so far.
@@ -703,15 +613,19 @@ pub(crate) fn texture_created(res: This) {
 /// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
     with_list(this, |t, l| {
-        let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
+        let views: Vec<Option<(usize, u32)>> = color
+            .iter()
+            .map(|&h| crate::descriptor::rtv_record(h).map(|r| (r.resource as usize, r.format())))
+            .collect();
+        let keys: Vec<Option<usize>> = views.iter().map(|v| v.map(|(k, _)| k)).collect();
         let depth_key = crate::descriptor::dsv_record(depth).map(|r| r.resource as usize);
         let depth = depth_key.and_then(|k| t.texture_of(k));
-        l.target_keys = views.iter().flatten().map(|r| r.resource as usize).chain(depth_key).collect();
+        l.target_keys = keys.iter().flatten().copied().chain(depth_key).collect();
         // A view the host cannot make keeps its slot: binding the rest would move every later
         // target down one, and `SV_TargetN` would write a surface this pass does not own.
         let made: Option<Vec<_>> = views
             .iter()
-            .map(|slot| slot.and_then(|r| t.target_of(r)))
+            .map(|slot| slot.and_then(|(k, named)| t.target_of(k, named)))
             .collect();
         let Some(made) = made else {
             l.targets_ready = false;
@@ -736,18 +650,16 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
     });
 }
 
-/// `ClearRenderTargetView` against the attachment named by the descriptor.
-pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4], rects: &[crate::list::Rect]) {
+/// `ClearRenderTargetView`. shortcut: the whole target, whatever rectangles the title passes.
+pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4]) {
     with_list(this, |t, l| {
-        if let Some(record) = crate::descriptor::rtv_record(handle)
-            && let Some((texture, _)) = t.target_of(record)
+        if let Some((tex, _)) = crate::descriptor::rtv_record(handle)
+            .and_then(|r| t.target_of(r.resource as usize, r.format()))
         {
-            trace_bump(record.resource as usize, 1);
-            if rects.is_empty() {
-                l.list.clear_render_target(&texture, color);
-            } else {
-                l.list.clear_render_target_rects(&texture, color, rects);
+            if let Some(r) = crate::descriptor::rtv_record(handle) {
+                trace_bump(r.resource as usize, 1);
             }
+            l.list.clear_render_target(&tex, color);
         }
     });
 }
@@ -891,87 +803,13 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Metal> 
     if let Some(p) = t.console_pipes.get(&console_key) {
         return p.clone();
     }
-    // A cold first world frame binds ~1,300 pipelines; translating them all here holds the frame
-    // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
-    // not translated yet is put off: its work is dropped this time (not cached, so a later draw
-    // makes it), and its shaders go to the front of the prewarm pool.
-    let frame = crate::frame::current();
-    let left = frame_left();
-    if left.is_zero()
-        && let Some((stages, _)) = crate::pipeline::native_stages(key as This)
-        && stages.iter().any(|(_, s)| !s.native_ready())
-    {
-        for (_, s) in stages.iter().filter(|(_, s)| !s.native_ready()) {
-            crate::pipeline::prewarm_next(s);
-        }
-        let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
-            tracing::info!(frame, put_off = n, "pipelines put off for their translations so far");
-        }
-        return Pipe::Refused;
-    }
-    // A pipeline Metal is still compiling when the budget ends is put off the same way.
-    t.compile_wait = compile_wait(t);
-    let put_off = t.shaders.put_off;
     let (made, console) = make_pipe(t, key, targets);
-    if t.shaders.put_off != put_off {
-        return made;
-    }
     if console {
         t.console_pipes.insert(console_key, made.clone());
     } else {
         t.pipelines.insert(key, made.clone());
     }
     made
-}
-
-/// What the current frame has left of its budget for new pipelines (zero: spent).
-fn frame_left() -> std::time::Duration {
-    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).left(crate::frame::current(), std::time::Instant::now(), crate::prewarm::FIRST_BIND_BUDGET)
-}
-
-/// How long a new pipeline may hold the current frame while Metal makes it: what the frame has
-/// left of its budget; past it, the few ms a pipeline the disk cache and the archive hold takes
-/// (so a warm frame that outlasts its budget puts none off), until one is not made in them; then
-/// nothing. A cold world frame asks for some 800 past its budget: 20 ms each would be 16 s.
-fn compile_wait(t: &MetalTitle) -> std::time::Duration {
-    const ARCHIVED: std::time::Duration = std::time::Duration::from_millis(20);
-    /// The frame last past its budget, and the pipelines put off before that.
-    static PAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
-    let left = frame_left();
-    if !left.is_zero() {
-        return left;
-    }
-    let frame = crate::frame::current();
-    let mut past = PAST.lock().unwrap_or_else(|e| e.into_inner());
-    if past.0 != frame {
-        *past = (frame, t.shaders.put_off);
-    }
-    if past.1 == t.shaders.put_off { ARCHIVED } else { left }
-}
-
-/// When this frame made its first new pipeline, and pipelines put off since ([`pipe`]).
-static BUDGET: Mutex<crate::prewarm::FrameBudget> = Mutex::new(crate::prewarm::FrameBudget::new());
-static PUT_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Runs a translation `what` names on a thread of its own, once at a time per name, for a
-/// pipeline put off past the frame's budget ([`guess`]).
-fn put_off(what: String, translate: impl FnOnce() + Send + 'static) {
-    static RUNNING: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-    if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(what.clone()) {
-        return;
-    }
-    let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
-    if n.is_power_of_two() {
-        tracing::info!(put_off = n, "pipelines put off for their translations so far");
-    }
-    let _ = std::thread::Builder::new().name("shader-put-off".into()).spawn(move || {
-        crate::prewarm::lower_priority();
-        translate();
-        if let Some(r) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            r.remove(&what);
-        }
-    });
 }
 
 /// Work dropped because its pipeline has no host pipeline.
@@ -1042,16 +880,10 @@ pub(crate) fn draw_counts() -> (u64, u64, u64, u64) {
 pub(crate) fn log_draw_counts(frame: u64) {
     let (recorded, encoded, no_pipeline, no_texture) = draw_counts();
     let (mesh, mesh_indirect, _, copies, _) = crate::list::dropped_kinds();
-    let copies_recorded = COPIES[0].load(Ordering::Relaxed);
     let indirect = crate::list::indirect_dropped();
     let (r, heap_cleared) = with_title(|t| (t.host.backend.residency_counts(), t.host.cleared())).unwrap_or_default();
-    tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, heap_cleared, "native draws so far");
-    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *TRACE.get_or_init(|| std::env::var_os("VICTORY_TRACE_SHADER_CACHE").is_some_and(|v| !v.is_empty() && v != "0")) {
-        let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
-        let (libraries_cached, libraries_converted) = victory_metal::disk::counts();
-        tracing::info!(frame, shaders_cached, shaders_translated, libraries_cached, libraries_converted, "native shader cache so far");
-    }
+    tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, heap_cleared, "native draws so far");
+    super::perf::log(frame, recorded, encoded);
     super::descriptor_trace::log(frame);
 }
 
@@ -1082,17 +914,8 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
     if let Some(p) = t.thread_pipes.get(&key) {
         return p.clone();
     }
-    if frame_left().is_zero()
-        && let Some(s) = crate::pipeline::compute_shader(key as This)
-        && !s.threads_ready()
-    {
-        put_off(format!("{} threads", s.hash), move || drop(s.native_threads_shader()));
-        return Pipe::Refused;
-    }
     let (hash, shader) = crate::pipeline::native_threads(key as This);
     let name = format!("compute {hash} by thread counts");
-    t.compile_wait = compile_wait(t);
-    let put_off = t.shaders.put_off;
     let made = match shader {
         Ok(cs) => t.compute_pipe(&cs, &name),
         Err(e) => {
@@ -1100,9 +923,7 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
             Pipe::Refused
         }
     };
-    if t.shaders.put_off == put_off {
-        t.thread_pipes.insert(key, made.clone());
-    }
+    t.thread_pipes.insert(key, made.clone());
     made
 }
 
@@ -1172,20 +993,10 @@ pub fn install_compute_pipeline(key: usize, dxil: &[u8], threads: [usize; 3]) ->
     .unwrap_or_else(|| Err("no native host GPU".into()))
 }
 
-#[cfg(test)]
-pub(crate) fn install_test_render_pipeline(
-    key: usize,
-    pso: Rc<<Metal as victory_backend::resources::GraphicsBackend>::RenderPipeline>,
-) {
-    with_title(|t| {
-        t.pipelines.insert(key, Pipe::Render(pso, None));
-    });
-}
-
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    let _perf = super::perf::record();
     with_list(this, |t, l| match pipe(t, l.pipeline, &TargetFormats::default()) {
         Pipe::Compute(pso) => {
-            trace_record_dispatch(t, l, "ran");
             l.list.set_compute_pipeline(&pso);
             if let Err(e) = l.list.dispatch(x, y, z) {
                 tracing::warn!(error = %e, "dispatch");
@@ -1200,7 +1011,6 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
 /// unordered-access views (what it may have written) for the frame line.
 fn dropped_dispatch(t: &MetalTitle, l: &MetalList, how: &str) {
     dropped("a dispatch without a host compute pipeline");
-    trace_record_dispatch(t, l, "dropped");
     if tracing_targets() {
         let uavs: Vec<String> = t
             .host
@@ -1227,6 +1037,7 @@ fn stage_hashes(pipeline: usize) -> Vec<String> {
 /// them it is dropped: run as group counts, its lanes past the counts would write over memory
 /// that is not theirs.
 pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
+    let _perf = super::perf::record();
     with_list(this, |t, l| match thread_pipe(t, l.pipeline) {
         Pipe::Compute(pso) => {
             l.list.set_compute_pipeline(&pso);
@@ -1284,27 +1095,16 @@ pub(crate) fn index_buffer(this: This, view: Option<(u64, bool)>) {
     });
 }
 
-/// Title ABI for `D3D12_VERTEX_BUFFER_VIEW`.
-#[repr(C)]
-pub(crate) struct VertexBufferView {
-    address: u64,
-    size: u32,
-    stride: u32,
-}
-
-pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[VertexBufferView]) {
+/// `IASetVertexBuffers`: the addresses of the streams from `start`.
+pub(crate) fn vertex_buffers(this: This, start: u32, addresses: &[u64], strides: &[u32]) {
     with_list(this, |_, l| {
-        for i in 0..count as usize {
+        for (i, a) in addresses.iter().enumerate() {
+            l.list.set_vertex_buffer(start as usize + i, *a);
             let slot = start as usize + i;
-            let (address, stride) = match views.get(i) {
-                Some(v) if v.address != 0 && v.size != 0 => (v.address, v.stride),
-                _ => (0, 0),
-            };
-            l.list.set_vertex_buffer(slot, address);
             if l.strides.len() <= slot {
                 l.strides.resize(slot + 1, 0);
             }
-            l.strides[slot] = stride;
+            l.strides[slot] = strides.get(i).copied().unwrap_or(0);
         }
     });
 }
@@ -1314,15 +1114,6 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
     let key = format!("{:?}{rect}", l.strides);
     if let Some(p) = g.made.borrow().get(&key) {
         return p.clone();
-    }
-    // As in `pipe`: past the frame's budget, a translation not made yet goes to a worker and the
-    // draw is dropped this time (nothing is cached; the worker's result is, on disk or in the
-    // shader).
-    let spent = frame_left().is_zero();
-    if spent && rect && !g.vs_source.rect_ready() {
-        let s = g.vs_source.clone();
-        put_off(format!("{} rect", s.hash), move || drop(s.native_rect()));
-        return Pipe::Refused;
     }
     let rect_vs = if rect {
         match g.vs_source.native_rect() {
@@ -1349,11 +1140,6 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
                 copy[new as usize] = orig as u8 + 1;
             }
         }
-        if spent && !g.vs_source.extra_cached(rect, extra, copy) {
-            let s = g.vs_source.clone();
-            put_off(format!("{} {rect} {extra} {copy:?}", s.hash), move || drop(s.translate_extra(rect, extra, copy)));
-            return Pipe::Refused;
-        }
         match g.vs_source.translate_extra(rect, extra, copy) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -1366,18 +1152,13 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
     };
     let vs = widened.as_deref().unwrap_or(base_vs);
     let reads = super::state::vertex_inputs(&vs.dxil).unwrap_or_default();
+    tracing::info!(name = %g.name, ?reads, targets = ?l.targets, strides = ?l.strides, "guessed pipeline");
     let state = g.state.for_draw(l.targets.color.clone(), l.targets.depth, l.strides.clone(), &reads, rect);
-    t.compile_wait = compile_wait(t);
-    let put_off = t.shaders.put_off;
-    let made = t.render_pipe(vs, g.ps.as_deref(), &state, &g.name);
-    // Put off, it is asked for again at every draw until Metal has made it: logged once made.
-    if t.shaders.put_off == put_off {
-        tracing::info!(name = %g.name, ?reads, targets = ?l.targets, strides = ?l.strides, "guessed pipeline");
-        if tracing_targets() {
-            tracing::info!(name = %g.name, ?state, depth_test = ?state.depth_test(), stencil = ?state.stencil(), cull = ?state.cull(), color = ?state.color_state(), "guessed pipeline state");
-        }
-        g.made.borrow_mut().insert(key, made.clone());
+    if tracing_targets() {
+        tracing::info!(name = %g.name, ?state, depth_test = ?state.depth_test(), stencil = ?state.stencil(), cull = ?state.cull(), color = ?state.color_state(), "guessed pipeline state");
     }
+    let made = t.render_pipe(vs, g.ps.as_deref(), &state, &g.name);
+    g.made.borrow_mut().insert(key, made.clone());
     made
 }
 
@@ -1391,19 +1172,17 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
         return None;
     }
     // A rectangle list (topology 17) of a guessed pipeline is drawn as instances of four
-    // vertices, a triangle strip, each instance a rectangle (`Options::rect_list`). A described
-    // pipeline has no fourth-corner shader translation, so it falls back to its supplied vertices
-    // drawn as triangles rather than issuing 4-vertex instanced strips.
+    // vertices, a triangle strip, each instance a rectangle (`Options::rect_list`).
     let rect = l.topology == 17;
     let targets = l.targets.clone();
-    let (made, rect) = match pipe(t, l.pipeline, &targets) {
-        Pipe::Guess(g) => (guess(t, l, &g, rect), rect),
+    let made = match pipe(t, l.pipeline, &targets) {
+        Pipe::Guess(g) => guess(t, l, &g, rect),
         p if rect => {
             if env_set!("VICTORY_TRACE_RECTS") {
                 tracing::info!(pipeline = ?l.pipeline, kind = ?std::mem::discriminant(&p), "rect draw of a pipeline that is not guessed");
             }
             warn_once("a rectangle-list draw of a described pipeline, drawn without its fourth corner");
-            (p, false)
+            p
         }
         Pipe::Skipped => {
             warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
@@ -1411,7 +1190,7 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
             trace_drop(l);
             return None;
         }
-        p => (p, false),
+        p => p,
     };
     let Pipe::Render(pso, binding) = made else {
         dropped("a draw without a host render pipeline (refused or not translated)");
@@ -1428,9 +1207,8 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
     }
     let topology = if rect {
         Some(victory_backend::resources::Topology::TriangleStrip)
-    } else if l.topology == 17 || mesh {
-        // Described rectangle lists draw each 3-corner rectangle as a triangle; a mesh shader
-        // declares its own topology and ignores the list's.
+    } else if mesh {
+        // A mesh shader declares its own topology; the list's is unused.
         Some(victory_backend::resources::Topology::Triangles)
     } else {
         super::state::topology(l.topology)
@@ -1450,6 +1228,7 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
 }
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    let _perf = super::perf::record();
     RECORDED.fetch_add(1, Ordering::Relaxed);
     if tracing_targets() {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1502,6 +1281,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 }
 
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+    let _perf = super::perf::record();
     RECORDED.fetch_add(1, Ordering::Relaxed);
     with_list(this, |t, l| {
         if let Some(rect) = graphics(t, l, false) {
@@ -1536,6 +1316,7 @@ pub(crate) fn execute_indirect(
     records: u64,
     count: Option<u64>,
 ) -> bool {
+    let _perf = super::perf::record();
     use crate::signature::Command;
     let at = |i: u32| records + u64::from(i) * u64::from(stride);
     match command {
@@ -1544,15 +1325,6 @@ pub(crate) fn execute_indirect(
             with_list(this, |t, l| {
                 if graphics(t, l, true).is_none() {
                     return;
-                }
-                if tracing_record_writers() {
-                    let zero = (0..max)
-                        .filter(|&i| super::textures::read_memory(at(i) as *const u8, 4).iter().all(|&b| b == 0))
-                        .count() as u64;
-                    let mut trace = RECORD_TRACE.lock().unwrap_or_else(|e| e.into_inner());
-                    let n = trace.get_or_insert_default().executions.entry(at(0)).or_default();
-                    n[0] += u64::from(max);
-                    n[1] += zero;
                 }
                 for i in 0..max {
                     match l.list.dispatch_mesh_indirect(at(i), count.map(|c| (c, i))) {
@@ -1570,7 +1342,6 @@ pub(crate) fn execute_indirect(
         Command::Dispatch => {
             with_list(this, |t, l| match pipe(t, l.pipeline, &TargetFormats::default()) {
                 Pipe::Compute(pso) => {
-                    trace_record_dispatch(t, l, "ran");
                     l.list.set_compute_pipeline(&pso);
                     for i in 0..max {
                         let r = match count {
@@ -1693,354 +1464,6 @@ pub(crate) fn copy_memory(this: This, dst: u64, src: u64, len: u64) {
     with_list(this, |_, l| {
         l.list.copy_buffer_region(dst, src, len as usize);
     });
-}
-
-fn subresource_mip_slice(info: &super::textures::TextureInfo, subresource: u32) -> Option<(usize, usize)> {
-    let mips = info.layout.mips.len().max(1);
-    let slices = if info.dimension == victory_formats::texture::Dimension::Tex3d {
-        1
-    } else {
-        info.layout.slices.max(1) as usize
-    };
-    let sub = subresource as usize;
-    (sub < mips * slices).then(|| (sub % mips, sub / mips))
-}
-
-fn mip_dims(info: &super::textures::TextureInfo, mip: usize) -> [usize; 3] {
-    [
-        (info.width as usize >> mip).max(1),
-        (info.height.max(1) as usize >> mip).max(1),
-        info.layout.subresource_depth(mip as u32).max(1) as usize,
-    ]
-}
-
-fn copy_box(
-    info: &super::textures::TextureInfo,
-    mip: usize,
-    source_box: Option<[u32; 6]>,
-) -> Option<([usize; 3], [usize; 3])> {
-    let dims = mip_dims(info, mip);
-    let Some([l, t, f, r, b, back]) = source_box else {
-        return Some(([0, 0, 0], dims));
-    };
-    if r < l || b < t || back < f {
-        return None;
-    }
-    let origin = [l as usize, t as usize, f as usize];
-    let size = [(r - l) as usize, (b - t) as usize, (back - f) as usize];
-    (0..3).all(|i| origin[i].saturating_add(size[i]) <= dims[i]).then_some((origin, size))
-}
-
-fn footprint_span(
-    res: This,
-    fp: &crate::resource::PlacedFootprint,
-    at: [u32; 3],
-    size: [u32; 3],
-) -> Option<(u64, usize, usize, usize)> {
-    // 115 (B4G4R4A4_UNORM) needs CPU nibble rotation; depth formats need plane-separated copies.
-    if fp.format == 115 {
-        return None;
-    }
-    let fmt = super::descriptors::format(fp.format)?;
-    // A depth and stencil footprint names both planes in one element; the host copies the depth
-    // plane alone (as a 4-byte format: `R32_TYPELESS` and the like).
-    if fmt == victory_backend::resources::Format::D32FloatS8 {
-        return None;
-    }
-    let (_, block) = crate::resource::element(fp.format)?;
-    let (base, buf_size) = crate::resource::buffer_bytes(res)?;
-    let (start, end) = fp.span(at, size)?;
-    let byte_end = fp.offset.checked_add(end)?;
-    if byte_end > buf_size {
-        return None;
-    }
-    let addr = (base as u64).checked_add(fp.offset + start)?;
-    let len = usize::try_from(end - start).ok()?;
-    let row_pitch = fp.row_pitch as usize;
-    let slice_pitch = row_pitch.checked_mul((fp.height as usize).div_ceil(block as usize))?;
-    Some((addr, len, row_pitch, slice_pitch))
-}
-
-/// Texture copies recorded so far, and since the last present (the `VICTORY_TRACE_TARGETS` frame
-/// line).
-static COPIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// A texture copy was recorded: counted, logged once per kind with `VICTORY_TRACE_TARGETS`, and its
-/// destination texture (if any) is the GPU's from now on ([`Title::gpu_written`]).
-fn copied(t: &mut MetalTitle, what: &str, src: This, dst: Option<This>) {
-    COPIES[0].fetch_add(1, Ordering::Relaxed);
-    COPIES[1].fetch_add(1, Ordering::Relaxed);
-    if let Some(d) = dst {
-        t.gpu_written(d as usize);
-        trace_bump(d as usize, 0);
-    }
-    if tracing_targets() {
-        static KINDS: Mutex<Vec<(String, Option<victory_backend::resources::Format>, Option<victory_backend::resources::Format>)>> = Mutex::new(Vec::new());
-        let kind = (what.to_owned(), t.format_of(src as usize), dst.and_then(|d| t.format_of(d as usize)));
-        let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
-        if !kinds.contains(&kind) {
-            tracing::info!(what, src = ?kind.1, dst = ?kind.2, "a texture copy (first of its kind)");
-            kinds.push(kind);
-        }
-    }
-}
-
-/// Whether texels of `src` copy into `dst` on the host: one blit (the same format, or plain
-/// formats of one size through a view), or through a buffer, formats of one block size where one
-/// is block-compressed or depth (plain texels into a GPU encoder's compressed blocks, a depth
-/// plane into a 4-byte float), as D3D12 copies them.
-fn copy_formats(src: victory_backend::resources::Format, dst: victory_backend::resources::Format) -> bool {
-    use victory_backend::resources::Format;
-    let bytes = |f: Format| if f == Format::D32FloatS8 { 4 } else { f.block().1 };
-    let special = |f: Format| f.block().0 > 1 || f.is_depth();
-    victory_metal::gfx::direct_copy(src, dst) || ((special(src) || special(dst)) && bytes(src) == bytes(dst))
-}
-
-/// `size` source texels in the destination's texels: a plain texel is a whole compressed block
-/// (cut at the destination's edge, from `at`), and a block one texel.
-fn dest_size(src: victory_backend::resources::Format, dst: victory_backend::resources::Format, size: [usize; 3], at: [usize; 3], dims: [usize; 3]) -> [usize; 3] {
-    let (sw, dw) = (src.block().0, dst.block().0);
-    std::array::from_fn(|i| match i {
-        2 => size[2],
-        _ if dw > sw => (size[i] * dw).min(dims[i].saturating_sub(at[i])),
-        _ if sw > dw => size[i].div_ceil(sw),
-        _ => size[i],
-    })
-}
-
-/// Whether a footprint's rows hold the texels of a texture (a depth and stencil texture's: its
-/// 4-byte depth plane).
-fn rows_match(fp: &crate::resource::PlacedFootprint, info: &super::textures::TextureInfo) -> bool {
-    match (super::descriptors::format(fp.format), info.desc()) {
-        (Some(f), Some(d)) => copy_formats(f, d.format),
-        _ => false,
-    }
-}
-
-/// `ResolveSubresource`: host textures have one sample, so a resolve copies what both
-/// subresources hold (the console clips a larger source to the destination, as the D3D12 host
-/// does); the format argument names a view the copy makes when it needs one.
-pub(crate) fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32) -> bool {
-    let (Some(si), Some(di)) = (crate::resource::texture_info(src), crate::resource::texture_info(dst)) else {
-        return false;
-    };
-    let (Some((sm, _)), Some((dm, _))) = (subresource_mip_slice(&si, src_sub), subresource_mip_slice(&di, dst_sub)) else {
-        return false;
-    };
-    let (a, b) = (mip_dims(&si, sm), mip_dims(&di, dm));
-    let region = [0, 0, 0, a[0].min(b[0]) as u32, a[1].min(b[1]) as u32, a[2].min(b[2]) as u32];
-    copy_texture_region(this, crate::list::CopyLocation::sub(dst, dst_sub), [0; 3], crate::list::CopyLocation::sub(src, src_sub), Some(region))
-}
-
-/// `CopyResource` between two title textures. Returns `false` if the host cannot copy them.
-pub(crate) fn copy_texture_resource(this: This, dst: This, src: This) -> bool {
-    let (Some(src_info), Some(dst_info)) = (
-        crate::resource::texture_info(src),
-        crate::resource::texture_info(dst),
-    ) else {
-        return false;
-    };
-    let mips = src_info.layout.mips.len().max(1).min(dst_info.layout.mips.len().max(1));
-    let src_slices = if src_info.dimension == victory_formats::texture::Dimension::Tex3d {
-        1
-    } else {
-        src_info.layout.slices.max(1) as usize
-    };
-    let dst_slices = if dst_info.dimension == victory_formats::texture::Dimension::Tex3d {
-        1
-    } else {
-        dst_info.layout.slices.max(1) as usize
-    };
-    let slices = src_slices.min(dst_slices);
-    with_list(this, |t, l| {
-        let (Some(src_tex), Some(dst_tex)) = (t.texture_of(src as usize), t.texture_of(dst as usize)) else {
-            return false;
-        };
-        let (Some(sf), Some(df)) = (t.format_of(src as usize), t.format_of(dst as usize)) else {
-            return false;
-        };
-        if !copy_formats(sf, df) {
-            return false;
-        }
-        for slice in 0..slices {
-            for mip in 0..mips {
-                let s = mip_dims(&src_info, mip);
-                let d = mip_dims(&dst_info, mip);
-                let size = [s[0].min(d[0]), s[1].min(d[1]), s[2].min(d[2])];
-                l.list.copy_texture_region(
-                    &src_tex,
-                    mip,
-                    slice,
-                    [0, 0, 0],
-                    size,
-                    &dst_tex,
-                    mip,
-                    slice,
-                    [0, 0, 0],
-                );
-            }
-        }
-        copied(t, "CopyResource", src, Some(dst));
-        true
-    })
-    .unwrap_or(false)
-}
-
-/// `CopyTextureRegion` on macOS: texture-to-texture and placed footprint <-> texture.
-pub(crate) fn copy_texture_region(
-    this: This,
-    dst: crate::list::CopyLocation,
-    origin: [u32; 3],
-    src: crate::list::CopyLocation,
-    source_box: Option<[u32; 6]>,
-) -> bool {
-    const SUBRESOURCE: u32 = 0;
-    const FOOTPRINT: u32 = 1;
-    let dst_origin = [origin[0] as usize, origin[1] as usize, origin[2] as usize];
-    match (dst.kind, src.kind) {
-        (SUBRESOURCE, SUBRESOURCE) => {
-            let (Some(src_info), Some(dst_info)) = (
-                crate::resource::texture_info(src.resource),
-                crate::resource::texture_info(dst.resource),
-            ) else {
-                return false;
-            };
-            let Some((src_mip, src_slice)) = subresource_mip_slice(&src_info, src.footprint.offset as u32) else {
-                return false;
-            };
-            let Some((dst_mip, dst_slice)) = subresource_mip_slice(&dst_info, dst.footprint.offset as u32) else {
-                return false;
-            };
-            let Some((src_origin, size)) = copy_box(&src_info, src_mip, source_box) else {
-                return false;
-            };
-            let (Some(sf), Some(df)) = (src_info.desc().map(|d| d.format), dst_info.desc().map(|d| d.format)) else {
-                return false;
-            };
-            if !copy_formats(sf, df) {
-                return false;
-            }
-            let dst_dims = mip_dims(&dst_info, dst_mip);
-            let to = dest_size(sf, df, size, dst_origin, dst_dims);
-            if (0..3).any(|i| dst_origin[i].saturating_add(to[i]) > dst_dims[i]) {
-                return false;
-            }
-            if size.contains(&0) {
-                return true;
-            }
-            with_list(this, |t, l| {
-                let (Some(src_tex), Some(dst_tex)) =
-                    (t.texture_of(src.resource as usize), t.texture_of(dst.resource as usize))
-                else {
-                    return false;
-                };
-                l.list.copy_texture_region(
-                    &src_tex,
-                    src_mip,
-                    src_slice,
-                    src_origin,
-                    size,
-                    &dst_tex,
-                    dst_mip,
-                    dst_slice,
-                    dst_origin,
-                );
-                copied(t, "CopyTextureRegion", src.resource, Some(dst.resource));
-                true
-            })
-            .unwrap_or(false)
-        }
-        (SUBRESOURCE, FOOTPRINT) => {
-            let Some(dst_info) = crate::resource::texture_info(dst.resource).filter(|i| rows_match(&src.footprint, i)) else {
-                return false;
-            };
-            let Some((dst_mip, dst_slice)) = subresource_mip_slice(&dst_info, dst.footprint.offset as u32) else {
-                return false;
-            };
-            let (src_at, size_u32) = match source_box {
-                Some([l, t, f, r, b, back]) if r >= l && b >= t && back >= f => {
-                    ([l, t, f], [r - l, b - t, back - f])
-                }
-                Some(_) => return false,
-                None => (
-                    [0, 0, 0],
-                    [src.footprint.width, src.footprint.height, src.footprint.depth],
-                ),
-            };
-            let size = size_u32.map(|v| v as usize);
-            if size.contains(&0) {
-                return true;
-            }
-            let dst_dims = mip_dims(&dst_info, dst_mip);
-            if (0..3).any(|i| dst_origin[i].saturating_add(size[i]) > dst_dims[i]) {
-                return false;
-            }
-            let Some((src_addr, len, row_pitch, slice_pitch)) =
-                footprint_span(src.resource, &src.footprint, src_at, size_u32)
-            else {
-                return false;
-            };
-            with_list(this, |t, l| {
-                let Some(dst_tex) = t.texture_of(dst.resource as usize) else {
-                    return false;
-                };
-                l.list.copy_buffer_to_texture(
-                    src_addr,
-                    len,
-                    row_pitch,
-                    slice_pitch,
-                    size,
-                    &dst_tex,
-                    dst_mip,
-                    dst_slice,
-                    dst_origin,
-                );
-                copied(t, "CopyTextureRegion", src.resource, Some(dst.resource));
-                true
-            })
-            .unwrap_or(false)
-        }
-        (FOOTPRINT, SUBRESOURCE) => {
-            let Some(src_info) = crate::resource::texture_info(src.resource).filter(|i| rows_match(&dst.footprint, i)) else {
-                return false;
-            };
-            let Some((src_mip, src_slice)) = subresource_mip_slice(&src_info, src.footprint.offset as u32) else {
-                return false;
-            };
-            let Some((src_origin, size)) = copy_box(&src_info, src_mip, source_box) else {
-                return false;
-            };
-            if size.contains(&0) {
-                return true;
-            }
-            let size_u32 = size.map(|v| v as u32);
-            let Some((dst_addr, len, row_pitch, slice_pitch)) =
-                footprint_span(dst.resource, &dst.footprint, origin, size_u32)
-            else {
-                return false;
-            };
-            with_list(this, |t, l| {
-                let Some(src_tex) = t.texture_of(src.resource as usize) else {
-                    return false;
-                };
-                l.list.copy_texture_to_buffer(
-                    &src_tex,
-                    src_mip,
-                    src_slice,
-                    src_origin,
-                    size,
-                    dst_addr,
-                    len,
-                    row_pitch,
-                    slice_pitch,
-                );
-                copied(t, "CopyTextureRegion", src.resource, None);
-                true
-            })
-            .unwrap_or(false)
-        }
-        _ => false,
-    }
 }
 
 /// A bottom-of-pipe value write of `value`, `bytes` long.

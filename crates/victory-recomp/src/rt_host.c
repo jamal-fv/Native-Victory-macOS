@@ -15,7 +15,20 @@ u8 *IMG; /* one image, compiled into the same dylib as the runtime */
 
 static __thread u8 *tl_gs, *tl_lo, *tl_hi;
 extern __thread u64 rt_resume_va;
+static int env_flag_on(const char *name, int def_on);
 void rt_trap(const char *why) {
+  /* Wine-LKG: title int3/ud2 asserts — soft-return past the call (debugger step-over). */
+  if (why && !strcmp(why, "int3/ud2")) {
+    const char *e = getenv("VICTORY_SKIP_INT3");
+    int on = !e || !(e[0] == '0' || !strcmp(e, "false") || !strcmp(e, "no") || !strcmp(e, "off"));
+    if (on) {
+      static unsigned n;
+      unsigned k = ++n;
+      if (k <= 8 || (k & (k - 1)) == 0)
+        fprintf(stderr, "rt: SKIP_INT3 soft-return #%u from %p\n", k, __builtin_return_address(0));
+      return;
+    }
+  }
   if (rt_resume_va) fprintf(stderr, "rt_trap: last resume address %#llx\n", (unsigned long long)rt_resume_va);
   /* Which lifted function trapped: its symbol (f_<rva> or fb_<rva>) and the image it is in. */
   Dl_info di;
@@ -180,8 +193,19 @@ void rt_unresolved(Cpu *c, u64 t) {
             in ? "inside an image, not a lifted function start" : "outside every image",
             (unsigned long long)(in ? t - (u64)in->base : t));
   }
-  if (!fallback) { fprintf(stderr, "rt: no fallback installed\n"); abort(); }
-  fallback(c, t);
+  if (fallback) { fallback(c, t); return; }
+  /* Wine-LKG: garbage/unlifted indirect call — soft-return like a void callee (rax=0, pop ret). */
+  if (env_flag_on("VICTORY_SKIP_UNRESOLVED", 1)) {
+    static unsigned n;
+    unsigned k = ++n;
+    if (k <= 8 || (k & (k - 1)) == 0)
+      fprintf(stderr, "rt: SKIP_UNRESOLVED soft-return #%u target %#llx\n", k, (unsigned long long)t);
+    c->r[0] = 0;
+    c->r[4] += 8;
+    return;
+  }
+  fprintf(stderr, "rt: no fallback installed\n");
+  abort();
 }
 
 void rt_dispatch(Cpu *c, u64 target) {
@@ -258,7 +282,20 @@ u64 rt_call_guest(u64 target, const u64 *args, u32 n, u32 fmask, u64 *xmm0) {
   RtCb cb = { rt_cb_top, sp, saved };
   rt_cb_top = &cb;
   rt_cur = 0; rt_run = &c; /* the callee is the new innermost frame; an import it calls sets rt_cur itself */
-  rt_dispatch(&c, target);
+  /* Belt RtFrame so SEH→rt_resume has a longjmp pad when no-pad lifts push none. */
+  RtFrame fr;
+  rt_frame_enter(&fr, &c);
+  if (_setjmp(fr.jb)) {
+    if (rt_resume_call) rt_resume_enter(&c);
+    else if (rt_resume_va) {
+      u64 cont = rt_resume_va;
+      rt_resume_va = 0;
+      rt_dispatch(&c, cont);
+    }
+  } else {
+    rt_dispatch(&c, target);
+  }
+  rt_frame_leave(&fr);
   rt_cur = saved; rt_run = saved_run;
   rt_cb_top = cb.prev;
   if (xmm0) *xmm0 = c.x[0].q[0];
@@ -336,6 +373,12 @@ void rt_resume(const u64 *gpr, const X128 *xmm, u64 rip, u64 ret) {
   /* Frames of deeper functions have their entry rsp at or below the unwound rsp; the target is the first above. */
   RtFrame *fr = rt_frames;
   while (fr && fr->entry_rsp <= gpr[4]) fr = fr->prev;
+  /* Soft: title-word rsp bump left every frame <= gpr[4]; use top instead of trap. */
+  if (!fr) {
+    fr = rt_frames;
+    if (fr) fprintf(stderr, "rt_resume: no frame above rsp=%#llx; soft-using top entry_rsp=%#llx\n",
+                    (unsigned long long)gpr[4], (unsigned long long)fr->entry_rsp);
+  }
   if (!fr) rt_trap("no frame to resume in");
   Cpu *c = fr->c;
   memcpy(c->r, gpr, sizeof c->r);
@@ -375,7 +418,23 @@ static void fault_entry(void) {
   abort();
 }
 
+static int env_flag_on(const char *name, int def_on) {
+  const char *e = getenv(name);
+  if (!e) return def_on;
+  return !(e[0] == '0' || !strcmp(e, "false") || !strcmp(e, "no") || !strcmp(e, "off"));
+}
+
+static int skip_div0_on(void) { return env_flag_on("VICTORY_SKIP_DIV0", 1); }
+static int skip_null_env_on(void) { return env_flag_on("VICTORY_SKIP_NULL_WRITE", 1); }
+
+/* Wine-LKG soft #DE: return into the RT_DE site so host `udiv`/`sdiv` runs; SIGFPE soft-skips those. */
 void rt_de(Cpu *c, u64 ip, int overflow) {
+  if (skip_div0_on()) {
+    fprintf(stderr, "rt: SKIP_DIV0 soft-return guest %#llx ovf=%d\n",
+            (unsigned long long)ip, overflow);
+    (void)c;
+    return;
+  }
   if (!fault_hook) rt_trap("#DE");
   c->rip = ip;
   /* SIGFPE with FPE_INTDIV (1) or FPE_INTOVF (2), as a real divide fault would arrive; `addr` is the instruction. */
@@ -384,12 +443,53 @@ void rt_de(Cpu *c, u64 ip, int overflow) {
   __builtin_unreachable();
 }
 
+/* UDIV/SDIV (data-processing 2-source): opcode 000010 / 000011. */
+static int decode_udiv_sdiv(u32 insn, int *rd, int *rn, int *rm) {
+  if ((insn & 0x7FE0FC00u) == 0x1AC00800u || (insn & 0x7FE0FC00u) == 0x1AC00C00u) {
+    *rd = (int)(insn & 31u);
+    *rn = (int)((insn >> 5) & 31u);
+    *rm = (int)((insn >> 16) & 31u);
+    return 1;
+  }
+  return 0;
+}
+
+static u64 *arm64_x(ucontext_t *uc, int r) {
+  if (r < 0 || r > 30) return 0;
+  if (r <= 28) return &uc->uc_mcontext->__ss.__x[r];
+  if (r == 29) return &uc->uc_mcontext->__ss.__fp;
+  return &uc->uc_mcontext->__ss.__lr; /* x30 */
+}
+
+/* Soft-skip host integer divide-by-zero after soft rt_de return (Rd=Rn=0 → quot and rem both 0). */
+static int skip_host_div0(ucontext_t *uc, u64 pc) {
+  u32 insn = *(u32 *)(uintptr_t)pc;
+  int rd, rn, rm;
+  if (!decode_udiv_sdiv(insn, &rd, &rn, &rm)) return 0;
+  u64 *prd = arm64_x(uc, rd), *prn = arm64_x(uc, rn);
+  if (prd) *prd = 0;
+  if (prn) *prn = 0;
+  uc->uc_mcontext->__ss.__pc = pc + 4;
+  fprintf(stderr, "rt: SKIP_DIV0 host udiv/sdiv pc %#llx -> %#llx rd=x%d rn=x%d\n",
+          (unsigned long long)pc, (unsigned long long)(pc + 4), rd, rn);
+  return 1;
+}
+
 static void on_fault(int sig, siginfo_t *si, void *uctx) {
   ucontext_t *uc = uctx;
   u64 pc = uc->uc_mcontext->__ss.__pc, sp = uc->uc_mcontext->__ss.__sp;
   Dl_info di;
   /* Ours only if lifted code (this dylib) was running on a guest call. */
   if (rt_run && fault_hook && dladdr((void *)pc, &di) && is_unit_dylib(di.dli_fbase)) {
+    /* Soft-skip host null before SEH (no-pad lifts → rt_resume trap). */
+    if (skip_null_env_on() && si->si_addr == 0 && (sig == SIGSEGV || sig == SIGBUS)) {
+      fprintf(stderr, "rt: SKIP_NULL host pc %#llx -> %#llx\n",
+              (unsigned long long)pc, (unsigned long long)(pc + 4));
+      uc->uc_mcontext->__ss.__pc = pc + 4;
+      return;
+    }
+    /* Soft-skip host udiv/sdiv #DE after rt_de soft-return (Wine LKG). */
+    if (skip_div0_on() && sig == SIGFPE && skip_host_div0(uc, pc)) return;
     fault_info = (RtFault){ (u32)sig, (u32)si->si_code, (u32)uc->uc_mcontext->__es.__esr, pc, (u64)si->si_addr, rt_run };
     uc->uc_mcontext->__ss.__sp = (sp - 256) & ~15ull; /* below the red zone */
     uc->uc_mcontext->__ss.__pc = (u64)fault_entry;

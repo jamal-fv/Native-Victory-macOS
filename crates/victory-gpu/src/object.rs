@@ -146,9 +146,7 @@ pub fn set_bridge(bridge: Bridge) {
     }
 }
 
-/// Signatures (in `victory-rt`'s notation: `i` integer, `d` double, `f` float, `>`, result) of the methods
-/// that take a float by value, for hosts that cannot read them from where the Windows ABI puts them
-/// (the arm64 host); every other method is called with its integer arguments.
+/// Float-by-value method signatures for the arm64 host (`i`/`f`/`>` notation).
 pub fn method_sigs() -> Vec<(usize, &'static str)> {
     crate::list::method_sigs()
 }

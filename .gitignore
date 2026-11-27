@@ -81,3 +81,6 @@ Thumbs.db
 # Private notes, kept out of the repository
 HANDOFF.md
 /runs/
+
+# Per-prove build dirs (target-iter, target-perf, ...)
+/target-*/

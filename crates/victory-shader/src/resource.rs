@@ -638,7 +638,7 @@ impl<'a> Tracer<'a> {
                         {
                             Some(Moved::Const(c)) => Some(Term::Const(c)),
                             Some(Moved::Value(s)) => o[s.0 as usize],
-                            None => self.xor_undone(inst, k, &o).or(Some(Term::Value(v))),
+                            None => Some(Term::Value(v)),
                         };
                         if new.is_some() && new != o[v.0 as usize] {
                             o[v.0 as usize] = new;
@@ -1051,16 +1051,6 @@ impl<'a> Tracer<'a> {
 
     /// `hi` is `high` (0 for a table), possibly plus a carry.
     fn high_half(&self, hi: Term, high: Option<Value>) -> bool {
-        // The compiler can mask the carry to the address width. Strip the AND only
-        // if it keeps every possible bit of its input (0 + 0 + SCC is at most 1).
-        let hi = match hi {
-            Term::Value(v) => match self.sop2(v, &["s_and_b32"]) {
-                Some((_, [t, Term::Const(mask)] | [Term::Const(mask), t]))
-                    if self.possible_bits(t, 1) & !mask == 0 => t,
-                _ => hi,
-            },
-            _ => hi,
-        };
         let want = high.map_or(Term::Const(0), Term::Value);
         hi == want
             // The high half cut to a 40-bit address (`s_bfe_u32 hi, hi, 8 bits from 0`).
@@ -1191,12 +1181,8 @@ impl<'a> Tracer<'a> {
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
         // A byte access through a buffer descriptor made raw reads what the
-        // descriptor's view does with a raw host view. So does a typed load
-        // that names its own format (`tbuffer_load_format_*`), which reads
-        // the raw view by bytes; `buffer_load_format_*` reads the view's
-        // elements, which the cleared stride would change.
-        let own_format = matches!(inst.fields, Fields::Buffer { format: Some(_), .. });
-        if (own_format || !inst.name().contains("format"))
+        // descriptor's view does with a raw host view.
+        if !inst.name().contains("format")
             && let Some(raw) = self.made_raw(&words)
         {
             words = raw.to_vec();
@@ -1382,7 +1368,7 @@ impl<'a> Tracer<'a> {
         ))
     }
 
-    /// Bits that may be set in a scalar term.
+    /// Bits that may be set in a built buffer descriptor's high dword.
     // shortcut: prove bounds through short scalar ALU chains, extend the analysis if
     // a buffer descriptor's swizzle bits are cleared through other instructions.
     fn possible_bits(&self, term: Term, depth: u8) -> u32 {
@@ -2759,41 +2745,6 @@ impl Tracer<'_> {
 
     /// For `v_readlane_b32` of a constant lane: the SGPR spilled to that
     /// lane, found by following the VGPR's `v_writelane_b32` writes.
-    /// What dword `k` of `s_xor_b32/b64 d, x, y` leaves when `x` is `a ^ b` and `y` holds what `b`
-    /// (or `a`) does: the other one. The title's compiler swaps descriptor dwords between SGPRs in
-    /// three XORs.
-    fn xor_undone(&self, inst: &Inst, k: usize, o: &[Option<Term>]) -> Option<Term> {
-        let xor = |inst: &Inst, k: usize| -> Option<[Value; 2]> {
-            let pair = match inst.name() {
-                "s_xor_b32" => false,
-                "s_xor_b64" => true,
-                _ => return None,
-            };
-            let Fields::Sop { src, .. } = &inst.fields else { return None };
-            let [Operand::Scalar { code: a, .. }, Operand::Scalar { code: b, .. }] = src[..] else {
-                return None;
-            };
-            if k > usize::from(pair) || a == NULL || b == NULL {
-                return None;
-            }
-            Some([inst.read(Reg::S(a + k as u8))?, inst.read(Reg::S(b + k as u8))?])
-        };
-        let [x, y] = xor(inst, k)?;
-        for (x, y) in [(x, y), (y, x)] {
-            let Some(def) = self.def(x) else { continue };
-            let Some(j) = def.writes.iter().position(|w| w.1 == x) else { continue };
-            let Some([a, b]) = xor(def, j) else { continue };
-            let (a, b, y) = (o[a.0 as usize], o[b.0 as usize], o[y.0 as usize]);
-            if y.is_some() && y == b {
-                return a;
-            }
-            if y.is_some() && y == a {
-                return b;
-            }
-        }
-        None
-    }
-
     fn restored(&self, inst: &Inst) -> Option<Moved> {
         let Fields::Valu(v) = &inst.fields else {
             return None;
@@ -2966,33 +2917,6 @@ pub(crate) mod tests {
             offset,
             dynamic: None,
         }
-    }
-
-    #[test]
-    fn a_mask_that_preserves_a_heap_address_carry_keeps_the_table_offset() {
-        let run = |hi: u32, mask: u32| {
-            let words = [
-                0x8004_A004, // s_add_u32 s4, s4, 32
-                hi,
-                0x8705_FF05, mask, // s_and_b32 s5, s5, mask
-                0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
-                0xE070_0000, 0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
-                S_ENDPGM,
-            ];
-            let code = words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
-            let p = crate::ir::build(&code, false, 256).unwrap();
-            track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref())
-        };
-        let carried = 0x8205_8080; // s_addc_u32 s5, 0, 0
-        assert_eq!(run(carried, 0xff).unwrap().scalar, [((0, 3), at(0, 32))]);
-        // Clearing the carry changes the address.
-        assert!(run(carried, 0xfe).is_err());
-        // A masked arbitrary input can still name memory outside the heap.
-        assert!(matches!(run(0xBE85_0300, 0xff), // s_mov_b32 s5, s0
-            Err(ShaderError::Unsupported {
-                what: "an address into a descriptor heap with an untracked high half", ..
-            })
-        ));
     }
 
     #[test]
@@ -3290,45 +3214,6 @@ pub(crate) mod tests {
                        with 0xc000fffe)"
             }
         );
-    }
-
-    /// The title's compiler swaps descriptor dwords between SGPRs in three XORs (32 and 64 bits):
-    /// swapped there and back, the descriptor is the loaded one.
-    #[test]
-    fn descriptors_swapped_by_xors_are_the_loaded_ones() {
-        let swap32 = [0x8909_0D09, 0x890D_0D09, 0x8909_0D09]; // s9 <-> s13
-        let swap64 = [0x898A_0E0A, 0x898E_0E0A, 0x898A_0E0A]; // s[10:11] <-> s[14:15]
-        let words = |swaps: &[u32]| -> Vec<u8> {
-            [
-                &[
-                    0xBE88_0304, // s_mov_b32 s8, s4
-                    0xBE89_0380, // s_mov_b32 s9, 0
-                    0xF408_0204,
-                    0xFA00_0160, // s_load_dwordx4 s[8:11], s[8:9], 0x160
-                    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-                    0xBE8D_0380, // s_mov_b32 s13, 0
-                    0xBE8E_0480, // s_mov_b64 s[14:15], 0
-                ][..],
-                swaps,
-                &[
-                    0xE078_1000,
-                    0x8002_0007, // buffer_store_dwordx4 v[0:3], v7, s[8:11], 0 offen
-                    S_ENDPGM,
-                ],
-            ]
-            .concat()
-            .iter()
-            .flat_map(|w: &u32| w.to_le_bytes())
-            .collect()
-        };
-        let run = |swaps: &[u32]| {
-            let p = crate::ir::build(&words(swaps), false, 256).unwrap();
-            track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref())
-        };
-        let there_and_back = [swap32, swap32, swap64, swap64].concat();
-        run(&there_and_back).unwrap();
-        // Swapped once, its second dword is the zero.
-        assert!(run(&swap32).is_err());
     }
 
     /// Immediate sampler words the compilers make with bit masks (32 and

@@ -21,14 +21,9 @@ type Payload = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type MakeSignature = unsafe extern "C" fn(*const Descriptor, *mut *mut c_void) -> *mut c_void;
 type SetSignature = unsafe extern "C" fn(*mut c_void, *const c_void);
 type SetFlags = unsafe extern "C" fn(*mut c_void, u32);
-type SetDualSource = unsafe extern "C" fn(*mut c_void, u32);
 type GetReflection = unsafe extern "C" fn(*const c_void, i32, *mut c_void) -> bool;
 type CopyMeshInfo = unsafe extern "C" fn(*const c_void, u32, *mut MeshInfo) -> bool;
 type ReleaseMeshInfo = unsafe extern "C" fn(*mut MeshInfo) -> bool;
-
-/// `IRDualSourceBlendingConfigurationForceEnabled`: one target's two sources are shader outputs
-/// 0 and 1, both `[[color(0)]]` (`index(0)` and `index(1)`).
-const DUAL_SOURCE_ON: u32 = 1;
 
 /// `IRShaderStageMesh`.
 pub const STAGE_MESH: i32 = 5;
@@ -235,7 +230,7 @@ impl Msc {
 
     /// DXIL (a DXBC-wrapped container) -> (shader stage, metallib bytes). Stage 8 is compute (`IRShaderStage`).
     pub fn convert(&self, dxil: &[u8], entry: Option<&str>) -> Result<(i32, Vec<u8>), ConvError> {
-        self.convert_with(dxil, entry, None, false)
+        self.convert_with(dxil, entry, None)
     }
 
     /// Where the converter lays out `l` in the top-level argument buffer: (resource type, space,
@@ -269,44 +264,54 @@ impl Msc {
 
     /// [`Self::convert`] with the top-level argument buffer laid out as `layout` says (for DXIL
     /// that carries no root signature), and out-of-range raw buffer accesses made safe if it asks.
-    /// `dual_source`: the pixel shader's second output is target 0's second blend source, which
-    /// the converter only emits as `[[color(0) index(1)]]` when told.
     pub fn convert_with(
         &self,
         dxil: &[u8],
         entry: Option<&str>,
         layout: Option<&RootLayout>,
-        dual_source: bool,
     ) -> Result<(i32, Vec<u8>), ConvError> {
+        let memo_k = memo_key(dxil, entry, layout);
+        if let Some(done) = memo().lock().unwrap_or_else(|e| e.into_inner()).get(&memo_k) {
+            return Ok(done.clone());
+        }
         let Some(dir) = crate::disk::dir() else {
-            return self.convert_uncached(dxil, entry, layout, dual_source);
+            let made = self.convert_uncached(dxil, entry, layout)?;
+            memo().lock().unwrap_or_else(|e| e.into_inner()).insert(memo_k, made.clone());
+            return Ok(made);
         };
         let started = std::time::Instant::now();
         let layout_text = format!("{layout:?}");
-        // A dual-source conversion is a different shader laid out for the same DXIL, so it gets
-        // an entry of its own; the other case keeps the key it had, so those entries stay warm.
-        let mut parts: Vec<&[u8]> = Vec::new();
-        if dual_source {
-            parts.push(b"dual-source");
-        }
-        parts.extend([
-            dxil,
-            entry.unwrap_or("").as_bytes(),
-            layout_text.as_bytes(),
-            self.id.as_bytes(),
-        ]);
-        let key = crate::disk::key(&parts);
+        let key = crate::disk::key(&[dxil, entry.unwrap_or("").as_bytes(), layout_text.as_bytes(), self.id.as_bytes()]);
         if let Some((stage, lib)) = crate::disk::read(dir, &key).and_then(|b| {
             let (stage, lib) = b.split_at_checked(4)?;
             Some((i32::from_le_bytes(stage.try_into().ok()?), lib.to_vec()))
         }) {
             note(started, dxil.len(), true);
+            memo().lock().unwrap_or_else(|e| e.into_inner()).insert(memo_k, (stage, lib.clone()));
             return Ok((stage, lib));
         }
-        let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source)?;
+        let (stage, lib) = self.convert_uncached(dxil, entry, layout)?;
         crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
         note(started, dxil.len(), false);
+        memo().lock().unwrap_or_else(|e| e.into_inner()).insert(memo_k, (stage, lib.clone()));
         Ok((stage, lib))
+    }
+
+    /// Convert ahead so the first bind finds the library. Cap kept ahead libs at 1 GiB.
+    pub fn prefetch(&self, dxil: &[u8], entry: Option<&str>, layout: Option<&RootLayout>) {
+        const AHEAD: usize = 1 << 30;
+        static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if KEPT.load(std::sync::atomic::Ordering::Relaxed) > AHEAD {
+            return;
+        }
+        let key = memo_key(dxil, entry, layout);
+        if memo().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+            return;
+        }
+        if let Ok(made) = self.convert_uncached(dxil, entry, layout) {
+            KEPT.fetch_add(made.1.len(), std::sync::atomic::Ordering::Relaxed);
+            memo().lock().unwrap_or_else(|e| e.into_inner()).insert(key, made);
+        }
     }
 
     /// The thread-group size of a mesh shader, from the converter's reflection of it (cached on
@@ -322,7 +327,7 @@ impl Msc {
             return Ok(t);
         }
         let h = self.h;
-        let threads = self.compiled(dxil, None, layout, false, |out| {
+        let threads = self.compiled(dxil, None, layout, |out| {
             // SAFETY: the converter's documented C API (`IRShaderReflection*`, `IRObjectGetReflection`,
             // `IRShaderReflectionCopyMeshInfo` with `IRReflectionVersion_1_0`); the reflection is
             // destroyed before returning.
@@ -353,10 +358,9 @@ impl Msc {
         dxil: &[u8],
         entry: Option<&str>,
         layout: Option<&RootLayout>,
-        dual_source: bool,
     ) -> Result<(i32, Vec<u8>), ConvError> {
         let h = self.h;
-        self.compiled(dxil, entry, layout, dual_source, |out| {
+        self.compiled(dxil, entry, layout, |out| {
             // SAFETY: the converter's documented C API; the binary is destroyed below.
             unsafe {
                 let stage = sym::<Stage>(h, "IRObjectGetMetalIRShaderStage")(out);
@@ -384,22 +388,12 @@ impl Msc {
         dxil: &[u8],
         entry: Option<&str>,
         layout: Option<&RootLayout>,
-        dual_source: bool,
         f: impl FnOnce(*mut c_void) -> Result<T, ConvError>,
     ) -> Result<T, ConvError> {
         let h = self.h;
         // SAFETY: the symbols are the converter's documented C API; every object is destroyed below.
         unsafe {
             let comp = sym::<Create>(h, "IRCompilerCreate")();
-            // Older converters have no dual-source switch; those keep refusing such pipelines.
-            // Every other conversion leaves the option alone, as before.
-            if dual_source {
-                let set = libc::dlsym(h, c"IRCompilerSetDualSourceBlendingConfiguration".as_ptr());
-                if !set.is_null() {
-                    let set: SetDualSource = std::mem::transmute_copy(&set);
-                    set(comp, DUAL_SOURCE_ON);
-                }
-            }
             let mut signature = std::ptr::null_mut();
             if let Some(l) = layout {
                 signature = match make_signature(h, l) {
@@ -460,4 +454,28 @@ impl Msc {
             res
         }
     }
+}
+
+fn memo() -> &'static std::sync::Mutex<std::collections::HashMap<[u64; 3], (i32, Vec<u8>)>> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<[u64; 3], (i32, Vec<u8>)>>> =
+        std::sync::OnceLock::new();
+    MEMO.get_or_init(Default::default)
+}
+
+fn memo_key(dxil: &[u8], entry: Option<&str>, layout: Option<&RootLayout>) -> [u64; 3] {
+    use std::hash::{Hash, Hasher};
+    let mut a = std::collections::hash_map::DefaultHasher::new();
+    let mut b = std::collections::hash_map::DefaultHasher::new();
+    0xA5u8.hash(&mut b);
+    for h in [&mut a, &mut b] {
+        dxil.hash(h);
+        entry.hash(h);
+        layout.hash(h);
+    }
+    [a.finish(), b.finish(), dxil.len() as u64]
+}
+
+pub fn shared() -> &'static Msc {
+    static SHARED: std::sync::OnceLock<Msc> = std::sync::OnceLock::new();
+    SHARED.get_or_init(Msc::open_default)
 }

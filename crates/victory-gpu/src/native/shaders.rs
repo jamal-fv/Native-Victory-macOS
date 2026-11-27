@@ -38,6 +38,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
 /// `o` is part of the key.
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
     crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
+        let _perf = super::perf::translate();
         victory_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     })
 }
@@ -57,12 +58,6 @@ pub fn translate_rect(container: &[u8]) -> Result<HostShader, String> {
 /// `TEXCOORD` parameters in `extra` (bit n) too: those its pixel shader reads and it does not write.
 pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> Result<HostShader, String> {
     translate_cached(container, Options { rect_list: rect, extra_params: extra, copy_params, ..options() })
-}
-
-/// Whether [`translate_extra`]'s translation is in the disk cache already.
-pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> bool {
-    let o = Options { rect_list: rect, extra_params: extra, copy_params, ..options() };
-    crate::shader_cache::native_present(container, &format!("{o:?}"))
 }
 
 /// What the host cannot give a translated shader (the reason is the refusal's); `memory`: it can
@@ -113,9 +108,6 @@ pub struct ShaderStats {
     pub pipelines: u64,
     /// Pipelines served from the library cache.
     pub cached: u64,
-    /// Times a pipeline was not compiled within `Title::compile_wait`: its work is dropped that
-    /// time and nothing is cached, so a later use picks the pipeline up.
-    pub put_off: u64,
     /// Refusals, by reason, with how often.
     pub refused: Vec<(String, u64)>,
 }
@@ -170,11 +162,8 @@ impl<B: PresentBackend> Title<B> {
             self.shaders.cached += 1;
             return p.clone();
         }
-        let put_off = self.shaders.put_off;
         let made = self.make_compute(shader, name);
-        if self.shaders.put_off == put_off {
-            self.libraries.compute.insert(key, made.clone());
-        }
+        self.libraries.compute.insert(key, made.clone());
         made
     }
 
@@ -185,18 +174,19 @@ impl<B: PresentBackend> Title<B> {
         };
         // Translator output carries no root signature: the argument buffer is laid out by the
         // binding the host fills it by.
-        let binding = Binding { name: name.into(), ..Binding::of(shader) };
-        let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
+        let binding = Binding::of(shader);
+        let made = match binding.layout() {
+            Some(l) => self.host.backend.create_compute_pipeline_with(&shader.dxil, &l),
+            None => self.host.backend.create_compute_pipeline(&shader.dxil),
+        };
         match made {
-            Ok(None) => self.put_off(),
-            Ok(Some(pso)) => {
+            Ok(pso) => {
                 self.shaders.pipelines += 1;
                 self.host.backend.name_pipeline(&pso, name);
                 Pipe::Compute(Rc::new(ComputePso {
                     pso,
                     threads,
                     binding: Some(binding),
-                    name: name.to_string(),
                 }))
             }
             Err(e) => {
@@ -229,21 +219,9 @@ impl<B: PresentBackend> Title<B> {
             self.shaders.cached += 1;
             return p.clone();
         }
-        let put_off = self.shaders.put_off;
         let made = self.make_render(vs, ps, graphics, name);
-        if self.shaders.put_off == put_off {
-            self.libraries.render.insert(key, made.clone());
-        }
+        self.libraries.render.insert(key, made.clone());
         made
-    }
-
-    /// A pipeline Metal is still compiling: no pipeline this time, and the caller caches nothing.
-    fn put_off(&mut self) -> Pipe<B> {
-        self.shaders.put_off += 1;
-        if self.shaders.put_off.is_power_of_two() {
-            tracing::info!(put_off = self.shaders.put_off, "pipelines put off for their compiles so far");
-        }
-        Pipe::Refused
     }
 
     fn make_render(
@@ -278,16 +256,12 @@ impl<B: PresentBackend> Title<B> {
             return Pipe::Refused;
         }
         let color_state = g.color_state();
-        // A pixel shader with one output more than there are targets feeds target 0's second
-        // blend source; the converter must be told, or Metal refuses the pipeline.
-        let targets = ps.map_or_else(Vec::new, |p| state::pixel_targets(&p.dxil));
-        let dual_source = state::dual_source(color.len(), &targets, &color_state);
         if env_set!("VICTORY_TRACE_PIPES") {
             tracing::info!(name, stencil = ?g.stencil(), depth = ?g.depth_test(), ?color_state, "guessed pipeline state");
         }
-        let vs_binding = Binding { name: name.into(), ..Binding::of(vs) };
+        let vs_binding = Binding::of(vs);
         let ps_binding = ps
-            .map(|ps| Binding { name: name.into(), ..Binding::of(ps) })
+            .map(Binding::of)
             .filter(|b| b.memory || b.dwords > 0 || !b.views.is_empty());
         // As for compute: without the host's layout the converter makes the user-data block a
         // root CBV (a pointer), while the host writes its dwords inline, so the shader reads its
@@ -306,15 +280,13 @@ impl<B: PresentBackend> Title<B> {
             depth_test: depth.and(g.depth_test()),
             cull: g.cull(),
             color_state: &color_state,
-            dual_source,
             stencil: depth.and(g.stencil()),
             raster: g.raster(),
         };
-        match self.host.backend.create_render_pipeline_within(&desc, self.compile_wait) {
-            Ok(None) => self.put_off(),
-            Ok(Some(p)) => {
+        match self.host.render_pipeline(&desc) {
+            Ok(p) => {
                 self.shaders.pipelines += 1;
-                Pipe::Render(Rc::new(p), Some(Rc::new(Binding {
+                Pipe::Render(p, Some(Rc::new(Binding {
                     ps: ps_binding.map(Rc::new),
                     ..vs_binding
                 })))
@@ -332,11 +304,8 @@ impl<B: PresentBackend> Title<B> {
     }
 }
 
-/// Translates new pipelines' shaders on threads of their own as the title creates them (and,
-/// for compute, converts them to Metal libraries), so the draw or dispatch that first binds them
-/// finds the work done. A scene's first frame binds about a thousand new pipelines; made one by
-/// one under the host's lock on the title's render threads they kept those threads in host calls
-/// past the title's 30-second watchdog. `VICTORY_PREFETCH=0`: off; `=<n>`: n threads.
+/// Translate pipelines on background threads as the title creates them (compute also MSC-converted).
+/// Avoids the ~30s first-frame watchdog stall. `VICTORY_PREFETCH=0` off; `=<n>` thread count.
 pub(crate) fn prefetch(shaders: &[std::sync::Arc<crate::pipeline::Shader>]) {
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
     type Job = Arc<crate::pipeline::Shader>;

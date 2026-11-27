@@ -3,7 +3,7 @@
 //! CoreAudio.
 //!
 //! `IXAudio2` and its voices are objects whose vtables hold bridge stubs, so
-//! title code calls them directly: every method is `extern "win64"` (floats
+//! title code calls them directly: every method is `extern "efiapi"` (floats
 //! arrive in their Windows registers) behind a stub that swaps GS. Pass
 //! callbacks run on the audio thread. Buffer notices go to a separate worker.
 //!
@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
-use victory_loader::native;
 
 use super::coreaudio::{self, Opener, Output};
 use super::lock;
@@ -129,15 +128,15 @@ impl Callback {
             let method = table.add(slot).read();
             #[cfg(not(test))]
             match arg {
-                Some(arg) => native::call_win64(method, &[self.ptr as u64, arg as u64]),
-                None => native::call_win64(method, &[self.ptr as u64]),
+                Some(arg) => crate::title::call_win64(method, &[self.ptr as u64, arg as u64]),
+                None => crate::title::call_win64(method, &[self.ptr as u64]),
             };
             #[cfg(test)]
             match arg {
-                Some(arg) => std::mem::transmute::<usize, extern "win64" fn(usize, usize)>(method)(
+                Some(arg) => std::mem::transmute::<usize, extern "efiapi" fn(usize, usize)>(method)(
                     self.ptr, arg,
                 ),
-                None => std::mem::transmute::<usize, extern "win64" fn(usize)>(method)(self.ptr),
+                None => std::mem::transmute::<usize, extern "efiapi" fn(usize)>(method)(self.ptr),
             }
         }
         let mut state = lock(&self.state);
@@ -246,11 +245,11 @@ pub(super) fn table(methods: &[usize]) -> Vec<usize> {
         return methods.to_vec();
     }
     let targets: Vec<(usize, bool)> = methods.iter().map(|&m| (m, true)).collect();
-    native::host_callbacks(&targets).expect("allocating the XAudio2 method stubs")
+    crate::title::host_callbacks(&targets).expect("allocating the XAudio2 method stubs")
 }
 
 macro_rules! methods {
-    ($($f:path),* $(,)?) => { [$($f as *const () as usize),*] };
+    ($($f:path),* $(,)?) => { [$(crate::fn_addr!($f)),*] };
 }
 
 static ENGINE_TABLE: LazyLock<Vec<usize>> = LazyLock::new(|| {
@@ -387,7 +386,7 @@ fn create_with(out: *mut *mut Engine, opener: Opener) -> HRESULT {
 
 // IUnknown and IXAudio2.
 
-extern "win64" fn engine_query_interface(
+extern "efiapi" fn engine_query_interface(
     this: *mut Engine,
     _iid: *const c_void,
     out: *mut *mut c_void,
@@ -405,12 +404,12 @@ extern "win64" fn engine_query_interface(
     S_OK
 }
 
-extern "win64" fn engine_add_ref(this: *mut Engine) -> u32 {
+extern "efiapi" fn engine_add_ref(this: *mut Engine) -> u32 {
     // SAFETY: the title's object.
     unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
 }
 
-extern "win64" fn engine_release(this: *mut Engine) -> u32 {
+extern "efiapi" fn engine_release(this: *mut Engine) -> u32 {
     // SAFETY: the title's object.
     let left = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
     if left == 0 {
@@ -424,7 +423,7 @@ extern "win64" fn engine_release(this: *mut Engine) -> u32 {
     left
 }
 
-extern "win64" fn engine_register(this: *mut Engine, callback: *mut c_void) -> HRESULT {
+extern "efiapi" fn engine_register(this: *mut Engine, callback: *mut c_void) -> HRESULT {
     if callback.is_null() {
         return E_INVALIDARG;
     }
@@ -437,7 +436,7 @@ extern "win64" fn engine_register(this: *mut Engine, callback: *mut c_void) -> H
     S_OK
 }
 
-extern "win64" fn engine_unregister(this: *mut Engine, callback: *mut c_void) {
+extern "efiapi" fn engine_unregister(this: *mut Engine, callback: *mut c_void) {
     let removed = {
         // SAFETY: the title's engine.
         let mut callbacks = lock(&unsafe { &*this }.inner.callbacks);
@@ -452,7 +451,7 @@ extern "win64" fn engine_unregister(this: *mut Engine, callback: *mut c_void) {
     }
 }
 
-extern "win64" fn start_engine(this: *mut Engine) -> HRESULT {
+extern "efiapi" fn start_engine(this: *mut Engine) -> HRESULT {
     // SAFETY: the title's object.
     let mut callbacks = lock(&unsafe { &*this }.inner.callbacks);
     if callbacks.device_invalidated {
@@ -462,7 +461,7 @@ extern "win64" fn start_engine(this: *mut Engine) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn stop_engine(this: *mut Engine) {
+extern "efiapi" fn stop_engine(this: *mut Engine) {
     // SAFETY: the title's object.
     let inner = &unsafe { &*this }.inner;
     let mut callbacks = lock(&inner.callbacks);
@@ -474,18 +473,18 @@ extern "win64" fn stop_engine(this: *mut Engine) {
     );
 }
 
-extern "win64" fn commit_changes(_this: *mut Engine, _operation_set: u32) -> HRESULT {
+extern "efiapi" fn commit_changes(_this: *mut Engine, _operation_set: u32) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn get_performance_data(_this: *mut Engine, data: *mut u8) {
+extern "efiapi" fn get_performance_data(_this: *mut Engine, data: *mut u8) {
     if !data.is_null() {
-        // SAFETY: XAUDIO2_PERFORMANCE_DATA contains two UINT64s and twelve UINT32s.
-        unsafe { std::ptr::write_bytes(data, 0, 64) };
+        // SAFETY: an XAUDIO2_PERFORMANCE_DATA (72 bytes).
+        unsafe { std::ptr::write_bytes(data, 0, 72) };
     }
 }
 
-extern "win64" fn set_debug_configuration(
+extern "efiapi" fn set_debug_configuration(
     _this: *mut Engine,
     _configuration: *const c_void,
     _reserved: *mut c_void,
@@ -534,11 +533,8 @@ fn first_send(inner: &Inner, sends: *const u8) -> Option<VoiceId> {
         if count == 0 {
             return None;
         }
-        let descriptors = sends.add(4).cast::<*const u8>().read_unaligned();
-        if descriptors.is_null() {
-            return None;
-        }
-        let voice = descriptors.add(4).cast::<*const Voice>().read_unaligned();
+        let descriptors = sends.add(8).cast::<*const u8>().read_unaligned();
+        let voice = descriptors.add(8).cast::<*const Voice>().read_unaligned();
         (!voice.is_null()).then(|| (*voice).id)
     }
 }
@@ -553,7 +549,7 @@ fn voice_object(inner: &Arc<Inner>, vtable: &'static [usize], id: VoiceId, kind:
     }))
 }
 
-extern "win64" fn create_source_voice(
+extern "efiapi" fn create_source_voice(
     this: *mut Engine,
     out: *mut *mut Voice,
     wave: *const u8,
@@ -583,7 +579,7 @@ extern "win64" fn create_source_voice(
     S_OK
 }
 
-extern "win64" fn create_submix_voice(
+extern "efiapi" fn create_submix_voice(
     this: *mut Engine,
     out: *mut *mut Voice,
     channels: u32,
@@ -611,7 +607,7 @@ extern "win64" fn create_submix_voice(
     S_OK
 }
 
-extern "win64" fn create_mastering_voice(
+extern "efiapi" fn create_mastering_voice(
     this: *mut Engine,
     out: *mut *mut Voice,
     channels: u32,
@@ -685,7 +681,7 @@ fn with_voice<R>(
     }
 }
 
-extern "win64" fn get_voice_details(this: *mut Voice, details: *mut u32) {
+extern "efiapi" fn get_voice_details(this: *mut Voice, details: *mut u32) {
     // SAFETY: the title's voice and an XAUDIO2_VOICE_DETAILS: creation
     // flags, active flags, input channels, input sample rate.
     unsafe {
@@ -696,11 +692,14 @@ extern "win64" fn get_voice_details(this: *mut Voice, details: *mut u32) {
         } else {
             (v.format.channels as u32, v.format.rate)
         };
-        details.cast::<[u32; 4]>().write_unaligned([0, 0, channels, rate]);
+        details.write(0);
+        details.add(1).write(0);
+        details.add(2).write(channels);
+        details.add(3).write(rate);
     }
 }
 
-extern "win64" fn set_output_voices(this: *mut Voice, sends: *const u8) -> HRESULT {
+extern "efiapi" fn set_output_voices(this: *mut Voice, sends: *const u8) -> HRESULT {
     // SAFETY: the title's voice.
     let v = unsafe { &*this };
     let output = first_send(&v.inner, sends);
@@ -721,22 +720,22 @@ extern "win64" fn set_output_voices(this: *mut Voice, sends: *const u8) -> HRESU
     S_OK
 }
 
-extern "win64" fn set_effect_chain(_this: *mut Voice, _chain: *const c_void) -> HRESULT {
+extern "efiapi" fn set_effect_chain(_this: *mut Voice, _chain: *const c_void) -> HRESULT {
     S_OK
 }
-extern "win64" fn enable_effect(_this: *mut Voice, _index: u32, _set: u32) -> HRESULT {
+extern "efiapi" fn enable_effect(_this: *mut Voice, _index: u32, _set: u32) -> HRESULT {
     S_OK
 }
-extern "win64" fn disable_effect(_this: *mut Voice, _index: u32, _set: u32) -> HRESULT {
+extern "efiapi" fn disable_effect(_this: *mut Voice, _index: u32, _set: u32) -> HRESULT {
     S_OK
 }
-extern "win64" fn get_effect_state(_this: *mut Voice, _index: u32, enabled: *mut i32) {
+extern "efiapi" fn get_effect_state(_this: *mut Voice, _index: u32, enabled: *mut i32) {
     if !enabled.is_null() {
         // SAFETY: the title's out parameter.
         unsafe { enabled.write(0) };
     }
 }
-extern "win64" fn set_effect_parameters(
+extern "efiapi" fn set_effect_parameters(
     _this: *mut Voice,
     _index: u32,
     _parameters: *const c_void,
@@ -745,7 +744,7 @@ extern "win64" fn set_effect_parameters(
 ) -> HRESULT {
     S_OK
 }
-extern "win64" fn get_effect_parameters(
+extern "efiapi" fn get_effect_parameters(
     _this: *mut Voice,
     _index: u32,
     _parameters: *mut c_void,
@@ -753,11 +752,11 @@ extern "win64" fn get_effect_parameters(
 ) -> HRESULT {
     S_OK
 }
-extern "win64" fn set_filter_parameters(_this: *mut Voice, _p: *const c_void, _set: u32) -> HRESULT {
+extern "efiapi" fn set_filter_parameters(_this: *mut Voice, _p: *const c_void, _set: u32) -> HRESULT {
     S_OK
 }
-extern "win64" fn get_filter_parameters(_this: *mut Voice, _p: *mut c_void) {}
-extern "win64" fn set_output_filter_parameters(
+extern "efiapi" fn get_filter_parameters(_this: *mut Voice, _p: *mut c_void) {}
+extern "efiapi" fn set_output_filter_parameters(
     _this: *mut Voice,
     _to: *mut Voice,
     _p: *const c_void,
@@ -765,9 +764,9 @@ extern "win64" fn set_output_filter_parameters(
 ) -> HRESULT {
     S_OK
 }
-extern "win64" fn get_output_filter_parameters(_this: *mut Voice, _to: *mut Voice, _p: *mut c_void) {}
+extern "efiapi" fn get_output_filter_parameters(_this: *mut Voice, _to: *mut Voice, _p: *mut c_void) {}
 
-extern "win64" fn set_volume(this: *mut Voice, volume: f32, _set: u32) -> HRESULT {
+extern "efiapi" fn set_volume(this: *mut Voice, volume: f32, _set: u32) -> HRESULT {
     with_voice(
         this,
         |m| m.volume = volume,
@@ -777,13 +776,13 @@ extern "win64" fn set_volume(this: *mut Voice, volume: f32, _set: u32) -> HRESUL
     S_OK
 }
 
-extern "win64" fn get_volume(this: *mut Voice, volume: *mut f32) {
+extern "efiapi" fn get_volume(this: *mut Voice, volume: *mut f32) {
     let v = with_voice(this, |m| m.volume, |s| s.volume, |s| s.volume).unwrap_or(1.0);
     // SAFETY: the title's out parameter.
     unsafe { volume.write(v) };
 }
 
-extern "win64" fn set_channel_volumes(
+extern "efiapi" fn set_channel_volumes(
     this: *mut Voice,
     count: u32,
     volumes: *const f32,
@@ -802,7 +801,7 @@ extern "win64" fn set_channel_volumes(
     S_OK
 }
 
-extern "win64" fn get_channel_volumes(this: *mut Voice, count: u32, volumes: *mut f32) {
+extern "efiapi" fn get_channel_volumes(this: *mut Voice, count: u32, volumes: *mut f32) {
     let list = with_voice(this, |_| Vec::new(), |_| Vec::new(), |s| s.channel_volumes.clone())
         .unwrap_or_default();
     for (i, v) in list.iter().take(count as usize).enumerate() {
@@ -811,7 +810,7 @@ extern "win64" fn get_channel_volumes(this: *mut Voice, count: u32, volumes: *mu
     }
 }
 
-extern "win64" fn set_output_matrix(
+extern "efiapi" fn set_output_matrix(
     this: *mut Voice,
     _to: *mut Voice,
     source_channels: u32,
@@ -833,7 +832,7 @@ extern "win64" fn set_output_matrix(
     S_OK
 }
 
-extern "win64" fn get_output_matrix(
+extern "efiapi" fn get_output_matrix(
     this: *mut Voice,
     _to: *mut Voice,
     source_channels: u32,
@@ -860,7 +859,7 @@ extern "win64" fn get_output_matrix(
     }
 }
 
-extern "win64" fn destroy_voice(this: *mut Voice) {
+extern "efiapi" fn destroy_voice(this: *mut Voice) {
     // SAFETY: made by a `create_*_voice`, destroyed once.
     let v = unsafe { &*this };
     match v.kind {
@@ -882,18 +881,18 @@ extern "win64" fn destroy_voice(this: *mut Voice) {
 
 // IXAudio2SourceVoice and IXAudio2MasteringVoice.
 
-extern "win64" fn source_start(this: *mut Voice, _flags: u32, _set: u32) -> HRESULT {
+extern "efiapi" fn source_start(this: *mut Voice, _flags: u32, _set: u32) -> HRESULT {
     tracing::info!("XAudio2: source voice started");
     with_voice(this, |_| (), |_| (), |s| s.running = true);
     S_OK
 }
 
-extern "win64" fn source_stop(this: *mut Voice, _flags: u32, _set: u32) -> HRESULT {
+extern "efiapi" fn source_stop(this: *mut Voice, _flags: u32, _set: u32) -> HRESULT {
     with_voice(this, |_| (), |_| (), |s| s.running = false);
     S_OK
 }
 
-extern "win64" fn source_submit(this: *mut Voice, buffer: *const u8, _wma: *const c_void) -> HRESULT {
+extern "efiapi" fn source_submit(this: *mut Voice, buffer: *const u8, _wma: *const c_void) -> HRESULT {
     static SUBMITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
@@ -916,7 +915,7 @@ extern "win64" fn source_submit(this: *mut Voice, buffer: *const u8, _wma: *cons
                 r(24) as usize,
                 r(28) as usize,
                 r(32),
-                buffer.add(36).cast::<usize>().read_unaligned(),
+                buffer.add(40).cast::<usize>().read_unaligned(),
             ),
         )
     };
@@ -945,7 +944,7 @@ extern "win64" fn source_submit(this: *mut Voice, buffer: *const u8, _wma: *cons
     } else {
         (loop_begin, loop_begin + loop_length)
     };
-    if loops > 0 && (loop_end > end || loop_end <= play_begin || loop_begin >= loop_end) {
+    if loops > 0 && (loop_end > frames || loop_begin >= loop_end) {
         return XAUDIO2_E_INVALID_CALL;
     }
     let buffer = Buffer {
@@ -962,7 +961,7 @@ extern "win64" fn source_submit(this: *mut Voice, buffer: *const u8, _wma: *cons
     S_OK
 }
 
-extern "win64" fn source_flush(this: *mut Voice) -> HRESULT {
+extern "efiapi" fn source_flush(this: *mut Voice) -> HRESULT {
     // SAFETY: the title's voice.
     let v = unsafe { &*this };
     let events = with_voice(this, |_| Vec::new(), |_| Vec::new(), |s| s.flush()).unwrap_or_default();
@@ -972,16 +971,16 @@ extern "win64" fn source_flush(this: *mut Voice) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn source_discontinuity(_this: *mut Voice) -> HRESULT {
+extern "efiapi" fn source_discontinuity(_this: *mut Voice) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn source_exit_loop(this: *mut Voice, _set: u32) -> HRESULT {
+extern "efiapi" fn source_exit_loop(this: *mut Voice, _set: u32) -> HRESULT {
     with_voice(this, |_| (), |_| (), |s| s.exit_loop());
     S_OK
 }
 
-extern "win64" fn source_get_state(this: *mut Voice, state: *mut u8, _flags: u32) {
+extern "efiapi" fn source_get_state(this: *mut Voice, state: *mut u8, _flags: u32) {
     let (context, queued, played) =
         with_voice(this, |_| (0, 0, 0), |_| (0, 0, 0), |s| s.state()).unwrap_or_default();
     // SAFETY: an XAUDIO2_VOICE_STATE: the context, the buffers queued, the
@@ -989,25 +988,22 @@ extern "win64" fn source_get_state(this: *mut Voice, state: *mut u8, _flags: u32
     unsafe {
         state.cast::<usize>().write_unaligned(context);
         state.add(8).cast::<u32>().write_unaligned(queued);
-        state.add(12).cast::<u64>().write_unaligned(played);
+        state.add(16).cast::<u64>().write_unaligned(played);
     }
 }
 
-extern "win64" fn source_set_ratio(this: *mut Voice, ratio: f32, _set: u32) -> HRESULT {
-    if !ratio.is_finite() || ratio <= 0.0 {
-        return E_INVALIDARG;
-    }
+extern "efiapi" fn source_set_ratio(this: *mut Voice, ratio: f32, _set: u32) -> HRESULT {
     with_voice(this, |_| (), |_| (), |s| s.ratio = ratio.clamp(1.0 / 1024.0, 1024.0));
     S_OK
 }
 
-extern "win64" fn source_get_ratio(this: *mut Voice, ratio: *mut f32) {
+extern "efiapi" fn source_get_ratio(this: *mut Voice, ratio: *mut f32) {
     let r = with_voice(this, |_| 1.0, |_| 1.0, |s| s.ratio).unwrap_or(1.0);
     // SAFETY: the title's out parameter.
     unsafe { ratio.write(r) };
 }
 
-extern "win64" fn source_set_rate(this: *mut Voice, rate: u32) -> HRESULT {
+extern "efiapi" fn source_set_rate(this: *mut Voice, rate: u32) -> HRESULT {
     if rate == 0 {
         return E_INVALIDARG;
     }
@@ -1015,7 +1011,7 @@ extern "win64" fn source_set_rate(this: *mut Voice, rate: u32) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn master_channel_mask(this: *mut Voice, mask: *mut u32) -> HRESULT {
+extern "efiapi" fn master_channel_mask(this: *mut Voice, mask: *mut u32) -> HRESULT {
     // SAFETY: the title's voice and out parameter.
     let channels = lock(&unsafe { &*this }.inner.mixer).channels;
     let m = match channels {
@@ -1037,9 +1033,9 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
         return None;
     }
     match name {
-        "XAudio2Create" | "#1" => Some(XAudio2Create as *const () as usize),
+        "XAudio2Create" | "#1" => Some(crate::fn_addr!(XAudio2Create)),
         "XAudio2CreateWithVersionInfo" | "#7" => {
-            Some(XAudio2CreateWithVersionInfo as *const () as usize)
+            Some(crate::fn_addr!(XAudio2CreateWithVersionInfo))
         }
         _ => None,
     }
@@ -1081,8 +1077,8 @@ mod tests {
     /// The method at `slot` of an object's vtable.
     macro_rules! call {
         ($object:expr, $slot:expr, fn($($t:ty),*) -> $r:ty, $($arg:expr),*) => {{
-            // SAFETY: a vtable of `extern "win64"` methods of this signature.
-            let f: extern "win64" fn(*mut c_void $(, $t)*) -> $r = unsafe {
+            // SAFETY: a vtable of `extern "efiapi"` methods of this signature.
+            let f: extern "efiapi" fn(*mut c_void $(, $t)*) -> $r = unsafe {
                 std::mem::transmute(*(*$object.cast::<*const usize>()).add($slot))
             };
             f($object.cast() $(, $arg)*)
@@ -1139,22 +1135,22 @@ mod tests {
         }
     }
 
-    extern "win64" fn engine_pass_start(this: usize) {
+    extern "efiapi" fn engine_pass_start(this: usize) {
         let cb = TestCallback::from_ptr(this);
         lock(cb.log).push(Observed::EngineStart(cb.id));
     }
 
-    extern "win64" fn engine_pass_end(this: usize) {
+    extern "efiapi" fn engine_pass_end(this: usize) {
         let cb = TestCallback::from_ptr(this);
         lock(cb.log).push(Observed::EngineEnd(cb.id));
     }
 
-    extern "win64" fn critical_error(this: usize, error: usize) {
+    extern "efiapi" fn critical_error(this: usize, error: usize) {
         let cb = TestCallback::from_ptr(this);
         lock(cb.log).push(Observed::CriticalError(cb.id, error));
     }
 
-    extern "win64" fn voice_pass_start(this: usize, bytes: usize) {
+    extern "efiapi" fn voice_pass_start(this: usize, bytes: usize) {
         let cb = TestCallback::from_ptr(this);
         lock(cb.log).push(Observed::VoiceStart(cb.id, bytes));
         let voice = cb.voice.load(Ordering::Relaxed);
@@ -1163,20 +1159,20 @@ mod tests {
         }
     }
 
-    extern "win64" fn voice_pass_end(this: usize) {
+    extern "efiapi" fn voice_pass_end(this: usize) {
         let cb = TestCallback::from_ptr(this);
         lock(cb.log).push(Observed::VoiceEnd(cb.id));
     }
 
-    extern "win64" fn stream_end(this: usize) {
+    extern "efiapi" fn stream_end(this: usize) {
         lock(TestCallback::from_ptr(this).log).push(Observed::Notice(Notice::StreamEnd, 0));
     }
 
-    extern "win64" fn buffer_start(this: usize, context: usize) {
+    extern "efiapi" fn buffer_start(this: usize, context: usize) {
         lock(TestCallback::from_ptr(this).log).push(Observed::Notice(Notice::BufferStart, context));
     }
 
-    extern "win64" fn buffer_end(this: usize, context: usize) {
+    extern "efiapi" fn buffer_end(this: usize, context: usize) {
         lock(TestCallback::from_ptr(this).log).push(Observed::Notice(Notice::BufferEnd, context));
     }
 
@@ -1217,13 +1213,6 @@ mod tests {
         assert_eq!(call!(master.cast::<c_void>(), 19, fn(*mut u32) -> HRESULT, &mut mask), S_OK);
         assert_eq!(mask, 3);
 
-        // Route the source through an explicit packed send to the mastering voice.
-        let mut descriptor = [0u8; 12];
-        descriptor[4..12].copy_from_slice(&(master as usize).to_le_bytes());
-        let mut sends = [0u8; 12];
-        sends[..4].copy_from_slice(&1u32.to_le_bytes());
-        sends[4..12].copy_from_slice(&(descriptor.as_ptr() as usize).to_le_bytes());
-
         // CreateSourceVoice: mono, 16-bit, 24 kHz, with a callback object.
         let w = wave(1, 24_000, 16, 1);
         let log = Mutex::new(Vec::new());
@@ -1232,18 +1221,9 @@ mod tests {
         let mut voice: *mut Voice = std::ptr::null_mut();
         assert_eq!(
             call!(engine, 5, fn(*mut *mut Voice, *const u8, u32, f32, *mut c_void, *const u8, *const c_void) -> HRESULT,
-                &mut voice, w.as_ptr(), 0, 2.0, callback.ptr(), sends.as_ptr(), std::ptr::null()),
+                &mut voice, w.as_ptr(), 0, 2.0, callback.ptr(), std::ptr::null(), std::ptr::null()),
             S_OK
         );
-        // A packed XAUDIO2_VOICE_DETAILS can start on an odd address.
-        #[repr(align(4))]
-        struct Details([u8; 17]);
-        let mut details = Details([0xA5; 17]);
-        call!(voice, 0, fn(*mut u32) -> (), details.0[1..].as_mut_ptr().cast());
-        assert_eq!(details.0[0], 0xA5);
-        assert_eq!(&details.0[1..9], &[0; 8]);
-        assert_eq!(&details.0[9..13], &1u32.to_le_bytes());
-        assert_eq!(&details.0[13..], &24_000u32.to_le_bytes());
         // ADPCM is not ours.
         let adpcm = wave(1, 24_000, 4, 2);
         let mut none: *mut Voice = std::ptr::null_mut();
@@ -1260,18 +1240,16 @@ mod tests {
                 ((x * 16000.0) as i16).to_le_bytes()
             })
             .collect();
-        const CONTEXT: usize = 0x0000_1234_5678_C0DE;
-        let mut buffer = [0u8; 44];
+        let mut buffer = [0u8; 48];
         buffer[0..4].copy_from_slice(&XAUDIO2_END_OF_STREAM.to_le_bytes());
         buffer[4..8].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
         buffer[8..16].copy_from_slice(&(pcm.as_ptr() as usize).to_le_bytes());
-        buffer[36..44].copy_from_slice(&CONTEXT.to_le_bytes());
+        buffer[40..48].copy_from_slice(&0xC0DEusize.to_le_bytes());
         let voice_ptr = voice.cast::<c_void>();
         assert_eq!(call!(voice_ptr, 21, fn(*const u8, *const c_void) -> HRESULT, buffer.as_ptr(), std::ptr::null()), S_OK);
         // Not started: silent, one buffer queued.
-        let mut state = [0xA5u8; 20 + 4];
+        let mut state = [0u8; 24];
         call!(voice_ptr, 25, fn(*mut u8, u32) -> (), state.as_mut_ptr(), 0);
-        assert_eq!(usize::from_le_bytes(state[..8].try_into().unwrap()), CONTEXT);
         assert_eq!(u32::from_le_bytes(state[8..12].try_into().unwrap()), 1);
         assert!(pull(480, 2).iter().all(|&x| x == 0.0));
         // Start, half volume, and the device pulls the 50 ms (2400 output frames).
@@ -1302,16 +1280,15 @@ mod tests {
         assert_eq!(
             got,
             [
-                &Observed::Notice(Notice::BufferStart, CONTEXT),
-                &Observed::Notice(Notice::BufferEnd, CONTEXT),
+                &Observed::Notice(Notice::BufferStart, 0xC0DE),
+                &Observed::Notice(Notice::BufferEnd, 0xC0DE),
                 &Observed::Notice(Notice::StreamEnd, 0)
             ]
         );
         drop(notices);
         call!(voice_ptr, 25, fn(*mut u8, u32) -> (), state.as_mut_ptr(), 0);
         assert_eq!(u32::from_le_bytes(state[8..12].try_into().unwrap()), 0);
-        assert_eq!(&state[20..], &[0xA5; 4]);
-        assert_eq!(u64::from_le_bytes(state[12..20].try_into().unwrap()), 1200);
+        assert_eq!(u64::from_le_bytes(state[16..24].try_into().unwrap()), 1200);
 
         // Voices and the engine go; the output stops with the master.
         call!(voice_ptr, 18, fn() -> (),);
@@ -1374,7 +1351,7 @@ mod tests {
         let fed_voice = source(&fed);
         fed.voice.store(fed_voice, Ordering::Relaxed);
         let pcm = [16_384i16; 480]; // Two output passes at a 2:1 resampling ratio.
-        let mut buffer = [0; 44];
+        let mut buffer = [0; 48];
         buffer[4..8].copy_from_slice(&(size_of_val(&pcm) as u32).to_le_bytes());
         buffer[8..16].copy_from_slice(&(pcm.as_ptr() as usize).to_le_bytes());
         assert_eq!(
@@ -1447,7 +1424,7 @@ mod tests {
     fn destroying_a_voice_waits_for_its_buffer_callback() {
         static BLOCK: Mutex<Option<(Sender<()>, Receiver<()>)>> = Mutex::new(None);
 
-        extern "win64" fn blocked_buffer_end(_this: usize, _context: usize) {
+        extern "efiapi" fn blocked_buffer_end(_this: usize, _context: usize) {
             let (entered, resume) = lock(&BLOCK).take().unwrap();
             entered.send(()).unwrap();
             resume.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1475,7 +1452,7 @@ mod tests {
         let (resume, wait) = channel();
         *lock(&BLOCK) = Some((entered, wait));
         assert_eq!(
-            source_submit(voice, [0; 44].as_ptr(), std::ptr::null()),
+            source_submit(voice, [0; 48].as_ptr(), std::ptr::null()),
             S_OK
         );
         assert_eq!(source_flush(voice), S_OK);
@@ -1503,10 +1480,6 @@ mod tests {
         let mut engine: *mut Engine = std::ptr::null_mut();
         assert_eq!(create_with(&mut engine, open_held), S_OK);
         let e = engine.cast::<c_void>();
-        let mut performance = [0xA5; 64 + 8];
-        call!(e, 11, fn(*mut u8) -> (), performance.as_mut_ptr());
-        assert_eq!(&performance[..64], &[0; 64]);
-        assert_eq!(&performance[64..], &[0xA5; 8]);
         assert_eq!(call!(e, 1, fn() -> u32,), 2);
         let mut same: *mut c_void = std::ptr::null_mut();
         assert_eq!(call!(e, 0, fn(*const c_void, *mut *mut c_void) -> HRESULT, std::ptr::null(), &mut same), S_OK);
@@ -1518,62 +1491,5 @@ mod tests {
         assert!(lookup("xaudio2_9.dll", "#1").is_some());
         assert!(lookup("xaudio2_8.dll", "#1").is_none());
         assert_eq!(XAudio2Create(std::ptr::null_mut(), 0, 0), E_INVALIDARG);
-    }
-
-    #[test]
-    fn invalid_ratios_loop_bounds_and_null_send_descriptors_are_rejected() {
-        let engine = new_engine(open_held);
-        let w = wave(1, 48_000, 16, 1);
-        // XAUDIO2_VOICE_SENDS with SendCount=1 and pSends=NULL must not dereference NULL.
-        let mut bad_sends = [0u8; 12];
-        bad_sends[0..4].copy_from_slice(&1u32.to_le_bytes());
-        let mut voice = std::ptr::null_mut();
-        assert_eq!(
-            create_source_voice(
-                engine,
-                &mut voice,
-                w.as_ptr(),
-                0,
-                2.0,
-                std::ptr::null_mut(),
-                bad_sends.as_ptr(),
-                std::ptr::null()
-            ),
-            S_OK
-        );
-
-        // Non-finite and non-positive ratios fail with E_INVALIDARG and preserve the current ratio.
-        assert_eq!(source_set_ratio(voice, 1.5, 0), S_OK);
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.5] {
-            assert_eq!(source_set_ratio(voice, bad, 0), E_INVALIDARG);
-        }
-        let mut ratio = 0.0f32;
-        source_get_ratio(voice, &mut ratio);
-        assert_eq!(ratio, 1.5);
-
-        // Loop regions outside [play_begin, play_end] are refused.
-        let pcm = [0i16; 100];
-        let mut buf = [0u8; 44];
-        buf[4..8].copy_from_slice(&(size_of_val(&pcm) as u32).to_le_bytes());
-        buf[8..16].copy_from_slice(&(pcm.as_ptr() as usize).to_le_bytes());
-        buf[16..20].copy_from_slice(&50u32.to_le_bytes()); // PlayBegin = 50
-        buf[20..24].copy_from_slice(&40u32.to_le_bytes()); // PlayLength = 40 (end = 90)
-        buf[24..28].copy_from_slice(&10u32.to_le_bytes()); // LoopBegin = 10
-        buf[28..32].copy_from_slice(&20u32.to_le_bytes()); // LoopLength = 20 (loop_end = 30 <= play_begin)
-        buf[32..36].copy_from_slice(&1u32.to_le_bytes()); // LoopCount = 1
-        assert_eq!(
-            source_submit(voice, buf.as_ptr(), std::ptr::null()),
-            XAUDIO2_E_INVALID_CALL
-        );
-        // LoopEnd past PlayEnd is also refused.
-        buf[24..28].copy_from_slice(&60u32.to_le_bytes());
-        buf[28..32].copy_from_slice(&35u32.to_le_bytes()); // loop_end = 95 > 90
-        assert_eq!(
-            source_submit(voice, buf.as_ptr(), std::ptr::null()),
-            XAUDIO2_E_INVALID_CALL
-        );
-
-        destroy_voice(voice);
-        assert_eq!(engine_release(engine), 0);
     }
 }

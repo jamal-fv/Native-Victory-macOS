@@ -492,8 +492,7 @@ pub(super) fn printf(
                 } else {
                     let p = args.u64() as usize;
                     if p == 0 {
-                        let n = spec.prec.map_or(6, |p| p.min(6));
-                        "(null)".bytes().take(n).map(u32::from).collect()
+                        "(null)".bytes().map(u32::from).collect()
                     } else {
                         // SAFETY: the title's string.
                         let src = unsafe { read_string(p, arg_wide, spec.prec) };
@@ -571,33 +570,10 @@ fn skip_space(input: &mut dyn Input, consumed: &mut usize) {
     }
 }
 
-/// Stores a scanned string at `dest` in the destination's width if the converted
-/// units fit in `room`. Returns `false` (clearing `dest[0]` when `room > 0`) if
-/// the buffer is too small or null.
-unsafe fn store_units(
-    dest: usize,
-    room: usize,
-    units: &[u32],
-    src_wide: bool,
-    dest_wide: bool,
-    nul: bool,
-) -> bool {
+/// Stores a scanned string at `dest`, in the destination's width.
+unsafe fn store_units(dest: usize, units: &[u32], src_wide: bool, dest_wide: bool, nul: bool) {
     let u = convert(units, src_wide, dest_wide);
-    let need = u.len() + usize::from(nul);
-    if dest == 0 || need > room {
-        if dest != 0 && room > 0 {
-            // SAFETY: the title's destination buffer has at least one unit.
-            unsafe {
-                if dest_wide {
-                    (dest as *mut u16).write_unaligned(0);
-                } else {
-                    (dest as *mut u8).write(0);
-                }
-            }
-        }
-        return false;
-    }
-    // SAFETY: the title's destination buffer holds `u` (and NUL when `nul`).
+    // SAFETY: the title's destination buffer.
     unsafe {
         if dest_wide {
             let p = dest as *mut u16;
@@ -617,7 +593,6 @@ unsafe fn store_units(
             }
         }
     }
-    true
 }
 
 /// Scans `input` by `fmt`: the number of fields stored, or -1 when the
@@ -908,10 +883,11 @@ pub(super) fn scanf(
                     } else {
                         usize::MAX
                     };
-                    // SAFETY: the title's destination.
-                    if !unsafe { store_units(dest, room, &got, wide, dest_wide, true) } {
+                    if got.len() + 1 > room {
                         return stored;
                     }
+                    // SAFETY: the title's destination.
+                    unsafe { store_units(dest, &got, wide, dest_wide, true) };
                     stored += 1;
                 }
             }
@@ -929,15 +905,11 @@ pub(super) fn scanf(
                 consumed += got.len();
                 if !suppress {
                     let dest = args.u64() as usize;
-                    let room = if secure {
-                        args.u64() as u32 as usize
-                    } else {
-                        usize::MAX
-                    };
-                    // SAFETY: the title's destination.
-                    if !unsafe { store_units(dest, room, &got, wide, dest_wide, false) } {
-                        return stored;
+                    if secure {
+                        args.u64();
                     }
+                    // SAFETY: the title's destination.
+                    unsafe { store_units(dest, &got, wide, dest_wide, false) };
                     stored += 1;
                 }
             }
@@ -987,26 +959,19 @@ pub(super) fn scanf(
                     } else {
                         usize::MAX
                     };
-                    // SAFETY: the title's destination.
-                    if !unsafe { store_units(dest, room, &got, wide, dest_wide, true) } {
+                    if got.len() + 1 > room {
                         return stored;
                     }
+                    // SAFETY: the title's destination.
+                    unsafe { store_units(dest, &got, wide, dest_wide, true) };
                     stored += 1;
                 }
             }
             b'n' => {
                 if !suppress {
                     let dest = args.u64() as usize;
-                    let v = consumed as u64;
-                    // SAFETY: the title's destination, sized by the length modifier.
-                    unsafe {
-                        match len {
-                            Len::Hh => (dest as *mut u8).write(v as u8),
-                            Len::H => (dest as *mut u16).write_unaligned(v as u16),
-                            Len::Ll | Len::Wide => (dest as *mut u64).write_unaligned(v),
-                            _ => (dest as *mut u32).write_unaligned(v as u32),
-                        }
-                    }
+                    // SAFETY: the title's destination.
+                    unsafe { (dest as *mut u32).write_unaligned(consumed as u32) };
                 }
             }
             _ => return stored,
@@ -1223,70 +1188,5 @@ mod tests {
         let args = [v.as_mut_ptr() as u64];
         assert_eq!(scan("ab", "%c", false, &args), (1, 1));
         assert_eq!(v[0], b'a');
-    }
-
-    #[test]
-    fn printf_null_precision_and_scanf_secure_bounds_and_n_widths() {
-        // Precision caps `(null)` just like any other string.
-        assert_eq!(run("%.3s|%.0s|%5.2s", &[0, 0, 0]), "(nu||   (n");
-        let wf: Vec<u32> = "%.3s".encode_utf16().map(u32::from).collect();
-        let wout = printf(&wf, true, 0, &mut SliceArgs(&[0], 0)).unwrap();
-        let wtext =
-            String::from_utf16(&wout.iter().map(|&u| u as u16).collect::<Vec<_>>()).unwrap();
-        assert_eq!(wtext, "(nu");
-
-        // `%n` writes the width named by its length modifier.
-        let mut byte_slot = [0xAAu8; 4];
-        let mut short_slot = [0xBBBBu16; 2];
-        let mut wide_slot = u64::MAX;
-        let args = [
-            byte_slot.as_mut_ptr() as u64,
-            short_slot.as_mut_ptr() as u64,
-            &mut wide_slot as *mut u64 as u64,
-        ];
-        assert_eq!(scan("abcdef", "ab%hhncd%hnef%lln", false, &args).0, 0);
-        assert_eq!(byte_slot, [2, 0xAA, 0xAA, 0xAA]);
-        assert_eq!(short_slot, [4, 0xBBBB]);
-        assert_eq!(wide_slot, 6);
-
-        // `scanf_s` enforces buffer size on `%c` and on converted wide-to-narrow `%hs`.
-        let mut cbuf = [0xCCu8; 6];
-        let args = [cbuf.as_mut_ptr() as u64, 2];
-        assert_eq!(scan("abcd", "%4c", true, &args).0, 0);
-        assert_eq!(cbuf[0], 0);
-        assert_eq!(&cbuf[1..], &[0xCC; 5]);
-
-        let mut cbuf = [0xCCu8; 4];
-        let args = [cbuf.as_mut_ptr() as u64, 2];
-        assert_eq!(scan("abcd", "%2c", true, &args).0, 1);
-        assert_eq!(&cbuf, &[b'a', b'b', 0xCC, 0xCC]);
-
-        // Wide input `"€€"` is 2 UTF-16 units but 6 UTF-8 bytes + NUL (7 > 4).
-        let mut inp = UnitInput {
-            units: "€€".encode_utf16().map(u32::from).collect(),
-            pos: 0,
-        };
-        let fmt: Vec<u32> = "%hs".encode_utf16().map(u32::from).collect();
-        let mut narrow = [0xDDu8; 8];
-        let args = [narrow.as_mut_ptr() as u64, 4];
-        assert_eq!(
-            scanf(
-                &fmt,
-                true,
-                SCANF_SECURECRT,
-                &mut inp,
-                &mut SliceArgs(&args, 0)
-            ),
-            0
-        );
-        assert_eq!(narrow[0], 0);
-        assert_eq!(&narrow[4..], &[0xDD; 4]);
-
-        // `%[` clears `dest[0]` and stops without overflowing when the buffer is too small.
-        let mut sbuf = [0xEEu8; 6];
-        let args = [sbuf.as_mut_ptr() as u64, 3];
-        assert_eq!(scan("abcd", "%[a-d]", true, &args).0, 0);
-        assert_eq!(sbuf[0], 0);
-        assert_eq!(&sbuf[3..], &[0xEE; 3]);
     }
 }

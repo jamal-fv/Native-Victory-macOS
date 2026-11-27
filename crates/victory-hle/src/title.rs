@@ -271,25 +271,77 @@ pub mod arm64 {
         let (rip, sp) = if divide {
             (fault.addr, run.r[reg::RSP])
         } else {
-            let Some((base, begin)) = victory_rt::image_of_pc(fault.pc)
-                .and_then(|base| Some((base, base + lifted_function_at(fault.pc)? as usize)))
-            else {
-                eprintln!("VIctory: fault at host {:#x} outside any lifted function", fault.pc);
-                std::process::abort();
-            };
-            let end = victory_loader::native::seh::unwind::lookup(begin).map_or(begin, |(_, e)| {
-                // SAFETY: an entry of an image we mapped.
-                base + unsafe { (*e).end } as usize
-            });
-            let rsp = run.r[reg::RSP];
-            // SAFETY: the guest stack as of the last spill: the return address (or entry state) is at rsp.
-            let word = unsafe { (rsp as *const u64).read_unaligned() } as usize;
-            if (begin..end).contains(&(run.rip as usize)) {
-                (run.rip, rsp)
-            } else if (begin..end).contains(&word) {
-                (word as u64, rsp + 8)
-            } else {
-                (begin as u64, rsp)
+            match victory_rt::image_of_pc(fault.pc) {
+                Some(base) => {
+                    let begin = match lifted_function_at(fault.pc) {
+                        Some(rva) => base + rva as usize,
+                        None => {
+                            // In unit dylib but not f_/fb_ — SEH from guest spill (don't abort).
+                            eprintln!(
+                                "VIctory: fault at host {:#x} in image, no lifted symbol; SEH from spill addr={:#x}",
+                                fault.pc, fault.addr
+                            );
+                            0 // resolve via spill / stack below
+                        }
+                    };
+                    let rsp = run.r[reg::RSP];
+                    // Prefer title code for SEH RIP — host return words abort SKIP_NULL.
+                    let title_word = (0..16u64).find_map(|i| {
+                        let at = rsp + 8 * i;
+                        // SAFETY: guest stack at last spill.
+                        let w = unsafe { (at as *const u64).read_unaligned() } as usize;
+                        is_title_code(w).then_some((w, at + 8))
+                    });
+                    let word = title_word.map(|(w, _)| w).unwrap_or(0);
+                    let guest_rip = if run.rip != 0 && is_title_code(run.rip as usize) {
+                        run.rip as usize
+                    } else if word != 0 {
+                        word
+                    } else {
+                        0
+                    };
+                    let begin = if begin == 0 { guest_rip } else { begin };
+                    let end = victory_loader::native::seh::unwind::lookup(begin).map_or(begin, |(_, e)| {
+                        // SAFETY: an entry of an image we mapped.
+                        base + unsafe { (*e).end } as usize
+                    });
+                    // begin==0: keep rsp — bump past title word → rt_resume "no frame".
+                    if (begin..end).contains(&(run.rip as usize)) && run.rip != 0 {
+                        (run.rip, rsp)
+                    } else if begin == 0 && guest_rip > 0x10000 {
+                        (guest_rip as u64, rsp)
+                    } else if let Some((w, new_sp)) = title_word.filter(|(w, _)| {
+                        (begin..end).contains(w) || guest_rip == *w
+                    }) {
+                        (w as u64, new_sp)
+                    } else if guest_rip > 0x10000 {
+                        (guest_rip as u64, rsp)
+                    } else {
+                        (begin as u64, rsp)
+                    }
+                }
+                None => {
+                    let rsp = run.r[reg::RSP];
+                    let (rip, sp) = (0..16u64)
+                        .find_map(|i| {
+                            let at = rsp + 8 * i;
+                            // SAFETY: guest stack at last spill.
+                            let w = unsafe { (at as *const u64).read_unaligned() };
+                            is_title_code(w as usize).then_some((w, at + 8))
+                        })
+                        .unwrap_or_else(|| {
+                            let w = if run.rip != 0 { run.rip } else {
+                                // SAFETY: guest stack.
+                                unsafe { (rsp as *const u64).read_unaligned() }
+                            };
+                            (w, if run.rip == 0 { rsp + 8 } else { rsp })
+                        });
+                    eprintln!(
+                        "VIctory: fault at host {:#x} outside any lifted function; SEH from spill rip={:#x} addr={:#x} sig={}",
+                        fault.pc, rip, fault.addr, fault.signo
+                    );
+                    (rip, sp)
+                }
             }
         };
         let mut ctx = context_of(run, rip, sp);

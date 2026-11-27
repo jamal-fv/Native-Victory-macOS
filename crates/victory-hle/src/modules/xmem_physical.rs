@@ -111,7 +111,7 @@ struct Pool {
     /// Who allocated it (`VICTORY_TRACE_OWNERS`).
     owner: Option<Owner>,
     /// Committed `XMemVirtualAlloc` memory ([`back_with_pool`]): no page numbers reach it.
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     backs: bool,
 }
 
@@ -154,7 +154,7 @@ impl Pool {
             pool,
             info,
             owner: tracing_owners().then(Owner::now),
-            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            #[cfg(target_os = "macos")]
             backs: false,
         })
     }
@@ -515,7 +515,7 @@ fn number_kept(number: usize) -> Option<usize> {
 }
 
 /// `VirtualFree` of `region` (`case` says how): logs the first view still in it.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn freeing(case: &'static str, region: &Held) {
     let physical = physical();
     if let Some((at, size, slice)) = overlapping(&physical, region.base, region.len) {
@@ -664,11 +664,10 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i
 /// macOS: the GPU backend resolves title addresses by pool only.
 #[cfg(not(windows))]
 pub(super) fn back_with_pool(base: usize, len: usize) -> bool {
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let Ok(mut pool) = Pool::new(len) else {
         return false;
     };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_os = "macos")]
     {
         pool.backs = true;
     }
@@ -738,7 +737,7 @@ pub(super) fn release_pool_backing(base: usize, len: usize) {
 /// still read there, and pages `XMemAllocatePhysicalPages` made outlive their mappings, since
 /// the title may map them again. Guess: the console keeps those pages' contents too; what it does
 /// is unknown, and `VICTORY_TRACE_OWNERS` names such a decommit.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn decommit(base: usize, len: usize) -> bool {
     let decommit = |at: usize, len| {
         // SAFETY: the title decommits inside its own reservation.

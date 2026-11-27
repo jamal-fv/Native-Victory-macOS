@@ -188,7 +188,7 @@ fn load_late(
     file: &str,
     title_dir: &Path,
     policy: UnimplementedPolicy,
-    hle: &HleResolver,
+    host: &HostPolicy,
     lock: &LoaderLock,
 ) -> Result<Option<usize>> {
     use victory_hle::runtime::image_named;
@@ -197,7 +197,8 @@ fn load_late(
             return Ok(Some(base));
         }
         let new = dll::map_title_dll(file, title_dir, &title_dll)?;
-        let resolver = WithTitleDlls { inner: hle };
+        let hle = HleResolver::new(host.clone());
+        let resolver = WithTitleDlls { inner: &hle };
         for d in &new {
             note(d);
             crate::native_arch::attach(&d.name, &d.image)?;
@@ -256,8 +257,7 @@ pub fn run(
     } else {
         HostPolicy::default()
     };
-    let resolver =
-        victory_hle::runtime::NATIVE_TITLE_RESOLVER.get_or_init(|| HleResolver::new(host));
+    let resolver = HleResolver::new(host.clone());
     let policy = match unimplemented {
         Unimplemented::Trap => UnimplementedPolicy::Trap,
         Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
@@ -271,7 +271,7 @@ pub fn run(
         note(d);
         crate::native_arch::attach(&d.name, &d.image)?;
     }
-    let chain = WithTitleDlls { inner: resolver };
+    let chain = WithTitleDlls { inner: &resolver };
     let mut stubbed_from = Vec::new();
     for d in &dlls {
         let report = bind(&d.name, &d.image, &chain, policy, list_imports)?;
@@ -308,6 +308,11 @@ pub fn run(
     // The manifest names the title and its storage quota; the console's
     // fixed drives are the package as `G:` and temporary files `T:`.
     let cfg = victory_core::Config::load()?;
+    // The on-disk shader, metallib and pipeline cache (docs/native-host.md):
+    // on by default on every host, `VICTORY_NO_SHADER_CACHE=1` turns it off.
+    // A local `#[cfg(windows)]` gate had disabled it on macOS, so every run
+    // re-translated every shader (measured: 542 CPU-seconds, 106k shaders
+    // ahead, 65 s to the first 1536 frames).
     victory_gpu::shader_cache::use_native_cache(cfg.cache_subdir("native-shaders")?);
     let manifest = match dll::find_file(title_dir, "MicrosoftGame.config") {
         Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
@@ -346,7 +351,7 @@ pub fn run(
     // DLLs the title loads itself (the FidelityFX loader's upscaler, ...).
     let (late_dir, lock): (PathBuf, LoaderLock) = (title_dir.to_owned(), LoaderLock::default());
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
-        load_late(file, &late_dir, policy, resolver, &lock).map_err(|e| format!("{e:#}"))
+        load_late(file, &late_dir, policy, &host, &lock).map_err(|e| format!("{e:#}"))
     }));
 
     // The image lives as long as the process: title threads outlive `run`.

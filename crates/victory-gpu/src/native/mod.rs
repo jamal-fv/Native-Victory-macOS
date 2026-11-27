@@ -30,6 +30,7 @@ pub(crate) mod glue;
 pub mod host;
 pub mod list;
 pub mod memory;
+pub mod perf;
 pub mod shaders;
 pub mod state;
 pub mod textures;
@@ -40,8 +41,8 @@ pub type Host = host::NativeHost<victory_metal::metal::Metal>;
 
 #[cfg(target_os = "macos")]
 pub use glue::{
-    create_layer, describe, frames_presented, hud, last_frame, pool_observer, pools, set_event_hook,
-    set_layer, shader_stats,
+    create_layer, frames_presented, hud, last_frame, pool_observer, pools, set_event_hook, set_layer,
+    shader_stats,
 };
 
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped
@@ -81,6 +82,3 @@ pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
-
-#[cfg(test)]
-mod vertex_tests;

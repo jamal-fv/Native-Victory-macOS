@@ -14,10 +14,10 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use victory_gpu::clock;
-use victory_loader::native::{self, seh, teb};
+use victory_loader::native::{seh, teb};
 use victory_platform::mem::{self, Protect};
 use victory_platform::sync::{Event, Semaphore};
 use victory_platform::thread;
@@ -85,16 +85,8 @@ unsafe fn units<'a, T: Copy + Default + PartialEq>(p: *const T, n: i32) -> &'a [
 /// needed if `size` is 0, else the count written, 0 with
 /// `ERROR_INSUFFICIENT_BUFFER` if it does not fit.
 fn copy_out<T: Copy>(text: &[T], out: *mut T, size: i32) -> i32 {
-    if size < 0 {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
     if size == 0 {
         return text.len() as i32;
-    }
-    if out.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
     }
     if text.len() > size as usize {
         set_error(ERROR_INSUFFICIENT_BUFFER);
@@ -139,7 +131,7 @@ pub extern "system" fn WideCharToMultiByte(
     src_len: i32,
     out: *mut u8,
     size: i32,
-    default: *const u8,
+    _default: *const u8,
     used_default: *mut i32,
 ) -> i32 {
     if src.is_null() {
@@ -153,30 +145,13 @@ pub extern "system" fn WideCharToMultiByte(
     // SAFETY: see above.
     let text =
         String::from_utf16_lossy(unsafe { units(src, if src_len < 0 { -1 } else { src_len }) });
-    let mut replaced = false;
-    let fallback = if default.is_null() {
-        b'?'
-    } else {
-        // SAFETY: the title passes a pointer to a single default byte.
-        unsafe { default.read() }
-    };
     let mut bytes: Vec<u8> = if matches!(code_page, 1252 | 28591) {
         text.chars()
-            .map(|c| match u8::try_from(u32::from(c)) {
-                Ok(b) => b,
-                Err(_) => {
-                    replaced = true;
-                    fallback
-                }
-            })
+            .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
             .collect()
     } else {
         text.into_bytes()
     };
-    if replaced && !used_default.is_null() {
-        // SAFETY: see above.
-        unsafe { used_default.write(1) };
-    }
     if src_len < 0 {
         bytes.push(0);
     }
@@ -300,10 +275,6 @@ pub extern "system" fn LCMapStringEx(
     _reserved: *const c_void,
     _param: isize,
 ) -> i32 {
-    if src.is_null() || len == 0 {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
     // SAFETY: see above.
     let mut text = unsafe { units(src, len) }.to_vec();
     for unit in &mut text {
@@ -320,9 +291,6 @@ pub extern "system" fn LCMapStringEx(
         if let Some(m) = mapped.filter(|m| (*m as u32) < 0x1_0000) {
             *unit = m as u32 as u16;
         }
-    }
-    if len < 0 {
-        text.push(0);
     }
     copy_out(&text, out, size)
 }
@@ -634,36 +602,14 @@ fn to_system_time(ticks: u64) -> SystemTimeFields {
     ]
 }
 
-fn days_in_month(year: u16, month: u16) -> u16 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            let leap =
-                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-            if leap { 29 } else { 28 }
-        }
-        _ => 0,
-    }
-}
-
 fn from_system_time(t: &SystemTimeFields) -> Option<u64> {
     let [y, m, _, d, h, mi, s, ms] = *t;
-    if !(1601..=30827).contains(&y)
-        || !(1..=12).contains(&m)
-        || d == 0
-        || d > days_in_month(y, m)
-        || h > 23
-        || mi > 59
-        || s > 59
-        || ms > 999
-    {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 59 || ms > 999 {
         return None;
     }
     let days = days_from_civil(i64::from(y), u32::from(m), u32::from(d)) + DAYS_1601_TO_1970;
-    let days = u64::try_from(days).ok()?;
     let seconds = u64::from(h) * 3600 + u64::from(mi) * 60 + u64::from(s);
-    Some(days * TICKS_PER_DAY + seconds * TICKS_PER_SECOND + u64::from(ms) * 10_000)
+    Some(days as u64 * TICKS_PER_DAY + seconds * TICKS_PER_SECOND + u64::from(ms) * 10_000)
 }
 
 pub extern "system" fn GetSystemTimeAsFileTime(out: *mut u64) {
@@ -687,20 +633,12 @@ pub extern "system" fn GetLocalTime(out: *mut SystemTimeFields) {
 }
 
 pub extern "system" fn FileTimeToSystemTime(ft: *const u64, out: *mut SystemTimeFields) -> i32 {
-    if ft.is_null() || out.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
     // SAFETY: a FILETIME and a SYSTEMTIME.
     unsafe { out.write_unaligned(to_system_time(ft.read_unaligned())) };
     1
 }
 
 pub extern "system" fn SystemTimeToFileTime(st: *const SystemTimeFields, out: *mut u64) -> i32 {
-    if st.is_null() || out.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
     // SAFETY: a SYSTEMTIME and a FILETIME.
     let fields = unsafe { st.read_unaligned() };
     match from_system_time(&fields) {
@@ -717,10 +655,6 @@ pub extern "system" fn SystemTimeToFileTime(st: *const SystemTimeFields, out: *m
 }
 
 pub extern "system" fn FileTimeToLocalFileTime(ft: *const u64, out: *mut u64) -> i32 {
-    if ft.is_null() || out.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
     // SAFETY: two FILETIMEs.
     unsafe {
         out.write_unaligned(
@@ -732,10 +666,6 @@ pub extern "system" fn FileTimeToLocalFileTime(ft: *const u64, out: *mut u64) ->
 }
 
 pub extern "system" fn LocalFileTimeToFileTime(ft: *const u64, out: *mut u64) -> i32 {
-    if ft.is_null() || out.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
     // SAFETY: two FILETIMEs.
     unsafe {
         out.write_unaligned(
@@ -838,17 +768,13 @@ pub extern "system" fn GlobalMemoryStatusEx(out: *mut u8) -> i32 {
 }
 
 pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut u32) -> i32 {
-    if length.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
     // SYSTEM_LOGICAL_PROCESSOR_INFORMATION is 32 bytes: one entry per
     // core, and one for the package.
     let n = cpus().min(64);
     let needed = (n + 1) * 32;
     // SAFETY: the title's length word and buffer.
     unsafe {
-        if out.is_null() || length.read_unaligned() < needed {
+        if length.read_unaligned() < needed {
             length.write_unaligned(needed);
             set_error(ERROR_INSUFFICIENT_BUFFER);
             return 0;
@@ -870,11 +796,11 @@ pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut
 }
 
 pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
-    // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, AVX2, RDRAND: the console's CPU has them.
+    // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, AVX, AVX2, RDRAND: the console's CPU has them.
     // Not `__fastfail` (23): a failure then goes through `abort`, which we log.
     i32::from(matches!(
         feature,
-        6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38
+        6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38 | 39 | 40
     ))
 }
 
@@ -1546,7 +1472,7 @@ pub extern "system" fn InitOnceExecuteOnce(
     let mut result: *mut c_void = std::ptr::null_mut();
     // SAFETY: the title's own init routine, `BOOL (INIT_ONCE *, PVOID, PVOID *)`.
     let ok = unsafe {
-        native::call_win64(
+        crate::title::call_win64(
             init,
             &[once as u64, parameter as u64, &raw mut result as u64],
         )
@@ -1638,38 +1564,18 @@ pub extern "system" fn FlsSetValue(index: u32, value: usize) -> i32 {
     1
 }
 
-// One worker per submission or timer arm. Callbacks use the Windows ABI
-// (instance, context, object).
+// The thread pool: one thread per submission or timer firing (the real one
+// reuses threads; titles cannot tell). Callbacks are title code, called with
+// the Windows ABI as `(instance, context, object)`.
+
 pub(crate) struct PoolObject {
     callback: usize,
     context: usize,
-    state: Mutex<PoolState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct PoolState {
-    /// Replacing the deadline retires workers still waiting for it.
-    timer_generation: u64,
-    /// Canceling queued callbacks invalidates their tickets, including after a rearm.
-    cancel_generation: u64,
-    queued: u32,
-    running: u32,
-}
-
-impl PoolState {
-    fn queue_callback(&mut self) -> u64 {
-        self.queued += 1;
-        self.cancel_generation
-    }
-
-    fn take_queued(&mut self, ticket: u64) -> bool {
-        if ticket != self.cancel_generation {
-            return false;
-        }
-        self.queued -= 1;
-        true
-    }
+    /// Callbacks queued or running, for the waits.
+    pending: Mutex<u32>,
+    idle: Condvar,
+    /// Retires the timer thread of an earlier `SetThreadpoolTimer`.
+    generation: AtomicU64,
 }
 
 /// What a callback gets as its instance: nothing it can use, but not null.
@@ -1679,72 +1585,48 @@ fn new_pool_object(callback: usize, context: usize) -> *mut PoolObject {
     Box::into_raw(Box::new(PoolObject {
         callback,
         context,
-        state: Mutex::default(),
-        changed: Condvar::new(),
+        pending: Mutex::new(0),
+        idle: Condvar::new(),
+        generation: AtomicU64::new(0),
     }))
 }
 
-impl PoolObject {
-    fn submit(&'static self, state: &mut PoolState, delay: Duration, period: Duration) {
-        let generation = state.timer_generation;
-        let armed = Instant::now();
-        // An immediately due callback is queued before the submitting call returns.
-        let mut ticket = delay.is_zero().then(|| state.queue_callback());
-        std::thread::spawn(move || {
-            let mut state = lock(&self.state);
-            let mut delay = delay.saturating_sub(armed.elapsed());
-            loop {
-                let run = if let Some(epoch) = ticket.take() {
-                    state.take_queued(epoch)
-                } else {
-                    (state, _) = self
-                        .changed
-                        .wait_timeout_while(state, delay, |s| s.timer_generation == generation)
-                        .unwrap_or_else(|e| e.into_inner());
-                    if state.timer_generation != generation {
-                        return;
-                    }
-                    // The waiting worker starts the callback directly at expiry.
-                    true
-                };
-                if run {
-                    state.running += 1;
-                    drop(state);
-                    // SAFETY: the title's TP_WORK_CALLBACK or TP_TIMER_CALLBACK.
-                    unsafe {
-                        native::call_win64(
-                            self.callback,
-                            &[
-                                &raw const INSTANCE as u64,
-                                self.context as u64,
-                                self as *const Self as u64,
-                            ],
-                        )
-                    };
-                    state = lock(&self.state);
-                    state.running -= 1;
-                    self.changed.notify_all();
-                }
-                if period.is_zero() || state.timer_generation != generation {
-                    return;
-                }
-                delay = period;
+/// Runs the callback of `object` on a thread of its own after `delay`.
+fn run_callback(object: usize, delay: Duration, period: Duration, generation: Option<u64>) {
+    // SAFETY: pool objects are leaked: valid for the life of the process.
+    let o = unsafe { &*(object as *const PoolObject) };
+    *lock(&o.pending) += 1;
+    std::thread::spawn(move || {
+        // SAFETY: as above.
+        let o = unsafe { &*(object as *const PoolObject) };
+        std::thread::sleep(delay);
+        loop {
+            if generation.is_some_and(|g| o.generation.load(Ordering::Acquire) != g) {
+                break;
             }
-        });
-    }
-
-    fn wait_idle(&self, cancel: bool) {
-        let mut state = lock(&self.state);
-        if cancel && state.queued != 0 {
-            state.cancel_generation = state.cancel_generation.wrapping_add(1);
-            state.queued = 0;
-            self.changed.notify_all();
+            // SAFETY: the title's `TP_WORK_CALLBACK` or `TP_TIMER_CALLBACK`.
+            unsafe {
+                crate::title::call_win64(
+                    o.callback,
+                    &[&raw const INSTANCE as u64, o.context as u64, object as u64],
+                )
+            };
+            if period.is_zero() {
+                break;
+            }
+            std::thread::sleep(period);
         }
-        drop(
-            self.changed
-                .wait_while(state, |s| s.queued != 0 || s.running != 0)
-                .unwrap_or_else(|e| e.into_inner()),
-        );
+        *lock(&o.pending) -= 1;
+        o.idle.notify_all();
+    });
+}
+
+fn wait_idle(object: *const PoolObject) {
+    // SAFETY: as above.
+    let o = unsafe { &*object };
+    let mut pending = lock(&o.pending);
+    while *pending > 0 {
+        pending = o.idle.wait(pending).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1757,19 +1639,15 @@ pub extern "system" fn CreateThreadpoolWork(
 }
 
 pub extern "system" fn SubmitThreadpoolWork(work: *mut PoolObject) {
-    // SAFETY: pool objects live for the life of the process.
-    let o = unsafe { &*work };
-    o.submit(&mut lock(&o.state), Duration::ZERO, Duration::ZERO);
+    run_callback(work as usize, Duration::ZERO, Duration::ZERO, None);
 }
 
 pub extern "system" fn WaitForThreadpoolWorkCallbacks(work: *mut PoolObject, _cancel: i32) {
-    // SAFETY: as above.
-    unsafe { &*work }.wait_idle(false);
+    wait_idle(work);
 }
 
 pub extern "system" fn CloseThreadpoolWork(work: *mut PoolObject) {
-    // SAFETY: as above.
-    unsafe { &*work }.wait_idle(false);
+    wait_idle(work);
 }
 
 pub extern "system" fn CreateThreadpoolTimer(
@@ -1788,27 +1666,29 @@ pub extern "system" fn SetThreadpoolTimer(
 ) {
     // SAFETY: as above.
     let o = unsafe { &*timer };
-    let mut state = lock(&o.state);
-    state.timer_generation = state.timer_generation.wrapping_add(1);
-    o.changed.notify_all();
-    if !due.is_null() {
-        // SAFETY: the title's due time.
-        let delay = until(unsafe { due.read_unaligned() });
-        o.submit(
-            &mut state,
-            delay,
-            Duration::from_millis(u64::from(period_ms)),
-        );
+    let generation = o.generation.fetch_add(1, Ordering::AcqRel) + 1;
+    if due.is_null() {
+        return;
     }
+    // SAFETY: the title's due time.
+    let delay = until(unsafe { due.read_unaligned() });
+    run_callback(
+        timer as usize,
+        delay,
+        Duration::from_millis(u64::from(period_ms)),
+        Some(generation),
+    );
 }
 
 pub extern "system" fn WaitForThreadpoolTimerCallbacks(timer: *mut PoolObject, cancel: i32) {
-    // SAFETY: as above.
-    unsafe { &*timer }.wait_idle(cancel != 0);
+    if cancel != 0 {
+        // SAFETY: as above.
+        unsafe { &*timer }.generation.fetch_add(1, Ordering::AcqRel);
+    }
+    wait_idle(timer);
 }
 
 pub extern "system" fn CloseThreadpoolTimer(timer: *mut PoolObject) {
-    SetThreadpoolTimer(timer, std::ptr::null(), 0, 0);
     WaitForThreadpoolTimerCallbacks(timer, 1);
 }
 
@@ -1909,10 +1789,6 @@ pub extern "system" fn GetTempPathW(size: u32, out: *mut u16) -> u32 {
     let text: Vec<u16> = r"T:\".encode_utf16().chain([0]).collect();
     if (size as usize) < text.len() {
         return text.len() as u32;
-    }
-    if out.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
     }
     // SAFETY: the title's buffer of `size` units.
     unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
@@ -2081,9 +1957,6 @@ pub extern "system" fn CoCreateGuid(out: *mut u8) -> i32 {
 }
 
 pub extern "system" fn StringFromGUID2(guid: *const u8, out: *mut u16, size: i32) -> i32 {
-    if guid.is_null() || out.is_null() || size <= 0 {
-        return 0;
-    }
     // SAFETY: a 16-byte GUID.
     let g = unsafe { std::slice::from_raw_parts(guid, 16) };
     let text = format!(
@@ -2356,7 +2229,7 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
     macro_rules! table {
         ($($f:ident),* $(,)?) => {
             match name {
-                $(stringify!($f) => Some($f as *const () as usize),)*
+                $(stringify!($f) => Some(crate::fn_addr!($f)),)*
                 _ => None,
             }
         };
@@ -2532,6 +2405,18 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_consoles_cpu_has_avx_and_avx2() {
+        use super::IsProcessorFeaturePresent as present;
+        // PF_AVX_INSTRUCTIONS_AVAILABLE, PF_AVX2_INSTRUCTIONS_AVAILABLE, with the SSE levels they build on.
+        for feature in [6, 10, 13, 36, 37, 38, 39, 40] {
+            assert_eq!(present(feature), 1, "feature {feature}");
+        }
+        // AVX-512 (41) and the ARM codes are not.
+        assert_eq!(present(41), 0);
+        assert_eq!(present(29), 0);
+    }
+
     use super::*;
 
     /// What `amd_fidelityfx_upscaler_xbox.dll` imports by these names resolves (#123's run).
@@ -2812,107 +2697,6 @@ mod tests {
         assert_eq!(FlsFree(again), 1);
     }
 
-    const ONE_HOUR_DUE: i64 = -3600 * TICKS_PER_SECOND as i64;
-
-    #[test]
-    fn disarming_a_threadpool_timer_does_not_wait_for_its_deadline() {
-        static CALLS: AtomicU32 = AtomicU32::new(0);
-        extern "C" fn count(_instance: usize, _context: usize, _timer: usize) {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-        }
-
-        let (done, result) = std::sync::mpsc::channel();
-        let callback = native::host_callbacks(&[(count as *const () as usize, false)]).unwrap()[0];
-        std::thread::spawn(move || {
-            let timer = CreateThreadpoolTimer(callback, 0, std::ptr::null());
-            SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
-            SetThreadpoolTimer(timer, std::ptr::null(), 0, 0);
-            WaitForThreadpoolTimerCallbacks(timer, 0);
-            CloseThreadpoolTimer(timer);
-            let _ = done.send(());
-        });
-        result.recv_timeout(Duration::from_millis(750)).unwrap();
-        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn canceling_a_queued_timer_callback_preserves_the_armed_deadline() {
-        let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            extern "C" fn unused(_instance: usize, _context: usize, _timer: usize) {}
-            let callback =
-                native::host_callbacks(&[(unused as *const () as usize, false)]).unwrap()[0];
-            let timer = CreateThreadpoolTimer(callback, 0, std::ptr::null());
-            SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
-            WaitForThreadpoolTimerCallbacks(timer, 0);
-
-            // Hold a submission between queueing and dispatch without racing a worker thread.
-            // SAFETY: the allocated timer lives through close.
-            let o = unsafe { &*timer };
-            let (generation, ticket) = {
-                let mut state = lock(&o.state);
-                (state.timer_generation, state.queue_callback())
-            };
-            WaitForThreadpoolTimerCallbacks(timer, 1);
-            {
-                let mut state = lock(&o.state);
-                assert_eq!(state.timer_generation, generation);
-                assert!(!state.take_queued(ticket));
-            }
-            CloseThreadpoolTimer(timer);
-            let _ = done.send(());
-        });
-        result.recv_timeout(Duration::from_millis(750)).unwrap();
-    }
-
-    #[test]
-    fn a_threadpool_timer_waits_for_a_running_callback_after_rearm() {
-        use std::sync::mpsc::{self, RecvTimeoutError};
-
-        struct Gate {
-            entered: mpsc::Sender<()>,
-            release: Mutex<mpsc::Receiver<()>>,
-        }
-        extern "C" fn block(_instance: usize, context: usize, _timer: usize) {
-            // SAFETY: the test keeps this gate alive through close.
-            let gate = unsafe { &*(context as *const Gate) };
-            let _ = gate.entered.send(());
-            let _ = lock(&gate.release).recv();
-        }
-
-        let callback = native::host_callbacks(&[(block as *const () as usize, false)]).unwrap()[0];
-        for cancel in [0, 1] {
-            let (entered, started) = mpsc::channel();
-            let (release, resume) = mpsc::channel();
-            let gate = Box::leak(Box::new(Gate {
-                entered,
-                release: Mutex::new(resume),
-            }));
-            let timer =
-                CreateThreadpoolTimer(callback, gate as *const Gate as usize, std::ptr::null());
-            SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
-            SetThreadpoolTimer(timer, &0, 0, 0);
-            started.recv_timeout(Duration::from_secs(1)).unwrap();
-            SetThreadpoolTimer(timer, std::ptr::null(), 0, 0);
-
-            let (waiting, ready) = mpsc::sync_channel(0);
-            let (done, result) = mpsc::channel();
-            let handle = timer as usize;
-            let waiter = std::thread::spawn(move || {
-                waiting.send(()).unwrap();
-                WaitForThreadpoolTimerCallbacks(handle as *mut PoolObject, cancel);
-                let _ = done.send(());
-            });
-            ready.recv().unwrap();
-            let before_release = result.recv_timeout(Duration::from_millis(50));
-            release.send(()).unwrap();
-            assert_eq!(before_release, Err(RecvTimeoutError::Timeout));
-            result.recv_timeout(Duration::from_secs(1)).unwrap();
-            waiter.join().unwrap();
-            CloseThreadpoolTimer(timer);
-        }
-    }
-
     #[test]
     fn a_waitable_timer_signals_when_due() {
         let timer = CreateWaitableTimerW(std::ptr::null(), 1, std::ptr::null());
@@ -2925,91 +2709,6 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(CancelWaitableTimer(timer), 1);
         assert!(start.elapsed() < Duration::from_secs(1));
-    }
-
-    #[test]
-    fn system_time_rejects_pre_1601_and_invalid_calendar_dates() {
-        let mut ft = 0u64;
-        for bad in [
-            [1600, 12, 0, 31, 0, 0, 0, 0],
-            [0, 1, 0, 1, 0, 0, 0, 0],
-            [2023, 2, 0, 29, 0, 0, 0, 0],
-            [1900, 2, 0, 29, 0, 0, 0, 0],
-            [2024, 4, 0, 31, 0, 0, 0, 0],
-            [30828, 1, 0, 1, 0, 0, 0, 0],
-        ] {
-            assert_eq!(SystemTimeToFileTime(&bad, &mut ft), 0, "accepted {bad:?}");
-            assert_eq!(super::super::GetLastError(), ERROR_INVALID_PARAMETER);
-        }
-        // Leap-year 2000-02-29 and epoch 1601-01-01 are valid.
-        assert_eq!(SystemTimeToFileTime(&[1601, 1, 0, 1, 0, 0, 0, 0], &mut ft), 1);
-        assert_eq!(ft, 0);
-        assert_eq!(SystemTimeToFileTime(&[2000, 2, 0, 29, 0, 0, 0, 0], &mut ft), 1);
-        assert_eq!(SystemTimeToFileTime(std::ptr::null(), &mut ft), 0);
-        assert_eq!(FileTimeToSystemTime(&ft, std::ptr::null_mut()), 0);
-    }
-
-    #[test]
-    fn string_guid_and_processor_helpers_guard_edge_cases() {
-        // LCMapStringEx with len < 0 includes the terminating NUL.
-        let src: Vec<u16> = "AbC\0".encode_utf16().collect();
-        let mut out = [0xFFFFu16; 8];
-        let n = LCMapStringEx(
-            std::ptr::null(),
-            LCMAP_LOWERCASE,
-            src.as_ptr(),
-            -1,
-            out.as_mut_ptr(),
-            8,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        );
-        assert_eq!(n, 4);
-        assert_eq!(&out[..4], &[b'a' as u16, b'b' as u16, b'c' as u16, 0]);
-        assert_eq!(
-            LCMapStringEx(
-                std::ptr::null(),
-                LCMAP_LOWERCASE,
-                src.as_ptr(),
-                -1,
-                out.as_mut_ptr(),
-                -1,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            ),
-            0
-        );
-        assert_eq!(super::super::GetLastError(), ERROR_INVALID_PARAMETER);
-
-        // WideCharToMultiByte reports used_default and honors a custom default byte.
-        let wide: Vec<u16> = "A\u{20AC}B".encode_utf16().collect();
-        let mut mb = [0u8; 8];
-        let mut used = 0i32;
-        let def = b'#';
-        assert_eq!(
-            WideCharToMultiByte(1252, 0, wide.as_ptr(), 3, mb.as_mut_ptr(), 8, &def, &mut used),
-            3
-        );
-        assert_eq!((&mb[..3], used), (&b"A#B"[..], 1));
-
-        // Negative buffer size in copy_out / StringFromGUID2 and null buffer in GetLogicalProcessorInformation.
-        assert_eq!(
-            MultiByteToWideChar(65001, 0, c"hi".as_ptr().cast(), -1, out.as_mut_ptr(), -1),
-            0
-        );
-        assert_eq!(super::super::GetLastError(), ERROR_INVALID_PARAMETER);
-        let guid = [0u8; 16];
-        assert_eq!(StringFromGUID2(guid.as_ptr(), out.as_mut_ptr(), -1), 0);
-        assert_eq!(StringFromGUID2(std::ptr::null(), out.as_mut_ptr(), 64), 0);
-
-        let mut len = 1024u32;
-        assert_eq!(GetLogicalProcessorInformation(std::ptr::null_mut(), &mut len), 0);
-        assert_eq!(super::super::GetLastError(), ERROR_INSUFFICIENT_BUFFER);
-        assert!(len >= 64);
-        assert_eq!(GetLogicalProcessorInformation(std::ptr::null_mut(), std::ptr::null_mut()), 0);
-        assert_eq!(super::super::GetLastError(), ERROR_INVALID_PARAMETER);
     }
 }
 

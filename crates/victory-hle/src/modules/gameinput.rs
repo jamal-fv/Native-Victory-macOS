@@ -625,7 +625,8 @@ fn scripted() -> Vec<u8> {
     let (start, keys) = &*SCRIPT;
     let now = start.elapsed();
     keys.iter()
-        .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
+        // Soft: 200ms pulses often missed engagement accept; hold ~0.9s.
+        .filter(|&&(at, _)| (at..at + Duration::from_millis(900)).contains(&now))
         .map(|&(_, vk)| vk)
         .collect()
 }

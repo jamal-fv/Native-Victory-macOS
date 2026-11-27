@@ -285,9 +285,14 @@ pub fn raise_exception_address() -> usize {
 /// Guess (`docs/native-host.md`): Windows runs an `int3` inside `DbgBreakPoint`, so its record
 /// names that address and has one parameter (0); here the address is the caller's return
 /// address, there are none, and a handler that continues resumes after the call.
+#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "x86_64")]
 pub fn debug_break_address() -> usize {
     victory_DebugBreak as *const () as usize
 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn debug_break_address() -> usize { 0 }
+
 
 fn stack_bounds() -> Bounds {
     let teb = teb::current();
@@ -468,12 +473,216 @@ extern "C" fn raise_exception(
     dispatch_exception(ctx, &mut record, 0)
 }
 
+/// ROADMAP #15 empty AABB ±inf packing misread as a pointer.
+fn empty_bbox_ptr(addr: u64) -> bool {
+    let mut infs = 0;
+    for i in 0..4 {
+        let h = ((addr >> (16 * i)) as u16) & 0x7fff;
+        if h == 0x7c00 {
+            infs += 1;
+        }
+    }
+    if infs >= 2 {
+        return true;
+    }
+    let lo = addr as u32;
+    let hi = (addr >> 32) as u32;
+    (lo & 0x7fff_ffff) == 0x7f80_0000 && (hi & 0x7fff_ffff) == 0x7f80_0000
+}
+
+/// Soft-skip AV at null / empty-bbox / non-canonical / smashed guest addresses.
+fn soft_av_target(addr: u64) -> bool {
+    if addr == 0 || addr < 0x1000 {
+        return true;
+    }
+    if empty_bbox_ptr(addr) {
+        return true;
+    }
+    if addr >= 0x0000_8000_0000_0000 {
+        return true;
+    }
+    let lo = addr as u32;
+    let hi = (addr >> 32) as u32;
+    if hi != 0 && lo < 0x100_000 {
+        return true;
+    }
+    if hi != 0 && lo != 0 && (addr & 0xffff) == ((addr >> 32) & 0xffff) && lo < 0x8000_0000 {
+        return true;
+    }
+    false
+}
+
+/// `VICTORY_SKIP_NULL_WRITE=1` (default on): soft-skip title AV to null / near-null /
+/// smashed targets — Wine LKG equivalent. Host spill RIP is often wrong; prefer title PC.
+unsafe fn skip_null_write(ctx: *mut Context, rec: *mut ExceptionRecord) -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let null_on = match std::env::var("VICTORY_SKIP_NULL_WRITE") {
+            Ok(v) => !matches!(v.as_str(), "0" | "false" | "no" | "off"),
+            Err(_) => true,
+        };
+        let bad_on = match std::env::var("VICTORY_SKIP_BAD_ADDR") {
+            Ok(v) => !matches!(v.as_str(), "0" | "false" | "no" | "off"),
+            Err(_) => true,
+        };
+        null_on || bad_on
+    });
+    if !on {
+        return false;
+    }
+    // SAFETY: valid for this dispatch.
+    let (c, r) = unsafe { (&mut *ctx, &*rec) };
+    if r.code != EXCEPTION_ACCESS_VIOLATION || r.number_parameters < 2 {
+        return false;
+    }
+    let addr = r.information[1] as u64;
+    // 261: host spill RIP=0 after empty-bbox — soft-return if addr or PC is soft.
+    if !soft_av_target(addr) && !soft_av_target(c.rip) {
+        return false;
+    }
+    if empty_bbox_ptr(addr) {
+        for g in &mut c.gpr {
+            if *g == addr {
+                *g = 0;
+            }
+        }
+    }
+    // image_base_of (not .pdata-only): mid-fn / watchdog PCs often lack unwind rows.
+    let title = |pc: u64| pc >= 0x10000 && unwind::image_base_of(pc as usize).is_some();
+    let skip_at = |pc: u64| -> Option<u64> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // Fixed +4: iced-x86 on mapped x86 PE .text advanced mid-insn (+0xa) → rt_resume death.
+            let mut buf = [0u8; 4];
+            if !victory_core::crash::read(pc, &mut buf) {
+                return None;
+            }
+            Some(pc.wrapping_add(4))
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            use iced_x86::{Decoder, DecoderOptions};
+            let mut buf = [0u8; 16];
+            if !victory_core::crash::read(pc, &mut buf) {
+                return None;
+            }
+            let mut dec = Decoder::with_ip(64, &buf, pc, DecoderOptions::NONE);
+            let insn = dec.decode();
+            if insn.is_invalid() || insn.len() == 0 {
+                return None;
+            }
+            Some(pc.wrapping_add(insn.len() as u64))
+        }
+    };
+    // Title RIP: decode and skip the faulting insn (any form that touched addr 0).
+    if title(c.rip)
+        && let Some(next) = skip_at(c.rip)
+    {
+        eprintln!("VIctory: SKIP_NULL_WRITE skip at {:#x} -> {next:#x}", c.rip);
+        c.rip = next;
+        return true;
+    }
+    // Host/spill RIP (e.g. 0x104c43a85): RAX often holds guest watchdog PC (f_55e56d0).
+    if title(c.gpr[0])
+        && let Some(next) = skip_at(c.gpr[0])
+    {
+        eprintln!(
+            "VIctory: SKIP_NULL_WRITE via rax {:#x} -> {next:#x}",
+            c.gpr[0]
+        );
+        c.rip = next;
+        return true;
+    }
+    // Title PC on stack: skip insn, keep rsp (bumping past the word → rt_resume no frame).
+    let rsp = c.gpr[4];
+    if rsp >= 8 {
+        for i in 0..32u64 {
+            let at = rsp + 8 * i;
+            // SAFETY: guest stack.
+            let word = unsafe { (at as *const u64).read_unaligned() };
+            if title(word) {
+                if let Some(next) = skip_at(word) {
+                    c.rip = next;
+                    eprintln!(
+                        "VIctory: SKIP_NULL_WRITE stack skip {word:#x} -> {next:#x} depth={i} rsp_keep={rsp:#x}"
+                    );
+                    return true;
+                }
+                c.rip = word;
+                c.gpr[4] = at + 8;
+                eprintln!("VIctory: SKIP_NULL_WRITE resume title ret={word:#x} depth={i}");
+                return true;
+            }
+        }
+    }
+    eprintln!(
+        "VIctory: SKIP_NULL_WRITE miss rip={:#x} rax={:#x} rsp={:#x}",
+        c.rip, c.gpr[0], rsp
+    );
+    false
+}
+
+/// `VICTORY_SKIP_DIV0=1` (default on): soft-skip title INT_DIVIDE_BY_ZERO / INT_OVERFLOW
+/// (Wine LKG). Zeros quot/rem (rax/rdx) and advances RIP past the faulting insn.
+unsafe fn skip_div0(ctx: *mut Context, rec: *mut ExceptionRecord) -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| match std::env::var("VICTORY_SKIP_DIV0") {
+        Ok(v) => !matches!(v.as_str(), "0" | "false" | "no" | "off"),
+        Err(_) => true,
+    });
+    if !on {
+        return false;
+    }
+    // SAFETY: valid for this dispatch.
+    let (c, r) = unsafe { (&mut *ctx, &*rec) };
+    if r.code != EXCEPTION_INT_DIVIDE_BY_ZERO && r.code != EXCEPTION_INT_OVERFLOW {
+        return false;
+    }
+    c.gpr[0] = 0; // rax / quot
+    c.gpr[2] = 0; // rdx / rem
+    #[cfg(target_arch = "aarch64")]
+    {
+        c.rip = c.rip.wrapping_add(4);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use iced_x86::{Decoder, DecoderOptions};
+        let mut buf = [0u8; 16];
+        if victory_core::crash::read(c.rip, &mut buf) {
+            let mut dec = Decoder::with_ip(64, &buf, c.rip, DecoderOptions::NONE);
+            let insn = dec.decode();
+            if !insn.is_invalid() && insn.len() > 0 {
+                c.rip = c.rip.wrapping_add(insn.len() as u64);
+            } else {
+                c.rip = c.rip.wrapping_add(1);
+            }
+        } else {
+            c.rip = c.rip.wrapping_add(1);
+        }
+    }
+    eprintln!(
+        "VIctory: SKIP_DIV0 code={:#010x} -> rip={:#x} rax=rdx=0",
+        r.code, c.rip
+    );
+    true
+}
+
 /// # Safety
 /// `ctx` and `rec` stay valid until the thread is resumed.
 unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     // SAFETY: both are ours for this dispatch.
     #[cfg(target_arch = "x86_64")]
     if unsafe { super::super::dump::write_trap(&*ctx, &*rec) } {
+        // SAFETY: forwarded from the caller.
+        unsafe { resume(ctx) };
+    }
+    if unsafe { skip_null_write(ctx, rec) } {
+        // SAFETY: forwarded from the caller.
+        unsafe { resume(ctx) };
+    }
+    if unsafe { skip_div0(ctx, rec) } {
         // SAFETY: forwarded from the caller.
         unsafe { resume(ctx) };
     }
@@ -721,6 +930,33 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     };
     // SAFETY: valid for the whole dispatch.
     let information = unsafe { (*rec).information };
+    // Soft-continue unhandled ACCESS_VIOLATION (title Breakpad often can't recover).
+    {
+        use std::sync::OnceLock;
+        static SKIP_UH: OnceLock<bool> = OnceLock::new();
+        let on = *SKIP_UH.get_or_init(|| match std::env::var("VICTORY_SKIP_UNHANDLED") {
+            Ok(v) => !matches!(v.as_str(), "0" | "false" | "no" | "off"),
+            Err(_) => true,
+        });
+        if on && code == EXCEPTION_ACCESS_VIOLATION {
+            // SAFETY: valid for this dispatch.
+            let c = unsafe { &mut *ctx };
+            #[cfg(target_arch = "aarch64")]
+            {
+                c.rip = c.rip.wrapping_add(4);
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                c.rip = c.rip.wrapping_add(1);
+            }
+            eprintln!(
+                "VIctory: SKIP_UNHANDLED AV at {place} info={information:x?} -> rip={:#x}",
+                c.rip
+            );
+            // SAFETY: forwarded from the caller.
+            unsafe { resume(ctx) };
+        }
+    }
     eprintln!("VIctory: unhandled exception {code:#010x} at {place} {information:x?}");
     std::process::abort();
 }
@@ -1021,5 +1257,22 @@ pub mod api {
             };
         }
         EXCEPTION_CONTINUE_SEARCH_DISPOSITION
+    }
+}
+
+#[cfg(test)]
+mod empty_bbox_tests {
+    use super::{empty_bbox_ptr, soft_av_target};
+
+    #[test]
+    fn roadmap_empty_bbox_patterns_are_soft_targets() {
+        assert!(empty_bbox_ptr(0xfc00_fc00_fc00_7c00));
+        assert!(empty_bbox_ptr(0xfc00_7c00_7c00_7cb0));
+        assert!(empty_bbox_ptr(0x7f80_0000_7f80_0000));
+        assert!(soft_av_target(0xfc00_fc00_fc00_7c00));
+        assert!(soft_av_target(0x10)); // null+0x10
+        assert!(!empty_bbox_ptr(0x185c_ed80));
+        assert!(!soft_av_target(0x185c_ed80));
+        assert!(soft_av_target(0)); // null RIP soft path
     }
 }

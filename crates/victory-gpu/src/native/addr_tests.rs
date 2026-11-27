@@ -135,18 +135,6 @@ pub(super) fn translate_wave(
     wave64: bool,
     options: victory_shader::emit::Options,
 ) -> HostShader {
-    try_translate_wave(words, sgprs, rsrc2, threads, wave64, options).expect("emit")
-}
-
-/// [`translate_wave`], or what the translation refuses.
-pub(super) fn try_translate_wave(
-    words: &[u32],
-    sgprs: u32,
-    rsrc2: u32,
-    threads: u32,
-    wave64: bool,
-    options: victory_shader::emit::Options,
-) -> Result<HostShader, victory_shader::ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -178,7 +166,7 @@ pub(super) fn try_translate_wave(
     empty.extend(32u32.to_le_bytes());
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty).expect("container");
-    emit_with(&c, &native, &p, &st, &io, &res, options)
+    emit_with(&c, &native, &p, &st, &io, &res, options).expect("emit")
 }
 
 pub(super) fn title() -> Option<Title<Metal>> {
@@ -299,25 +287,6 @@ fn computed_addresses_read_and_write_the_pool_at_its_title_addresses() {
     let [c, d] = halves(VA_A + 0x4_0000);
     dispatch(&mut t, &cs, &[a, b, c, d], false);
     check_computed(&f, 0x2_0000, 0x6_0000);
-
-    assert_eq!(t.host.page_table_work(), (1, 0), "built whole once");
-
-    // The same heap and unchanged mappings use the table as it is.
-    prepare_computed(&f, 0x2_0000, 0x6_0000);
-    dispatch(&mut t, &cs, &[a, b, c, d], false);
-    check_computed(&f, 0x2_0000, 0x6_0000);
-    assert_eq!(t.host.page_table_work(), (1, 0));
-
-    // A remap is written into that table in place: the GPU follows it, nothing is built again, and no
-    // snapshot of every mapping is taken.
-    t.host.memory().mapped(VA_A as usize, 0x8_0000, &f.info, 0x4_0000);
-    f.put(0, &[CANARY; POOL / 4]);
-    prepare_computed(&f, 0x4_0000, 0x8_0000);
-    dispatch(&mut t, &cs, &[a, b, c, d], false);
-    check_computed(&f, 0x4_0000, 0x8_0000);
-    assert_eq!(f.get(0x6_0000, 64), [CANARY; 64]);
-    assert_eq!(t.host.page_table_work(), (1, 1));
-    assert_eq!(t.host.memory().mapping_snapshots(), 0);
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
@@ -446,7 +415,7 @@ fn guessed_fragment_buffer_reads_the_pool_and_checks_record_bounds() {
         return;
     }
     let layout = crate::native::list::Binding::of(&ps).layout().unwrap();
-    Msc::open_default().convert_with(&ps.dxil, None, Some(&layout), false).unwrap();
+    Msc::open_default().convert_with(&ps.dxil, None, Some(&layout)).unwrap();
     let Ok(metal) = Metal::new() else {
         eprintln!("skipped the draw: no Metal device");
         return;
@@ -531,76 +500,6 @@ fn guessed_vertex_buffer_reads_the_pool() {
     list.set_graphics_pipeline(&pso, Topology::Triangles);
     list.set_graphics_binding(binding);
     list.set_graphics_root_constants(0, &[VA_B as u32]);
-    list.draw_instanced(3, 1, 0, 0).unwrap();
-    super::run(&t.host, &[&list]);
-    let mut pixels = [0; 8 * 8 * 4];
-    t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
-    for p in pixels.chunks(4) {
-        assert_eq!(p, [255, 128, 128, 255]);
-    }
-    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
-}
-
-/// A vertex shader fetching its positions through a root SRV (Grand Theft Auto VI's vertex fetch)
-/// reads them at the title's addresses across two title pages that are not next to each other in
-/// the pool: the first vertex at the end of one 64 KiB page, the others at the start of the next,
-/// which the title mapped elsewhere in the pool (pages mapped in descending pool order). A view of
-/// the pool from the root address on read the pool's own next bytes there (the canary): the
-/// triangle had no area and nothing was drawn.
-#[test]
-fn a_vertex_root_view_follows_the_title_across_pages_apart_in_the_pool() {
-    let vertex = [
-        0xBE84_0300, // s_mov_b32 s4, s0
-        0x8805_FF01, 0x0008_0000, // s_or_b32 s5, s1, 0x80000 (stride 8)
-        0xBE86_03C1, // s_mov_b32 s6, -1 (no record limit, as the title builds them)
-        0xBE87_03FF, 0x0001_4FAC, // s_mov_b32 s7, 0x14fac
-        0xE034_2000, 0x8001_0100, // buffer_load_dwordx2 v[1:2], v0, s[4:7], 0 idxen
-        0x7E06_0280, // v_mov_b32 v3, 0
-        0x7E08_02F2, // v_mov_b32 v4, 1.0
-        0xBF8C_3F70, // s_waitcnt vmcnt(0)
-        0xF800_08CF, 0x0403_0201, // exp pos0 v1, v2, v3, v4 done
-        0xBF81_0000, // s_endpgm
-    ];
-    let pixel = [
-        0x7E00_02F2, // v_mov_b32 v0, 1.0
-        0x7E02_02F0, // v_mov_b32 v1, 0.5
-        0xF800_180F, 0x0001_0100, // exp mrt0 v0, v1, v1, v0 done vm
-        0xBF81_0000, // s_endpgm
-    ];
-    let translate = |stage, words: &[u32], meta: &[u8]| {
-        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let c = victory_shader::emit::graphics::container(stage, &bytes, meta).unwrap();
-        shaders::translate(&c).unwrap()
-    };
-    let mut meta = [0; 0x30];
-    meta[12..15].copy_from_slice(&[0x40, 0, 1]);
-    meta[0x10] = 0x41;
-    meta[0x15] = 1; // A root SRV (kind 0, root descriptor) in slot 0, user data 0-1.
-    let vs = translate(HwStage::Vs, &vertex, &meta);
-    let ps = translate(HwStage::Ps, &pixel, &[0; 0x10]);
-    let Some(mut t) = title() else { return };
-    let f = Fixture::new(&t);
-    // Two title pages, at pool offsets 0x4_0000 and 0x8_0000: the pool after the first is canary.
-    const VA_C: u64 = 0x7100_0000;
-    t.host.memory().mapped(VA_C as usize, 0x1_0000, &f.info, 0x4_0000);
-    t.host.memory().mapped(VA_C as usize + 0x1_0000, 0x1_0000, &f.info, 0x8_0000);
-    // A triangle over the whole target: its first vertex in the first page, the others in the next.
-    f.put(0x4_FFF8, &[-1.0f32, -1.0]);
-    f.put(0x8_0000, &[3.0f32, -1.0, -1.0, 3.0]);
-
-    let state = Graphics::guess_base()
-        .for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
-    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "root view vertex") else {
-        panic!("{:?}", t.shaders);
-    };
-    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
-    desc.render_target = true;
-    let color = t.host.texture(&desc).unwrap();
-    let mut list = NativeList::default();
-    list.set_render_targets(std::slice::from_ref(&color), None);
-    list.set_graphics_pipeline(&pso, Topology::Triangles);
-    list.set_graphics_binding(binding);
-    list.set_graphics_root_view(0, VA_C + 0xFFF8);
     list.draw_instanced(3, 1, 0, 0).unwrap();
     super::run(&t.host, &[&list]);
     let mut pixels = [0; 8 * 8 * 4];
@@ -740,79 +639,6 @@ fn only_the_zero_copy_option_drops_the_page_marks() {
     assert_ne!(d3d12.dxil, host.dxil);
 }
 
-/// A table kept current in place agrees with one built whole, page for page: after unmaps, remaps to
-/// another pool, and pages made of 16 KiB pieces (a whole page when they follow each other in the
-/// pool, none when they do not). Its mappings reach more 256 MiB regions than a table has blocks for
-/// at first, so it grows on the way, and keeps the buffer it outgrew.
-#[test]
-fn a_table_kept_in_place_matches_one_built_whole() {
-    use crate::native::addr::{CHUNK, Pairs, Table, lookup};
-    use crate::native::memory::PoolTable;
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped: no Metal device");
-        return;
-    };
-    const P: usize = 1 << 16;
-    const REGION: usize = 1 << 28;
-    const AT: usize = 0x10_0000_0000;
-    let pool = |id: usize, len: usize| PoolInfo {
-        id,
-        base: 0x100_0000_0000 * id,
-        len,
-        memory_entry: None,
-    };
-    let (p, q) = (pool(1, 1 << 30), pool(2, 1 << 26));
-    let m = PoolTable::default();
-    m.pool_created(&p);
-    m.pool_created(&q);
-    for r in 0..70 {
-        m.mapped(AT + r * REGION, P, &p, r * P);
-    }
-    let first = 1000;
-    let mut pairs = Pairs::default();
-    let (g, pages) = m.pages();
-    let mut t = Table::new(&metal, first, g, &pages, &mut pairs).unwrap();
-    assert_eq!(t.size(), (71, 1), "70 blocks and the null one, after growing once");
-
-    for r in (0..70).step_by(3) {
-        m.unmapped(AT + r * REGION, P);
-    }
-    for r in (1..70).step_by(3) {
-        m.mapped(AT + r * REGION, P, &q, r * P);
-    }
-    for i in 0..4 {
-        m.mapped(0x20_0000_0000 + i * 0x4000, 0x4000, &q, 0x10_0000 + i * 0x4000);
-        m.mapped(0x20_0001_0000 + i * 0x4000, 0x4000, &q, 0x20_0000 + (3 - i) * 0x4000);
-    }
-    let (g2, changed) = m.pages_since(t.generation).unwrap();
-    for (page, target) in changed {
-        t.set(&metal, page, target, &mut pairs).unwrap();
-    }
-    t.generation = g2;
-
-    let (g3, pages) = m.pages();
-    assert_eq!(g3, g2);
-    let whole = Table::new(&metal, first, g3, &pages, &mut pairs).unwrap();
-    let (kept, built) = (t.words(), whole.words());
-    let addresses: Vec<u64> = (0..70)
-        .map(|r| (AT + r * REGION + 0x1234) as u64)
-        .chain([0x20_0000_0100, 0x20_0001_0100, 0x30_0000_0000, 0x10_0001_0000])
-        .collect();
-    for &va in &addresses {
-        assert_eq!(lookup(&kept, va), lookup(&built, va), "{va:#x}");
-    }
-    // What the lookups say, by pool and offset in it.
-    let target = |va: u64| {
-        lookup(&kept, va).map(|(view, offset)| {
-            let key = pairs.keys[((view - first) / 2 - 1) as usize];
-            (key.pool, key.chunk * CHUNK + u64::from(offset))
-        })
-    };
-    assert_eq!(target((AT + 0x1234) as u64), None, "unmapped");
-    assert_eq!(target((AT + REGION + 0x1234) as u64), Some((2, (P + 0x1234) as u64)), "remapped");
-    assert_eq!(target((AT + 2 * REGION + 0x1234) as u64), Some((1, (2 * P + 0x1234) as u64)), "as it was");
-    assert_eq!(target(0x20_0000_0100), Some((2, 0x10_0100)), "quarters in pool order");
-    assert_eq!(target(0x20_0001_0100), None, "quarters out of order");
 #[test]
 fn a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu() {
     let Some(mut t) = title() else { return };

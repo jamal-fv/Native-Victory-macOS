@@ -63,8 +63,6 @@ mod rootser;
 mod sampler;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod shader_cache;
-#[cfg(target_os = "macos")]
-mod prewarm;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;

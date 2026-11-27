@@ -1582,7 +1582,6 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string()
         };
-        // (Root constants, type 0, are taken in compute shaders too, below.)
         for (root, what) in [
             (5, "a descriptor heap (SM 6.6 dynamic resources)"),
             (6, "a descriptor heap (SM 6.6 dynamic resources)"),
@@ -1601,9 +1600,6 @@ pub(crate) mod tests {
             false,
             &[fspx_resource(2, 0, 0, 0, 4, 0)],
         );
-        // Root constants (one record, the block's first user SGPR) are a root parameter.
-        let program = native_programs(&root_constants).expect("root constants");
-        assert!(program[0].layout.iter().any(|p| p.root == RootType::Constants));
         root_constants.truncate(40);
         assert!(native_programs(&root_constants).is_err(), "truncated");
     }
