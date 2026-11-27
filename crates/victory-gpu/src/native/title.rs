@@ -264,6 +264,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) copies_of: HashMap<usize, (usize, super::textures::TextureInfo)>,
     /// Keys in `textures` by the title memory they start at.
     pub(super) at_memory: HashMap<usize, Vec<usize>>,
+    /// Keys in `textures` by their contiguous physical `(pool_id, pool_offset)` start.
+    pub(super) at_pool: HashMap<(usize, u64), Vec<usize>>,
     /// Keys whose host texture keeps every level whatever `VICTORY_TEXTURE_DROP_TOP_MIP` says: a
     /// GPU copy named a level it would have been made without ([`Self::full_levels`]).
     pub(super) full: std::collections::HashSet<usize>,
@@ -362,6 +364,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             placed_pool_reach: 0,
             copies_of: HashMap::new(),
             at_memory: HashMap::new(),
+            at_pool: HashMap::new(),
             full: Default::default(),
             heap_read: HashMap::new(),
             alias_copies: HashMap::new(),
