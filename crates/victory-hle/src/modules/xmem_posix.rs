@@ -37,6 +37,7 @@ fn reservations() -> MutexGuard<'static, BTreeMap<usize, usize>> {
 
 fn track(base: usize, len: usize) {
     reservations().insert(base, len);
+    #[cfg(target_arch = "x86_64")]
     crate::host_posix::adopt_region(base, len);
 }
 
@@ -56,6 +57,7 @@ pub(super) fn release_reservation(base: usize) {
     let Some(len) = reservations().get(&base).copied() else {
         return;
     };
+    #[cfg(target_arch = "x86_64")]
     crate::host_posix::forget_region(base);
     forget_physical(base, len);
     // SAFETY: a reservation we made and no longer track.
@@ -111,7 +113,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     let commit = kind & MEM_COMMIT != 0;
     let reserve = kind & MEM_RESERVE != 0 || placeholder || base.is_null();
-    let len = size.next_multiple_of(GRANULE);
+    let Some(len) = size.checked_next_multiple_of(GRANULE) else {
+        return std::ptr::null_mut();
+    };
     let at = base as usize;
     let result = if reserve {
         // SAFETY: fresh address space, or exactly the range asked for (which
@@ -132,60 +136,39 @@ pub extern "system" fn XMemVirtualAlloc(
         reserved.and_then(|p| {
             if commit {
                 // Pool-backed where it can be, so the GPU reaches it.
-                // SAFETY: the reservation just made.
                 if super::xmem_physical::back_with_pool(p as usize, len) {
                     if prot != Protect::READ_WRITE {
+                        // SAFETY: the reservation just made.
+                        if let Err(e) = unsafe { mem::protect(p, len, prot) } {
+                            super::xmem_physical::release_pool_backing(p as usize, len);
+                            // SAFETY: as above.
+                            let _ = unsafe { mem::release(p, len) };
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    // SAFETY: the reservation just made.
+                    if let Err(e) = unsafe { mem::commit(p, len, prot) } {
                         // SAFETY: as above.
-                        unsafe { mem::protect(p, len, prot) }?;
+                        let _ = unsafe { mem::release(p, len) };
+                        return Err(e);
                     }
-                } else if let Err(e) = {
-                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                        tracing::info!(at = format_args!("{:#x}", p as usize), len = format_args!("{len:#x}"), "XMemVirtualAlloc: committed without a pool");
-                    }
-                    unsafe { mem::commit(p, len, prot) }
-                } {
-                    // SAFETY: as above.
-                    unsafe { mem::release(p, len) }?;
-                    return Err(e);
                 }
             }
             track(p as usize, len);
-            if !commit && len >= 1 << 20 {
-                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                    tracing::info!(at = format_args!("{:#x}", p as usize), len = format_args!("{len:#x}"), kind = format_args!("{kind:#x}"), flags = format_args!("{flags:#x}"), "XMemVirtualAlloc: a reservation");
-                }
-            }
             Ok(p)
         })
     } else if commit {
         let page = mem::page_size();
         let start = at & !(page - 1);
-        let end = (at + size).next_multiple_of(page);
-        // Pool-backed where it can be, so the GPU reaches it (memory the title
-        // reserved before: without it, views of it were "not in a mapped pool").
-        if pool_commits() && super::xmem_physical::back_uncovered_with_pools(start, end - start) {
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::info!(n, at = format_args!("{at:#x}"), size, "XMemVirtualAlloc: commits in a reservation backed by pools");
-            }
-            let protected = if prot != Protect::READ_WRITE {
-                // SAFETY: the range just backed.
-                unsafe { mem::protect(start as *mut u8, end - start, prot) }.map(|_| ())
-            } else {
-                Ok(())
-            };
-            protected.map(|()| at as *mut u8)
-        } else {
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                tracing::info!(at = format_args!("{start:#x}"), len = format_args!("{:#x}", end - start), "XMemVirtualAlloc: a commit in a reservation without a pool");
-            }
-            // SAFETY: the title commits inside a reservation of its own.
-            unsafe { mem::commit(start as *mut u8, end - start, prot) }.map(|()| at as *mut u8)
-        }
+        let Some(end) = at
+            .checked_add(size)
+            .and_then(|end| end.checked_next_multiple_of(page))
+        else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: the title commits inside a reservation of its own.
+        unsafe { mem::commit(start as *mut u8, end - start, prot) }.map(|()| at as *mut u8)
     } else {
         return std::ptr::null_mut();
     };
@@ -250,7 +233,7 @@ pub extern "system" fn XMemVirtualQuery(
     let allocation = reservations()
         .range(..=at)
         .next_back()
-        .map(|(&base, &len)| (base, base + len))
+        .map(|(&base, &len)| (base, base.saturating_add(len)))
         .filter(|&(_, end)| at < end);
     let mut info = BasicInformation {
         base_address: at,
@@ -267,7 +250,8 @@ pub extern "system" fn XMemVirtualQuery(
     };
     match mem::next_region(at) {
         Some(r) if r.base <= at => {
-            let end = allocation.map_or(r.base + r.len, |(_, end)| end.min(r.base + r.len));
+            let r_end = r.base.saturating_add(r.len);
+            let end = allocation.map_or(r_end, |(_, end)| end.min(r_end));
             info.region_size = end - at;
             info.allocation_base = allocation.map_or(r.base, |(base, _)| base);
             info.kind = MEM_PRIVATE;
@@ -489,6 +473,37 @@ mod tests {
         let null = std::ptr::null_mut();
         assert!(XMemVirtualAlloc(null, 0, MEM_RESERVE, 0, PAGE_READWRITE).is_null());
         assert!(XMemVirtualAlloc(null, GRANULE, MEM_RESERVE, 0, 0x03).is_null());
+        assert!(XMemVirtualAlloc(null, usize::MAX, MEM_RESERVE, 0, PAGE_READWRITE).is_null());
+        assert!(
+            XMemVirtualAlloc(
+                null,
+                usize::MAX - GRANULE + 2,
+                MEM_RESERVE,
+                0,
+                PAGE_READWRITE
+            )
+            .is_null()
+        );
+        assert!(
+            XMemVirtualAlloc(
+                (usize::MAX - 0x100) as *mut c_void,
+                0x200,
+                MEM_COMMIT,
+                0,
+                PAGE_READWRITE
+            )
+            .is_null()
+        );
+        assert!(
+            XMemVirtualAlloc(
+                (usize::MAX - 16) as *mut c_void,
+                16,
+                MEM_COMMIT,
+                0,
+                PAGE_READWRITE
+            )
+            .is_null()
+        );
         assert_eq!(XMemVirtualQuery(null, null, std::ptr::null_mut()), 0);
     }
 
@@ -522,11 +537,4 @@ mod tests {
             assert_eq!(find_export(base, c"gamma"), None);
         }
     }
-}
-
-/// Whether commits inside a reservation are backed by pools (`VICTORY_POOL_COMMITS=0`: plainly).
-fn pool_commits() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_POOL_COMMITS").is_none_or(|v| v != "0"));
-    *ON
 }

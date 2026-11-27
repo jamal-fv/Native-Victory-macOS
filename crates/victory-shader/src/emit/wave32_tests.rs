@@ -35,7 +35,7 @@ const READLANE: &[u32] = &[
     S_ENDPGM,
 ];
 
-/// Each lane reads `v0` of the lane 32 above it (modulo 64).
+/// Adding 32 to the dword index wraps back to this lane in its half.
 const BPERMUTE: &[u32] = &[
     0x4A02_00A0, // v_add_nc_u32_e32 v1, 32, v0
     0x3402_0282, // v_lshlrev_b32_e32 v1, 2, v1
@@ -177,6 +177,27 @@ fn a_lane_read_across_the_halves_goes_through_group_shared_memory() {
     assert_eq!(l.wave_size, Some(32));
     assert!(l.exchanges);
     assert_eq!(l.barriers, 2);
+}
+
+#[test]
+fn bpermute_reads_within_each_host_wave() {
+    // Each host wave must read its own lane 0 at byte address 124 + 4.
+    // Store the result so the lane read is live in the emitted DXIL.
+    let words = [
+        0x7E02_02FF, 124, // v_mov_b32 v1, 124
+        0xDACC_0004, 0x0200_0001, // ds_bpermute_b32 v2, v1, v0 offset:4
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xD834_0000, 0x0000_0203, // ds_write_b32 v3, v2
+        S_ENDPGM,
+    ];
+    let l = lowered(&words, 64, true, true).unwrap();
+    assert_eq!(l.wave_size, Some(32));
+    assert_eq!(l.barriers, 0);
+    assert!(!l.exchanges);
+    assert_eq!(
+        l.wave_read_lane_calls,
+        [("dx.op.waveReadLaneAt.i32".into(), vec![Some(117), None, Some(0)])]
+    );
 }
 
 #[test]
@@ -354,6 +375,76 @@ fn a_whole_wave_product_combines_the_two_halves() {
     let l = host32(&words, 64);
     assert_eq!(l.wave_size, Some(32));
     assert_eq!(l.barriers, 2);
+}
+
+#[test]
+fn whole_wave_float_prefix_products() {
+    for inclusive in [false, true] {
+        // Form an inclusive scan within each 16-lane row in v1.
+        let mut words = vec![
+            0xBE82_25C1, // s_or_saveexec_b64 s[2:3], -1
+            0xD501_0001,
+            0x000A_00F2, // v_cndmask_b32 v1, 1.0, v0, s[2:3]
+        ];
+        for shift in [1, 2, 4, 8] {
+            words.extend([0x1002_02FA, 0xFF01_1001 | (shift << 8)]); // v_mul_f32 row_shr
+        }
+        if inclusive {
+            words.push(0x7E04_0301); // v_mov_b32 v2, v1
+        } else {
+            // Shift the row prefix one lane, leaving 1.0 in its first lane.
+            words.extend([0x7E04_02F2, 0x7E04_02FA, 0xFF01_1101]);
+        }
+        // Multiply each completed row's product into all subsequent rows.
+        for lane in [15, 31, 47] {
+            let mask = u64::MAX << (lane + 1);
+            words.extend([
+                0xD760_0004,
+                ((128 + lane) << 9) | 257, // v_readlane_b32 s4, v1, lane
+                0xBEFE_03FF,
+                mask as u32, // s_mov_b32 exec_lo, mask.lo
+                0xBEFF_03FF,
+                (mask >> 32) as u32, // s_mov_b32 exec_hi, mask.hi
+                0x1004_0404,         // v_mul_f32 v2, s4, v2
+                0xBEFE_04C1,         // s_mov_b64 exec, -1
+            ]);
+        }
+        words.extend([
+            0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+            0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+            0xD834_0000,
+            0x0000_0203, // ds_write_b32 v3, v2
+            S_ENDPGM,
+        ]);
+
+        for host32 in [false, true] {
+            let l = lowered(&words, 64, true, host32).unwrap();
+            assert_eq!(
+                l.wave_prefix_calls,
+                [(
+                    "dx.op.wavePrefixOp.f32".into(),
+                    vec![Some(121), None, Some(1), Some(0)]
+                )]
+            );
+            if host32 {
+                assert_eq!(
+                    l.wave_active_calls,
+                    [(
+                        "dx.op.waveActiveOp.f32".into(),
+                        vec![Some(119), None, Some(1), Some(0)]
+                    )]
+                );
+            } else {
+                assert!(l.wave_active_calls.is_empty());
+            }
+            // Inclusive folds in this lane; the split wave folds in the lower half.
+            assert_eq!(
+                l.float_multiplies,
+                usize::from(inclusive) + usize::from(host32)
+            );
+            assert_eq!(l.barriers, if host32 { 2 } else { 0 });
+        }
+    }
 }
 
 #[test]

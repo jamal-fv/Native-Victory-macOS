@@ -3,7 +3,7 @@
 //! [`NativeList`], submitted through [`Host`], read back from title memory. Title memory is a pool
 //! (`Alias::primary`, what the GPU buffer wraps) shown to the "title" at a second address
 //! (`Alias::alias`) through the pool table, so every address the list names is translated.
-//! Skipped when Apple's Metal Shader Converter is not installed.
+//! Tests using `host()` skip when Apple's Metal Shader Converter is not installed.
 
 use super::Host;
 use super::list::NativeList;
@@ -39,6 +39,50 @@ fn host() -> Option<Host> {
         return None;
     }
     Some(Host::new(Metal::new().unwrap()))
+}
+
+#[test]
+fn array_texture_ranges_reach_the_backend_for_object_and_placed_views() {
+    use crate::descriptor::{View, record};
+    let host = super::host::NativeHost::new(super::vertex_tests::Capture::default());
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    host.heap(HeapKind::Resource, handle, 1).unwrap();
+
+    let mut resource = [0; 14];
+    resource[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+    let address = 0x12000;
+    let texture = Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4));
+    let key = Rc::as_ptr(&texture) as usize;
+    host.register_texture(key, &texture);
+    host.register_texture(super::textures::placed_key(address, &resource), &texture);
+
+    for unordered in [false, true] {
+        let mut desc = [0; 10];
+        desc[..2].copy_from_slice(&[28, 5]); // RGBA8_UNORM, TEXTURE2DARRAY
+        let object = if unordered {
+            desc[2..5].copy_from_slice(&[1, 2, 1]);
+            View::Unordered(key, 0, Some(desc))
+        } else {
+            desc[4..8].copy_from_slice(&[1, 3, 2, 4]);
+            View::Shader(key, Some(desc))
+        };
+        let mut placed = [0; 16];
+        placed[..10].copy_from_slice(&desc);
+        placed[10] = address as u32;
+        for view in [object, View::Placed(unordered, resource, placed)] {
+            record(handle, view);
+            assert!(host.mirror(handle).unwrap());
+            assert_eq!(
+                host.backend.views.borrow_mut().pop(),
+                Some(ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    mips: (1, if unordered { 1 } else { 3 }),
+                    slices: (2, if unordered { 1 } else { 4 }),
+                })
+            );
+        }
+    }
 }
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -396,6 +440,96 @@ fn a_view_of_unmapped_memory_no_longer_shows_the_previous_buffer() {
         (0..64).map(|i| i * 3 + 1).collect::<Vec<_>>()
     );
     drop(slots);
+}
+
+#[test]
+fn submission_retries_an_unchanged_buffer_descriptor_after_mapping() {
+    let host = super::host::NativeHost::new(super::vertex_tests::Capture::default());
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    let heap = host.heap(HeapKind::Resource, handle, 1).unwrap();
+    let address = 0x80100;
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[address, 0, 256, 0], handle);
+
+    let mut list = NativeList::default();
+    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_render_targets(
+        &[Rc::new(victory_backend::resources::TextureDesc::d2(victory_backend::resources::Format::Rgba8Unorm, 1, 1))],
+        None,
+    );
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_root_table(0, &heap, 0);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    let submit = || host.execute(&(), &[&list], &[], &[]).unwrap();
+
+    submit();
+    assert!(matches!(
+        host.backend.buffer_writes.borrow().as_slice(),
+        [(0, _, _, 0)]
+    ));
+
+    // While the pool table has not changed, later draws do not re-encode the null view.
+    submit();
+    assert_eq!(host.backend.buffer_writes.borrow().len(), 1);
+
+    let pool = PoolInfo {
+        id: 1,
+        base: 0x40000,
+        len: 0x4000,
+        memory_entry: None,
+    };
+    host.memory().mapped(0x80000, pool.len, &pool, 0);
+    submit();
+    assert_eq!(
+        &host.backend.buffer_writes.borrow()[1..],
+        &[(0, pool.base, pool.base + 0x100, 256)]
+    );
+
+    submit();
+    assert_eq!(host.backend.buffer_writes.borrow().len(), 2);
+}
+
+#[test]
+fn submission_retries_an_unrealized_resource_descriptor_once_registered() {
+    let host = super::host::NativeHost::new(super::vertex_tests::Capture::default());
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    let heap = host.heap(HeapKind::Resource, handle, 1).unwrap();
+    let res_key = 0xDEAD_BEEFusize;
+    crate::descriptor::create_srv(std::ptr::null_mut(), res_key as _, std::ptr::null(), handle);
+
+    let pool = PoolInfo {
+        id: 1,
+        base: 0x40000,
+        len: 0x4000,
+        memory_entry: None,
+    };
+    host.memory().mapped(0x80000, pool.len, &pool, 0);
+
+    let mut list = NativeList::default();
+    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_render_targets(
+        &[Rc::new(victory_backend::resources::TextureDesc::d2(victory_backend::resources::Format::Rgba8Unorm, 1, 1))],
+        None,
+    );
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_root_table(0, &heap, 0);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    let submit = || host.execute(&(), &[&list], &[], &[]).unwrap();
+
+    // Before the resource is registered, mirror returns Ok(false) and marks pending_mirror.
+    submit();
+    submit();
+    assert!(host.backend.buffer_writes.borrow().is_empty());
+
+    // Once registered, resources_epoch advances and the next submission mirrors the view.
+    host.register_buffer(res_key, 0x80200, 512);
+    submit();
+    assert_eq!(
+        host.backend.buffer_writes.borrow().as_slice(),
+        &[(0, pool.base, pool.base + 0x200, 512)]
+    );
+    crate::descriptor::forget(res_key);
 }
 
 fn vertex(x: f32, y: f32, c: [f32; 4]) -> Vertex {
@@ -977,4 +1111,56 @@ fn a_released_pool_leaves_the_residency_set() {
     dispatch(&second);
     assert_eq!(h.backend.residency_counts().added, 2);
     assert_eq!(second.read::<u32>(4096, 64), (0..64).map(|i| i * 2).collect::<Vec<_>>());
+}
+
+#[test]
+fn zero_count_commands_are_not_recorded_and_still_check_pipeline() {
+    let Some(h) = host() else { return };
+    let mut l = NativeList::default();
+    assert!(l.dispatch(0, 1, 1).is_err());
+    assert!(l.dispatch_threads([0, 1, 1]).is_err());
+    assert!(l.draw_instanced(0, 1, 0, 0).is_err());
+    assert!(l.dispatch_mesh(0, 1, 1).is_err());
+
+    let cs = h.compute_pipeline(&fixture("heap_rw"), [64, 1, 1]).unwrap();
+    l.set_compute_pipeline(&cs);
+    l.dispatch(0, 1, 1).unwrap();
+    l.dispatch(1, 0, 1).unwrap();
+    l.dispatch(1, 1, 0).unwrap();
+    l.dispatch_threads([0, 1, 1]).unwrap();
+    l.dispatch_threads([64, 0, 1]).unwrap();
+    l.copy_buffer_region(0x1000, 0x2000, 0);
+    l.fill(0x1000, 0, 0xAB);
+
+    let gfx = h
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &fixture("tri_vs"),
+            ps: Some(&fixture("tri_ps")),
+            vs_layout: None,
+            ps_layout: None,
+            attributes: &[
+                VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+                VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+                VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+            ],
+            streams: &[VertexStream {
+                slot: 0,
+                stride: 32,
+                per_instance: false,
+            }],
+            color: &[Format::Rgba8Unorm],
+            depth: None,
+            depth_test: None,
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    l.set_graphics_pipeline(&gfx, Topology::Triangles);
+    l.set_index_buffer(0x1000, false);
+    l.draw_instanced(0, 1, 0, 0).unwrap();
+    l.draw_instanced(3, 0, 0, 0).unwrap();
+    l.draw_indexed_instanced(0, 1, 0, 0, 0).unwrap();
+    l.draw_indexed_instanced(3, 0, 0, 0, 0).unwrap();
+    l.dispatch_mesh(0, 1, 1).unwrap();
+    assert!(l.is_empty());
 }

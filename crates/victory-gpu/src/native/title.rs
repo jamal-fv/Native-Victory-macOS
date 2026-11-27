@@ -200,6 +200,9 @@ pub struct Title<B: PresentBackend> {
     pub thread_pipes: HashMap<usize, Pipe<B>>,
     /// What the shader path did, and refused.
     pub shaders: super::shaders::ShaderStats,
+    /// How long a new pipeline may hold the frame while Metal compiles it (`glue::compile_wait`);
+    /// past it the pipeline is put off (`ShaderStats::put_off`).
+    pub compile_wait: std::time::Duration,
     pub(super) libraries: super::shaders::Libraries<B>,
     pub(super) textures: super::textures::Textures<B>,
     /// GPU-written textures waiting to be copied back into title memory.
@@ -244,6 +247,7 @@ impl<B: PresentBackend> Title<B> {
             console_pipes: HashMap::new(),
             thread_pipes: HashMap::new(),
             shaders: Default::default(),
+            compile_wait: std::time::Duration::MAX,
             libraries: Default::default(),
             textures: Default::default(),
             back: Default::default(),
@@ -341,6 +345,11 @@ impl<B: PresentBackend> Title<B> {
     /// and whatever may run goes to the GPU.
     pub fn submit(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         self.sync_dirty();
+        self.submit_synced(queue, segments);
+    }
+
+    /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
+    pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
@@ -451,7 +460,9 @@ impl<B: PresentBackend> Title<B> {
             signal: &mut signal,
         });
         stats.waited += done.waited.len() as u64;
-        waiting.retain(|token, _| held.waits_for(*token));
+        for token in done.retired_waits {
+            waiting.remove(&token);
+        }
     }
 
     /// The backend queue of each title queue made so far.
@@ -560,6 +571,29 @@ mod scheduling_tests {
     use super::*;
     use victory_backend::backend::ComputeBackend;
     use victory_metal::metal::Metal;
+
+    #[test]
+    fn signalling_a_fence_releases_all_its_queued_wait_tokens() {
+        let Ok(metal) = Metal::new() else {
+            eprintln!("skipping fence test: no Metal device");
+            return;
+        };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        for _ in 0..1024 {
+            title.wait_queue(1, 10, 0, 1);
+        }
+        title.wait_queue(2, 20, 0, 1);
+        title.pump();
+        title.pump();
+        assert_eq!(title.waiting.len(), 1025);
+
+        title.signal_cpu(10, 0, 1);
+        assert!(!title.held.holds_work(1));
+        assert!(title.held.holds_work(2));
+        assert_eq!(title.waiting.len(), 1);
+        title.signal_cpu(20, 0, 1);
+        assert!(title.waiting.is_empty());
+    }
 
     #[test]
     fn a_wait_retains_its_fence_across_release_and_address_reuse() {

@@ -59,6 +59,12 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
     translate_cached(container, Options { rect_list: rect, extra_params: extra, copy_params, ..options() })
 }
 
+/// Whether [`translate_extra`]'s translation is in the disk cache already.
+pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> bool {
+    let o = Options { rect_list: rect, extra_params: extra, copy_params, ..options() };
+    crate::shader_cache::native_present(container, &format!("{o:?}"))
+}
+
 /// What the host cannot give a translated shader (the reason is the refusal's); `memory`: it can
 /// give the page table (compute and guessed graphics shaders). A shader that indexes the resource
 /// heap itself is not refused here: the bound heaps are at the converter's heap slots for every
@@ -107,6 +113,9 @@ pub struct ShaderStats {
     pub pipelines: u64,
     /// Pipelines served from the library cache.
     pub cached: u64,
+    /// Times a pipeline was not compiled within `Title::compile_wait`: its work is dropped that
+    /// time and nothing is cached, so a later use picks the pipeline up.
+    pub put_off: u64,
     /// Refusals, by reason, with how often.
     pub refused: Vec<(String, u64)>,
 }
@@ -150,10 +159,9 @@ impl<B: PresentBackend> Title<B> {
     /// The compute pipeline of a translated shader: from the cache when its DXIL was converted
     /// before, else converted now. [`Pipe::Refused`] (counted) when the host cannot run it.
     pub fn compute_pipe(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
-        // shortcut: compute shaders indexing the heap itself stay refused (graphics ones run);
-        // lift it once a compute value test reads a heap-indexed view.
-        let why = unsupported(shader, true).or(shader.heap.then_some("indexes the descriptor heap itself"));
-        if let Some(why) = why {
+        // Shaders indexing the heap themselves run: the heaps are bound for compute as for render
+        // (`heap_tests::a_compute_shader_loads_a_texture_by_heap_index`).
+        if let Some(why) = unsupported(shader, true) {
             self.shaders.refuse(name, why.into());
             return Pipe::Refused;
         }
@@ -162,8 +170,11 @@ impl<B: PresentBackend> Title<B> {
             self.shaders.cached += 1;
             return p.clone();
         }
+        let put_off = self.shaders.put_off;
         let made = self.make_compute(shader, name);
-        self.libraries.compute.insert(key, made.clone());
+        if self.shaders.put_off == put_off {
+            self.libraries.compute.insert(key, made.clone());
+        }
         made
     }
 
@@ -174,13 +185,11 @@ impl<B: PresentBackend> Title<B> {
         };
         // Translator output carries no root signature: the argument buffer is laid out by the
         // binding the host fills it by.
-        let binding = Binding::of(shader);
-        let made = match binding.layout() {
-            Some(l) => self.host.backend.create_compute_pipeline_with(&shader.dxil, &l),
-            None => self.host.backend.create_compute_pipeline(&shader.dxil),
-        };
+        let binding = Binding { name: name.into(), ..Binding::of(shader) };
+        let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
         match made {
-            Ok(pso) => {
+            Ok(None) => self.put_off(),
+            Ok(Some(pso)) => {
                 self.shaders.pipelines += 1;
                 self.host.backend.name_pipeline(&pso, name);
                 Pipe::Compute(Rc::new(ComputePso {
@@ -220,9 +229,21 @@ impl<B: PresentBackend> Title<B> {
             self.shaders.cached += 1;
             return p.clone();
         }
+        let put_off = self.shaders.put_off;
         let made = self.make_render(vs, ps, graphics, name);
-        self.libraries.render.insert(key, made.clone());
+        if self.shaders.put_off == put_off {
+            self.libraries.render.insert(key, made.clone());
+        }
         made
+    }
+
+    /// A pipeline Metal is still compiling: no pipeline this time, and the caller caches nothing.
+    fn put_off(&mut self) -> Pipe<B> {
+        self.shaders.put_off += 1;
+        if self.shaders.put_off.is_power_of_two() {
+            tracing::info!(put_off = self.shaders.put_off, "pipelines put off for their compiles so far");
+        }
+        Pipe::Refused
     }
 
     fn make_render(
@@ -257,12 +278,16 @@ impl<B: PresentBackend> Title<B> {
             return Pipe::Refused;
         }
         let color_state = g.color_state();
+        // A pixel shader with one output more than there are targets feeds target 0's second
+        // blend source; the converter must be told, or Metal refuses the pipeline.
+        let targets = ps.map_or_else(Vec::new, |p| state::pixel_targets(&p.dxil));
+        let dual_source = state::dual_source(color.len(), &targets, &color_state);
         if env_set!("VICTORY_TRACE_PIPES") {
             tracing::info!(name, stencil = ?g.stencil(), depth = ?g.depth_test(), ?color_state, "guessed pipeline state");
         }
-        let vs_binding = Binding::of(vs);
+        let vs_binding = Binding { name: name.into(), ..Binding::of(vs) };
         let ps_binding = ps
-            .map(Binding::of)
+            .map(|ps| Binding { name: name.into(), ..Binding::of(ps) })
             .filter(|b| b.memory || b.dwords > 0 || !b.views.is_empty());
         // As for compute: without the host's layout the converter makes the user-data block a
         // root CBV (a pointer), while the host writes its dwords inline, so the shader reads its
@@ -281,13 +306,15 @@ impl<B: PresentBackend> Title<B> {
             depth_test: depth.and(g.depth_test()),
             cull: g.cull(),
             color_state: &color_state,
+            dual_source,
             stencil: depth.and(g.stencil()),
             raster: g.raster(),
         };
-        match self.host.render_pipeline(&desc) {
-            Ok(p) => {
+        match self.host.backend.create_render_pipeline_within(&desc, self.compile_wait) {
+            Ok(None) => self.put_off(),
+            Ok(Some(p)) => {
                 self.shaders.pipelines += 1;
-                Pipe::Render(p, Some(Rc::new(Binding {
+                Pipe::Render(Rc::new(p), Some(Rc::new(Binding {
                     ps: ps_binding.map(Rc::new),
                     ..vs_binding
                 })))
