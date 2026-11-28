@@ -1,17 +1,31 @@
 //! `VICTORY_CHANGE_PROPORTIONAL`: remirror / texture work scaled to pages that changed, not to
-//! everything bound. Off by default. See `reports/change-proportional.md`.
+//! everything bound. Off by default. See `reports/change-proportional.md` and
+//! `reports/arm-change-signal.md`.
 //!
 //! Descriptor heaps: under the flag the platform write watch records dirty pages; remirror skips
-//! clean pages that already have a stamp. Texture pools are not armed under Rosetta here (issue
-//! #1); [`texture_bytes`] measures what a correct dirty oracle would read.
+//! clean pages that already have a stamp. Texture staging ranges are armed only when
+//! [`textures_ok`] (flag on and `fault_tracking()` true — arm64 / non-Rosetta); unwatched or
+//! overflow fails toward a full read. [`texture_bytes`] measures the page-level ceiling.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Whether `VICTORY_CHANGE_PROPORTIONAL` is set (any value).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CHANGE_PROPORTIONAL").is_some())
 }
+
+/// Whether texture staging may be write-watched and skipped when clean.
+///
+/// Requires the flag and [`crate::watch::fault_tracking`]: under Rosetta masked-store straddles
+/// hang (issue #1); on arm64 native + lift, faults resume and textures are safe to arm.
+pub(crate) fn textures_ok() -> bool {
+    enabled() && crate::watch::fault_tracking()
+}
+
+/// Texture keys whose staging ranges were included in the last [`arm`] call (heaps may have
+/// taken slots first; keys left out are fully dirty next sync).
+static ARMED_TEXTURES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Work a remirror or texture sync would do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,6 +101,44 @@ pub(crate) fn texture_bytes(
     bytes
 }
 
+/// Bound texture bytes that a **key-level** dirty oracle would read: each range is read whole if
+/// any of its pages is in `dirty`, else skipped. Models the shipped arm64 skip (not page-level
+/// partial reads).
+pub(crate) fn texture_bytes_key_level(
+    ranges: &[(usize, usize)],
+    page: usize,
+    dirty: &[usize],
+    require_dirty: bool,
+) -> u64 {
+    if !require_dirty {
+        return ranges.iter().map(|&(s, e)| e.saturating_sub(s) as u64).sum();
+    }
+    ranges
+        .iter()
+        .map(|&(start, end)| {
+            if end <= start {
+                return 0;
+            }
+            if range_has_dirty_page(start, end, page, dirty) {
+                (end - start) as u64
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+fn range_has_dirty_page(start: usize, end: usize, page: usize, dirty: &[usize]) -> bool {
+    let mut at = start & !(page - 1);
+    while at < end {
+        if dirty.binary_search(&at).is_ok() {
+            return true;
+        }
+        at = at.saturating_add(page);
+    }
+    false
+}
+
 /// Whether remirror may skip a record at `handle` because its page is clean.
 ///
 /// False (must check) when the switch is off, the watch was never armed, the dirty table
@@ -111,6 +163,75 @@ pub(crate) fn skip_clean_record(handle: u64, step: usize) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn skip_clean_record(_handle: u64, _step: usize) -> bool {
     false
+}
+
+/// Whether texture sync may skip an already-uploaded texture: armed, no dirty page in staging.
+///
+/// False (must read) when textures are not ok, the watch was never armed, dirtiness overflowed,
+/// `key` was not in the armed set, or any staging page faulted.
+#[cfg(target_os = "macos")]
+pub(crate) fn skip_clean_texture(key: usize, base: usize, size: usize) -> bool {
+    if !textures_ok() {
+        return false;
+    }
+    if !victory_platform::watch::armed() || victory_platform::watch::dirty_overflowed() {
+        return false;
+    }
+    if size == 0 {
+        return true;
+    }
+    let armed = ARMED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if armed.binary_search(&key).is_err() {
+        return false;
+    }
+    let page = victory_platform::mem::page_size();
+    let end = base.saturating_add(size);
+    let mut at = base & !(page - 1);
+    while at < end {
+        if victory_platform::watch::page_dirty(at) {
+            return false;
+        }
+        at = at.saturating_add(page);
+    }
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn skip_clean_texture(_key: usize, _base: usize, _size: usize) -> bool {
+    false
+}
+
+/// Arm heaps then as many texture staging ranges as fit in the platform watch's range table.
+/// Records which texture keys were included; keys left out are fully dirty next sync.
+///
+/// `textures` is `(key, start, end)` with `end` exclusive. Call only when [`enabled`].
+#[cfg(target_os = "macos")]
+pub(crate) fn arm(heaps: &[(usize, usize)], textures: &[(usize, usize, usize)]) {
+    let cap = victory_platform::watch::RANGES;
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(cap);
+    let mut armed_keys: Vec<usize> = Vec::new();
+    for &r in heaps {
+        if ranges.len() >= cap {
+            break;
+        }
+        ranges.push(r);
+    }
+    if textures_ok() {
+        for &(key, start, end) in textures {
+            if ranges.len() >= cap {
+                break;
+            }
+            if end <= start {
+                continue;
+            }
+            ranges.push((start, end));
+            armed_keys.push(key);
+        }
+    }
+    armed_keys.sort_unstable();
+    armed_keys.dedup();
+    *ARMED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = armed_keys;
+    victory_platform::watch::watch(&ranges);
 }
 
 #[cfg(test)]
@@ -156,55 +277,125 @@ mod tests {
         assert!(only < all);
         let saved = all - only;
         assert_eq!(saved, all - 2 * page as u64);
+        // Key-level: two textures touched → two full 64 KiB reads.
+        let key = texture_bytes_key_level(&ranges, page, &dirty, true);
+        assert_eq!(key, 2 * 64 * 1024);
+        assert!(key > only, "key-level reads whole textures; page-level is the ceiling");
         println!(
-            "change-proportional texture model: bound {all} B, dirty {only} B, saved {saved} B ({:.1}%)",
+            "change-proportional texture model: bound {all} B, page-dirty {only} B, key-dirty {key} B, page saved {saved} B ({:.1}%)",
             100.0 * saved as f64 / all as f64
         );
+    }
+
+    #[test]
+    fn arm64_page_descriptor_and_texture_work_falls_to_dirty_only() {
+        // Native arm64 page: 16 KiB. 32-byte records → 512 / page.
+        let page = 16 * 1024;
+        let step = 32;
+        let start = 0x10_0000u64;
+        let end = 1024; // two pages
+        let dirty = [0x10_0000usize];
+        let changed: Vec<usize> = (0..20).collect();
+        let all = descriptor_work(0, end, start, step, page, &[], &changed, false);
+        let only = descriptor_work(0, end, start, step, page, &dirty, &changed, true);
+        assert_eq!(all.records_checked, 1024);
+        assert_eq!(only.records_checked, 512);
+        assert_eq!(only.records_mirrored, 20);
+        assert!(only.records_checked < all.records_checked);
+
+        let ranges = [
+            (0x20_0000, 0x20_0000 + 256 * 1024),
+            (0x30_0000, 0x30_0000 + 256 * 1024),
+            (0x40_0000, 0x40_0000 + 256 * 1024),
+        ];
+        // One dirty page in the first texture only.
+        let dirty = [0x20_0000usize];
+        let all_b = texture_bytes(&ranges, page, &[], false);
+        let page_b = texture_bytes(&ranges, page, &dirty, true);
+        let key_b = texture_bytes_key_level(&ranges, page, &dirty, true);
+        assert_eq!(all_b, 3 * 256 * 1024);
+        assert_eq!(page_b, page as u64);
+        assert_eq!(key_b, 256 * 1024);
+        assert!(page_b < key_b && key_b < all_b);
         println!(
-            "change-proportional descriptor model: see descriptor_work_falls_from_all_bound_to_dirty_pages"
+            "arm64 16 KiB model: descriptors {} → {}; textures bound {all_b} → key {key_b} → page {page_b}",
+            all.records_checked, only.records_checked
         );
+    }
+
+    #[test]
+    fn unwatched_texture_is_not_skipped_in_key_level_model() {
+        // require_dirty with empty dirty ⇒ 0 bytes (all clean). The runtime path must not use
+        // that for unwatched keys: skip_clean_texture returns false when the key was not armed.
+        let page = 16 * 1024;
+        let ranges = [(0x50_0000, 0x50_0000 + page)];
+        assert_eq!(texture_bytes_key_level(&ranges, page, &[], true), 0);
+        assert_eq!(texture_bytes_key_level(&ranges, page, &[], false), page as u64);
+    }
+
+    #[test]
+    fn key_level_unarmed_range_reads_full_when_not_requiring_dirty() {
+        // Fail-toward-full-read: without a dirty oracle (`require_dirty` false) every bound
+        // byte is read; with an empty dirty set and require_dirty, nothing is (armed clean).
+        let page = 16 * 1024;
+        let ranges = [(0x60_0000, 0x60_0000 + 2 * page), (0x70_0000, 0x70_0000 + page)];
+        assert_eq!(texture_bytes_key_level(&ranges, page, &[], false), 3 * page as u64);
+        assert_eq!(texture_bytes_key_level(&ranges, page, &[], true), 0);
+        let dirty = [0x70_0000usize];
+        assert_eq!(texture_bytes_key_level(&ranges, page, &dirty, true), page as u64);
     }
 
     #[test]
     #[ignore = "prints the offline change-proportional ceilings; run --ignored --nocapture"]
     fn change_proportional_offline_measurement() {
-        let page = 4096usize;
-        let step = 32usize;
-        // World-like: ~532k entries checked → model as 532_000 / 16 tables worth of 16-entry
-        // spans is awkward; use one heap span covering ~532k records and ~40k changed on ~40k/128
-        // dirty pages.
-        let checked_all = 532_000usize;
-        let changed_n = 40_000usize;
-        let start = 0x1000_0000u64;
-        let dirty_pages = changed_n.div_ceil(page / step);
-        let dirty: Vec<usize> = (0..dirty_pages)
-            .map(|i| start as usize + i * page)
-            .collect();
-        let changed: Vec<usize> = (0..changed_n).collect();
-        let all = descriptor_work(0, checked_all, start, step, page, &[], &changed, false);
-        let only = descriptor_work(0, checked_all, start, step, page, &dirty, &changed, true);
-        println!(
-            "descriptors: checked {} → {}, mirrored {}, bytes {} → {}",
-            all.records_checked,
-            only.records_checked,
-            only.records_mirrored,
-            all.bytes_read,
-            only.bytes_read
-        );
-        // Textures: ~110 MiB bound, ~1/10 of pages dirty (illustrative).
-        let tex_len = 110 * 1024 * 1024usize;
-        let ranges = [(0x2000_0000, 0x2000_0000 + tex_len)];
-        let tex_dirty_pages = (tex_len / page) / 10;
-        let tex_dirty: Vec<usize> = (0..tex_dirty_pages)
-            .map(|i| 0x2000_0000 + i * page)
-            .collect();
-        let tall = texture_bytes(&ranges, page, &[], false);
-        let tony = texture_bytes(&ranges, page, &tex_dirty, true);
-        println!(
-            "textures: bytes {tall} → {tony} ({:.1}% of bound)",
-            100.0 * tony as f64 / tall as f64
-        );
-        assert!(only.records_checked < all.records_checked);
-        assert!(tony < tall);
+        for &(label, page) in &[("rosetta-4KiB", 4096usize), ("arm64-16KiB", 16 * 1024)] {
+            let step = 32usize;
+            let checked_all = 532_000usize;
+            let changed_n = 40_000usize;
+            let start = 0x1000_0000u64;
+            let dirty_pages = changed_n.div_ceil(page / step);
+            let dirty: Vec<usize> = (0..dirty_pages)
+                .map(|i| start as usize + i * page)
+                .collect();
+            let changed: Vec<usize> = (0..changed_n).collect();
+            let all = descriptor_work(0, checked_all, start, step, page, &[], &changed, false);
+            let only = descriptor_work(0, checked_all, start, step, page, &dirty, &changed, true);
+            println!(
+                "{label} descriptors: checked {} → {}, mirrored {}, bytes {} → {}",
+                all.records_checked,
+                only.records_checked,
+                only.records_mirrored,
+                all.bytes_read,
+                only.bytes_read
+            );
+            // Textures: ~110 MiB bound. Page-level: 1/10 pages dirty. Key-level: 1/10 of ten
+            // equal textures dirty (same byte ratio when dirtiness is uniform per texture).
+            let tex_len = 110 * 1024 * 1024usize;
+            let ranges = [(0x2000_0000, 0x2000_0000 + tex_len)];
+            let tex_dirty_pages = (tex_len / page) / 10;
+            let tex_dirty: Vec<usize> = (0..tex_dirty_pages)
+                .map(|i| 0x2000_0000 + i * page)
+                .collect();
+            let tall = texture_bytes(&ranges, page, &[], false);
+            let tony = texture_bytes(&ranges, page, &tex_dirty, true);
+            // Ten equal textures; first is fully dirty (its pages all in tex_dirty prefix).
+            let per = tex_len / 10;
+            let key_ranges: Vec<(usize, usize)> = (0..10)
+                .map(|i| {
+                    let s = 0x2000_0000 + i * per;
+                    (s, s + per)
+                })
+                .collect();
+            // Dirty pages only cover the first texture's span when tex_dirty_pages == pages/10.
+            let key_only = texture_bytes_key_level(&key_ranges, page, &tex_dirty, true);
+            println!(
+                "{label} textures: bytes {tall} → page {tony} ({:.1}%); key-level {key_only} ({:.1}%)",
+                100.0 * tony as f64 / tall as f64,
+                100.0 * key_only as f64 / tall as f64
+            );
+            assert!(only.records_checked < all.records_checked);
+            assert!(tony < tall);
+            assert_eq!(key_only, per as u64);
+        }
     }
 }
