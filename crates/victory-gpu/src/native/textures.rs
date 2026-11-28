@@ -758,60 +758,105 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
     }
 }
 
-/// 128-bit non-crypto fingerprint for texture change detection (not a cache key).
-/// Scalar so Rosetta does not emulate BLAKE3's AVX2 path (~24% of a world frame sample).
+/// 128-bit change-detection fingerprint (not a cache key; those stay BLAKE3).
+/// Four independent multiply-shift lanes / 32-byte stripes (XXH64-shaped, no crate).
+/// Consumers trust equality with no byte re-check (`Job::read`, `scan_round`, probes/`last`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct ContentHash(u64, u64);
 
 /// Incremental [`ContentHash`] (chunked `update`s match one whole-buffer hash).
 struct ContentHasher {
-    lo: u64,
-    hi: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
     n: u64,
-    buf: [u8; 8],
+    buf: [u8; 32],
     filled: usize,
 }
 
 impl ContentHasher {
-    const P1: u64 = 0xBF58_476D_1CE4_E5B9;
-    const P2: u64 = 0x94D0_49BB_1331_11EB;
-    const P3: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    // XXH64 primes (public-domain algorithm shape; not the xxhash crate).
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    const P5: u64 = 0x27D4_EB2F_1656_67C5;
 
     fn new() -> Self {
         Self {
-            lo: 0x9E37_79B9_7F4A_7C15,
-            hi: 0x6A09_E667_F3BC_C909,
+            a: Self::P1.wrapping_add(Self::P2),
+            b: Self::P2,
+            c: 0,
+            d: Self::P1.wrapping_neg(),
             n: 0,
-            buf: [0; 8],
+            buf: [0; 32],
             filled: 0,
         }
     }
 
-    fn mix(&mut self, w: u64) {
-        self.lo = self.lo.wrapping_add(w).wrapping_mul(Self::P2);
-        self.lo = self.lo.rotate_left(31) ^ self.hi;
-        self.hi = self.hi.wrapping_add(w.rotate_left(17)).wrapping_mul(Self::P3);
-        self.hi ^= self.lo;
-        self.n = self.n.wrapping_add(8);
+    #[inline(always)]
+    fn load8(p: &[u8]) -> u64 {
+        u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]])
+    }
+
+    #[inline(always)]
+    fn round0(input: u64) -> u64 {
+        input.wrapping_mul(Self::P2).rotate_left(31).wrapping_mul(Self::P1)
+    }
+
+    #[inline(always)]
+    fn merge(acc: u64, lane: u64) -> u64 {
+        (acc ^ Self::round0(lane)).wrapping_mul(Self::P1).wrapping_add(Self::P4)
+    }
+
+    #[inline(always)]
+    fn avalanche(mut x: u64) -> u64 {
+        x ^= x >> 33;
+        x = x.wrapping_mul(Self::P2);
+        x ^= x >> 29;
+        x = x.wrapping_mul(Self::P3);
+        x ^= x >> 32;
+        x
+    }
+
+    #[inline(always)]
+    fn consume_stripe(&mut self, s: &[u8; 32]) {
+        let w0 = Self::load8(&s[0..8]);
+        let w1 = Self::load8(&s[8..16]);
+        let w2 = Self::load8(&s[16..24]);
+        let w3 = Self::load8(&s[24..32]);
+        self.a = self.a.wrapping_add(w0.wrapping_mul(Self::P2)).rotate_left(31).wrapping_mul(Self::P1);
+        self.b = self.b.wrapping_add(w1.wrapping_mul(Self::P2)).rotate_left(31).wrapping_mul(Self::P1);
+        self.c = self.c.wrapping_add(w2.wrapping_mul(Self::P2)).rotate_left(31).wrapping_mul(Self::P1);
+        self.d = self.d.wrapping_add(w3.wrapping_mul(Self::P2)).rotate_left(31).wrapping_mul(Self::P1);
+        self.n = self.n.wrapping_add(32);
     }
 
     fn update(&mut self, mut data: &[u8]) {
         if self.filled > 0 {
-            let need = 8 - self.filled;
+            let need = 32 - self.filled;
             let take = need.min(data.len());
             self.buf[self.filled..self.filled + take].copy_from_slice(&data[..take]);
             self.filled += take;
             data = &data[take..];
-            if self.filled == 8 {
-                let w = u64::from_le_bytes(self.buf);
-                self.mix(w);
+            if self.filled == 32 {
+                let s = self.buf;
                 self.filled = 0;
+                self.consume_stripe(&s);
             }
         }
-        while data.len() >= 8 {
-            let w = u64::from_le_bytes(data[..8].try_into().expect("8 bytes"));
-            self.mix(w);
-            data = &data[8..];
+        while data.len() >= 32 {
+            let w0 = Self::load8(&data[0..8]);
+            let w1 = Self::load8(&data[8..16]);
+            let w2 = Self::load8(&data[16..24]);
+            let w3 = Self::load8(&data[24..32]);
+            self.a = self.a.wrapping_add(w0.wrapping_mul(Self::P2)).rotate_left(31).wrapping_mul(Self::P1);
+            self.b = self.b.wrapping_add(w1.wrapping_mul(Self::P2)).rotate_left(31).wrapping_mul(Self::P1);
+            self.c = self.c.wrapping_add(w2.wrapping_mul(Self::P2)).rotate_left(31).wrapping_mul(Self::P1);
+            self.d = self.d.wrapping_add(w3.wrapping_mul(Self::P2)).rotate_left(31).wrapping_mul(Self::P1);
+            self.n = self.n.wrapping_add(32);
+            data = &data[32..];
         }
         if !data.is_empty() {
             self.buf[..data.len()].copy_from_slice(data);
@@ -819,22 +864,49 @@ impl ContentHasher {
         }
     }
 
-    fn finalize(mut self) -> ContentHash {
-        if self.filled > 0 {
-            let mut tail = [0u8; 8];
-            tail[..self.filled].copy_from_slice(&self.buf[..self.filled]);
-            let w = u64::from_le_bytes(tail);
-            self.lo = self.lo.wrapping_add(w).wrapping_mul(Self::P2);
-            self.hi = self.hi.wrapping_add(w ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(Self::P3);
-            self.n = self.n.wrapping_add(self.filled as u64);
+    fn finalize(self) -> ContentHash {
+        let (mut lo, mut hi) = if self.n >= 32 {
+            let mut lo = self
+                .a
+                .rotate_left(1)
+                .wrapping_add(self.b.rotate_left(7))
+                .wrapping_add(self.c.rotate_left(12))
+                .wrapping_add(self.d.rotate_left(18));
+            lo = Self::merge(lo, self.a);
+            lo = Self::merge(lo, self.b);
+            lo = Self::merge(lo, self.c);
+            lo = Self::merge(lo, self.d);
+            let hi = self.a.wrapping_add(self.b).wrapping_mul(Self::P1)
+                ^ self.c.wrapping_add(self.d).wrapping_mul(Self::P4);
+            (lo, hi)
+        } else {
+            (Self::P5, Self::P1)
+        };
+        let total = self.n.wrapping_add(self.filled as u64);
+        lo = lo.wrapping_add(total);
+        hi = hi.wrapping_add(total.wrapping_mul(Self::P2));
+
+        let mut rem = &self.buf[..self.filled];
+        while rem.len() >= 8 {
+            let w = Self::load8(rem);
+            lo ^= Self::round0(w);
+            lo = lo.rotate_left(27).wrapping_mul(Self::P1).wrapping_add(Self::P4);
+            hi = hi.wrapping_add(w.wrapping_mul(Self::P3));
+            rem = &rem[8..];
         }
-        let mut lo = self.lo ^ self.n;
-        let mut hi = self.hi ^ self.n.wrapping_mul(Self::P1);
-        lo = (lo ^ (lo >> 30)).wrapping_mul(Self::P1);
-        hi = (hi ^ (hi >> 27)).wrapping_mul(Self::P2);
-        lo ^= hi >> 33;
-        hi ^= lo >> 29;
-        ContentHash(lo, hi)
+        if rem.len() >= 4 {
+            let w = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) as u64;
+            lo ^= w.wrapping_mul(Self::P1);
+            lo = lo.rotate_left(23).wrapping_mul(Self::P2).wrapping_add(Self::P3);
+            hi ^= w.wrapping_mul(Self::P4);
+            rem = &rem[4..];
+        }
+        for &b in rem {
+            lo ^= (b as u64).wrapping_mul(Self::P5);
+            lo = lo.rotate_left(11).wrapping_mul(Self::P1);
+            hi = hi.wrapping_add((b as u64).wrapping_mul(Self::P2));
+        }
+        ContentHash(Self::avalanche(lo), Self::avalanche(hi))
     }
 }
 
@@ -4607,6 +4679,7 @@ mod tests {
 #[cfg(test)]
 mod content_hash_tests {
     use super::{content_hash, ContentHash, ContentHasher};
+    use std::hint::black_box;
 
     /// Pinned values and agreement with BLAKE3 on whether the same bytes changed.
     #[test]
@@ -4616,11 +4689,11 @@ mod content_hash_tests {
         let c = vec![0xABu8; 64 << 10];
         let mut d = c.clone();
         d[1000] ^= 1;
-        assert_eq!(content_hash(b""), ContentHash(8027708233472549093, 10301719340033036389));
-        assert_eq!(content_hash(a), ContentHash(6292997107380661050, 12422351728579037972));
-        assert_eq!(content_hash(b), ContentHash(10620400049577584835, 15328248589350828983));
-        assert_eq!(content_hash(&c), ContentHash(12984740277539872413, 10917709035445657474));
-        assert_eq!(content_hash(&d), ContentHash(3275717820096320065, 3741331810031381363));
+        assert_eq!(content_hash(b""), ContentHash(17241709254077376921, 13315799867417602922));
+        assert_eq!(content_hash(a), ContentHash(1829313297970150511, 7115582657769926241));
+        assert_eq!(content_hash(b), ContentHash(13754145920423128933, 1372398921131556493));
+        assert_eq!(content_hash(&c), ContentHash(17180675428029161223, 15831481837563038684));
+        assert_eq!(content_hash(&d), ContentHash(6029801438660463161, 18274841108415415463));
         assert_eq!(content_hash(a) == content_hash(a), blake3::hash(a) == blake3::hash(a));
         assert_eq!(content_hash(a) == content_hash(b), blake3::hash(a) == blake3::hash(b));
         assert_eq!(content_hash(&c) == content_hash(&d), blake3::hash(&c) == blake3::hash(&d));
@@ -4635,32 +4708,91 @@ mod content_hash_tests {
         h.update(&bytes[2..5]);
         h.update(&bytes[5..]);
         assert_eq!(h.finalize(), content_hash(&bytes));
+        // Stripe-sized chunking and a mid-stripe split must match a whole hash.
+        let big: Vec<u8> = (0..100u8).collect();
+        let mut h = ContentHasher::new();
+        h.update(&big[..20]);
+        h.update(&big[20..50]);
+        h.update(&big[50..]);
+        assert_eq!(h.finalize(), content_hash(&big));
     }
 
     /// Synthetic load-window hash rates (host change-detection path). Not a game run.
     #[test]
     fn content_hash_rate_on_a_synthetic_buffer() {
-        let buf = vec![0x5Au8; 16 << 20];
-        let n = 8;
-        let time = |mut f: Box<dyn FnMut()>| {
+        let mib_s = |bytes: usize, n: usize, d: std::time::Duration| {
+            ((bytes * n) as f64 / d.as_secs_f64()) / (1024.0 * 1024.0)
+        };
+        let time_n = |n: usize, mut f: Box<dyn FnMut()>| {
+            for _ in 0..2 {
+                f();
+            }
             let t0 = std::time::Instant::now();
             for _ in 0..n {
                 f();
             }
             t0.elapsed()
         };
-        let content = time(Box::new(|| {
-            let _ = content_hash(&buf);
-        }));
-        let blake = time(Box::new(|| {
-            let _ = blake3::hash(&buf);
-        }));
-        let bytes = (buf.len() * n) as f64;
-        let mib_s = |d: std::time::Duration| (bytes / d.as_secs_f64()) / (1024.0 * 1024.0);
+        for &mib in &[1usize, 4, 16, 64] {
+            let buf = vec![0x5Au8; mib << 20];
+            let n = ((8 * 16) / mib).max(2);
+            let content = time_n(
+                n,
+                Box::new({
+                    let buf = buf.clone();
+                    move || {
+                        black_box(content_hash(&buf));
+                    }
+                }),
+            );
+            let blake = time_n(
+                n,
+                Box::new({
+                    let buf = buf.clone();
+                    move || {
+                        black_box(blake3::hash(&buf));
+                    }
+                }),
+            );
+            eprintln!(
+                "hash bench fill {mib:>2} MiB × {n}: content={:.0} MiB/s blake3={:.0} MiB/s",
+                mib_s(buf.len(), n, content),
+                mib_s(buf.len(), n, blake)
+            );
+            assert!(content.as_nanos() > 0 && blake.as_nanos() > 0);
+        }
+        // Incompressible: xorshift-filled buffer (not game bytes).
+        let mut buf = vec![0u8; 16 << 20];
+        let mut s: u64 = 0x1234_5678_9ABC_DEF0;
+        for chunk in buf.chunks_exact_mut(8) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            chunk.copy_from_slice(&s.to_le_bytes());
+        }
+        let n = 8;
+        let content = time_n(
+            n,
+            Box::new({
+                let buf = buf.clone();
+                move || {
+                    black_box(content_hash(&buf));
+                }
+            }),
+        );
+        let blake = time_n(
+            n,
+            Box::new({
+                let buf = buf.clone();
+                move || {
+                    black_box(blake3::hash(&buf));
+                }
+            }),
+        );
         eprintln!(
-            "hash bench 16 MiB × {n}: content={:.0} MiB/s blake3={:.0} MiB/s",
-            mib_s(content),
-            mib_s(blake)
+            "hash bench rand 16 MiB × {n}: content={:.0} MiB/s blake3={:.0} MiB/s",
+            mib_s(buf.len(), n, content),
+            mib_s(buf.len(), n, blake)
         );
         assert!(content.as_nanos() > 0 && blake.as_nanos() > 0);
     }
