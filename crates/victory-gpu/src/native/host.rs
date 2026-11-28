@@ -117,6 +117,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
     table_clean: bool,
+    /// Replay a previous command's preparation when its root/PSO/heaps match (`VICTORY_PREP_REUSE=0` off).
+    prep_reuse: bool,
+    /// Preparations reused so far ([`Self::prep_reused`]).
+    prep_reused: Cell<u64>,
     clean_tables: table_clean::CleanTables,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -540,6 +544,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fast_buffers: std::env::var("VICTORY_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("VICTORY_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
+            prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
+            prep_reused: Cell::new(0),
             clean_tables: Default::default(),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -815,6 +821,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Passes handed to the backend so far (compute, render and blit; a clear is a render pass).
     pub fn passes(&self) -> u64 {
         self.passes.get()
+    }
+
+    /// Commands whose preparation was replayed from the previous kept command in the same
+    /// submission (`VICTORY_PREP_REUSE`).
+    pub fn prep_reused(&self) -> u64 {
+        self.prep_reused.get()
     }
 
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
@@ -4078,6 +4090,142 @@ impl<B: DescriptorBackend> NativeHost<B> {
         pre
     }
 
+    /// Whether `a` and `b` share the preparation inputs that `prep` reads for a dispatch or draw
+    /// (PSO, binding, root slots, heaps, threads/groups, vertex/index addresses). Indirect and
+    /// count addresses may differ: the reuse path re-resolves those.
+    fn same_prep_inputs(a: &Cmd<B>, b: &Cmd<B>) -> bool {
+        fn roots_eq<B: GraphicsBackend>(a: &[Option<Root<B>>], b: &[Option<Root<B>>]) -> bool {
+            if a.len() != b.len() {
+                return false;
+            }
+            a.iter().zip(b).all(|(a, b)| match (a, b) {
+                (None, None) => true,
+                (Some(Root::View(x)), Some(Root::View(y))) => x == y,
+                (Some(Root::Constants(x)), Some(Root::Constants(y))) => x == y,
+                (Some(Root::Table(h, i)), Some(Root::Table(g, j))) => Rc::ptr_eq(h, g) && i == j,
+                _ => false,
+            })
+        }
+        type BoundHeaps<'a, B> = &'a (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
+        fn heaps_eq<B: GraphicsBackend>(a: BoundHeaps<'_, B>, b: BoundHeaps<'_, B>) -> bool {
+            match (&a.0, &b.0) {
+                (None, None) => {}
+                (Some(x), Some(y)) if Rc::ptr_eq(x, y) => {}
+                _ => return false,
+            }
+            match (&a.1, &b.1) {
+                (None, None) => true,
+                (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+                _ => false,
+            }
+        }
+        match (a, b) {
+            (
+                Cmd::Dispatch {
+                    pso: pa,
+                    root: ra,
+                    heaps: ha,
+                    groups: ga,
+                    threads: ta,
+                    ..
+                },
+                Cmd::Dispatch {
+                    pso: pb,
+                    root: rb,
+                    heaps: hb,
+                    groups: gb,
+                    threads: tb,
+                    ..
+                },
+            ) => {
+                // Groups may differ when the binding does not embed DISPATCH_THREADS in root args.
+                let groups_ok = ga == gb
+                    || pa.binding.as_ref().is_none_or(|b| {
+                        !b.user_data.iter().any(|u| u.slot == victory_shader::emit::DISPATCH_THREADS)
+                    });
+                Rc::ptr_eq(pa, pb)
+                    && ta == tb
+                    && groups_ok
+                    && heaps_eq(ha, hb)
+                    && roots_eq(ra, rb)
+            }
+            (
+                Cmd::Draw {
+                    pso: pa,
+                    binding: ba,
+                    root: ra,
+                    heaps: ha,
+                    targets: ta,
+                    vertex: va,
+                    index: ia,
+                    state: sa,
+                    call: ca,
+                    ..
+                },
+                Cmd::Draw {
+                    pso: pb,
+                    binding: bb,
+                    root: rb,
+                    heaps: hb,
+                    targets: tb,
+                    vertex: vb,
+                    index: ib,
+                    state: sb,
+                    call: cb,
+                    ..
+                },
+            ) => {
+                Rc::ptr_eq(pa, pb)
+                    && match (ba, bb) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+                        _ => false,
+                    }
+                    && sa == sb
+                    && ca == cb
+                    && va == vb
+                    && ia == ib
+                    && heaps_eq(ha, hb)
+                    && roots_eq(ra, rb)
+                    && ta.color.len() == tb.color.len()
+                    && ta.color.iter().zip(&tb.color).all(|(x, y)| Rc::ptr_eq(x, y))
+                    && match (&ta.depth, &tb.depth) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// Replay `prev` for `cmd` when only the indirect/count record differs (or nothing does).
+    fn reuse_prep(&self, cmd: &Cmd<B>, prev: &Prep<B>) -> Result<Prep<B>, String> {
+        let mut p = prev.clone();
+        match cmd {
+            Cmd::Dispatch {
+                indirect, count, ..
+            }
+            | Cmd::Draw {
+                indirect, count, ..
+            } => {
+                if let Some(a) = indirect {
+                    p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
+                } else {
+                    p.indirect = None;
+                }
+                if let Some((a, index)) = count {
+                    let (b, at) = self.resolve_or_alias(*a, 4)?;
+                    p.count = Some((b, at, *index));
+                } else {
+                    p.count = None;
+                }
+            }
+            _ => {}
+        }
+        Ok(p)
+    }
+
     /// The preparations of records 1 to n - 1 of `cmd` ([`Cmd::Draw::records`]), from `p`, the
     /// first's: each its own record, resolved as the first's, and count index.
     fn more_records(&self, cmd: &Cmd<B>, p: &Prep<B>) -> Vec<Result<Prep<B>, String>> {
@@ -4317,7 +4465,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // encode+commit (#461).
         let timing = env_set!("VICTORY_SUBMIT_TIMING");
         let t0 = timing.then(std::time::Instant::now);
+        #[cfg(target_os = "macos")]
+        let follow = Timer::new(Metric::Follow);
         self.follow_title_pages();
+        #[cfg(target_os = "macos")]
+        drop(follow);
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
@@ -4354,6 +4506,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // the last kept one.
         let mut cut: Vec<bool> = Vec::new();
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
+        // Last kept command and its prep, for `VICTORY_PREP_REUSE` (default on).
+        let mut last_kept: Option<(&Cmd<B>, usize)> = None;
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
         // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
@@ -4405,7 +4559,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
-            let prepared = self.prep(c, &mut heap_ranges);
+            let prepared = match last_kept {
+                Some((prev, pi))
+                    if self.prep_reuse
+                        && matches!(c, Cmd::Dispatch { .. } | Cmd::Draw { .. })
+                        && Self::same_prep_inputs(prev, c) =>
+                {
+                    self.prep_reused.set(self.prep_reused.get() + 1);
+                    #[cfg(target_os = "macos")]
+                    frame_time::count(Metric::PrepReuse, 1);
+                    self.reuse_prep(c, &preps[pi])
+                }
+                _ => self.prep(c, &mut heap_ranges),
+            };
             #[cfg(target_os = "macos")]
             if noted {
                 self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
@@ -4423,14 +4589,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // The other records of an `ExecuteIndirect`: the same preparation, each with
                     // its own record (and count index), as if recorded one by one.
                     let more = self.more_records(c, &p);
+                    let idx = preps.len();
                     cmds.push(c);
                     preps.push(p);
+                    last_kept = Some((c, idx));
                     for q in more {
                         match q {
                             Ok(q) => {
                                 cut.push(false);
+                                let idx = preps.len();
                                 cmds.push(c);
                                 preps.push(q);
+                                last_kept = Some((c, idx));
                             }
                             Err(e) => {
                                 self.unmapped.set(self.unmapped.get() + 1);
@@ -4507,6 +4677,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(prep);
 
+        #[cfg(target_os = "macos")]
+        let group = Timer::new(Metric::Group);
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.
         let pre = self.twin_copies_before(&cmds, &mut cut);
@@ -4534,25 +4706,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             i = j;
         }
 
-        // Every pool buffer the work reaches is resident for the queue's work from now on (once).
-        let mut buffers: Vec<&B::Buffer> = Vec::new();
-        for p in &preps {
-            buffers.extend(p.bufs.iter().map(|b| &**b));
-            buffers.extend(p.vertex.iter().map(|(_, buffer, _)| &**buffer));
-            buffers.extend(p.index.iter().map(|b| &*b.0));
-            buffers.extend(p.blit.iter().map(|b| &*b.0));
-            buffers.extend(p.indirect.iter().map(|b| &*b.0));
-            buffers.extend(p.count.iter().map(|b| &*b.0));
-        }
-        if let Err(e) = self.backend.make_resident(queue, &buffers) {
-            tracing::warn!(error = %e, "pool buffers were not made resident");
-        }
-
-        let compute: Vec<Vec<Dispatch<'_, B>>> = groups
-            .iter()
-            .map(|g| match g {
-                Group::Compute(a, b) => (*a..*b)
-                    .map(|k| {
+        // Move root args out of prep before borrowing prep buffers into passes (no RootArgs clone).
+        let mut roots: Vec<RootArgs> = preps.iter_mut().map(|p| std::mem::take(&mut p.root)).collect();
+        let mut ps_roots: Vec<Option<RootArgs>> = preps.iter_mut().map(|p| p.ps_root.take()).collect();
+        let mut compute: Vec<Vec<Dispatch<'_, B>>> = Vec::with_capacity(groups.len());
+        for g in &groups {
+            compute.push(match g {
+                Group::Compute(a, b) => {
+                    let mut batch = Vec::with_capacity(b - a);
+                    for k in *a..*b {
                         let Cmd::Dispatch {
                             pso,
                             heaps: h,
@@ -4562,9 +4724,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         else {
                             unreachable!()
                         };
-                        Dispatch {
+                        batch.push(Dispatch {
                             pipeline: &pso.pso,
-                            root: preps[k].root.clone(),
+                            root: std::mem::take(&mut roots[k]),
                             resources: preps[k].bufs.iter().map(|b| &**b).collect(),
                             heaps: match &preps[k].heap {
                                 Some(m) => Heaps {
@@ -4582,12 +4744,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             threads_per_group: pso.threads,
                             indirect: preps[k].indirect.as_ref().map(|(b, p)| (&**b, *p)),
                             count: preps[k].count.as_ref().map(|(b, p, i)| (&**b, *p, *i)),
-                        }
-                    })
-                    .collect(),
+                        });
+                    }
+                    batch
+                }
                 _ => vec![],
-            })
-            .collect();
+            });
+        }
 
         let mut passes: Vec<Pass<'_, B>> = vec![];
         for (n, g) in groups.iter().enumerate() {
@@ -4726,6 +4889,50 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     else {
                         unreachable!()
                     };
+                    let mut draws = Vec::with_capacity(b - a);
+                    for k in *a..*b {
+                        let Cmd::Draw {
+                            pso,
+                            topology,
+                            heaps: h,
+                            state,
+                            call,
+                            ..
+                        } = cmds[k]
+                        else {
+                            unreachable!()
+                        };
+                        draws.push(Draw {
+                            pipeline: &**pso,
+                            topology: *topology,
+                            state: *state,
+                            root: std::mem::take(&mut roots[k]),
+                            fragment_root: ps_roots[k].take(),
+                            object_root: None,
+                            heaps: match &preps[k].heap {
+                                Some(m) => Heaps {
+                                    resource: Some(&m.heap),
+                                    sampler: h.1.as_ref().map(|s| &s.heap),
+                                },
+                                None => heaps(h),
+                            },
+                            heap_access: HeapAccess {
+                                all_stages: preps[k].heap_all_stages,
+                                all_writes: preps[k].heap_all_writes,
+                                ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
+                            },
+                            resources: preps[k].bufs.iter().map(|b| &**b).collect(),
+                            vertex_buffers: preps[k]
+                                .vertex
+                                .iter()
+                                .map(|(slot, b, p)| (*slot, &**b, *p))
+                                .collect(),
+                            index_buffer: preps[k].index.as_ref().map(|(b, p)| (&**b, *p)),
+                            call: *call,
+                            indirect: preps[k].indirect.as_ref().map(|(b, p)| (&**b, *p)),
+                            count: preps[k].count.as_ref().map(|(b, p, i)| (&**b, *p, *i)),
+                        });
+                    }
                     Pass::Render(RenderPass {
                         color: color
                             .iter()
@@ -4739,55 +4946,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             clear: None,
                             clear_stencil: None,
                         }),
-                        draws: (*a..*b)
-                            .map(|k| {
-                                let Cmd::Draw {
-                                    pso,
-                                    topology,
-                                    heaps: h,
-                                    state,
-                                    call,
-                                    ..
-                                } = cmds[k]
-                                else {
-                                    unreachable!()
-                                };
-                                Draw {
-                                    pipeline: &**pso,
-                                    topology: *topology,
-                                    state: *state,
-                                    root: preps[k].root.clone(),
-                                    fragment_root: preps[k].ps_root.clone(),
-                                    object_root: None,
-                                    heaps: match &preps[k].heap {
-                                        Some(m) => Heaps {
-                                            resource: Some(&m.heap),
-                                            sampler: h.1.as_ref().map(|s| &s.heap),
-                                        },
-                                        None => heaps(h),
-                                    },
-                                    heap_access: HeapAccess {
-                                        all_stages: preps[k].heap_all_stages,
-                                        all_writes: preps[k].heap_all_writes,
-                                        ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
-                                    },
-                                    resources: preps[k].bufs.iter().map(|b| &**b).collect(),
-                                    vertex_buffers: preps[k]
-                                        .vertex
-                                        .iter()
-                                        .map(|(slot, b, p)| (*slot, &**b, *p))
-                                        .collect(),
-                                    index_buffer: preps[k].index.as_ref().map(|(b, p)| (&**b, *p)),
-                                    call: *call,
-                                    indirect: preps[k].indirect.as_ref().map(|(b, p)| (&**b, *p)),
-                                    count: preps[k].count.as_ref().map(|(b, p, i)| (&**b, *p, *i)),
-                                }
-                            })
-                            .collect(),
+                        draws,
                     })
                 }
             });
         }
+        #[cfg(target_os = "macos")]
+        drop(group);
+        // Every pool buffer the work reaches is resident for the queue's work from now on (once).
+        #[cfg(target_os = "macos")]
+        let resident = Timer::new(Metric::Resident);
+        let mut buffers: Vec<&B::Buffer> = Vec::new();
+        for p in &preps {
+            buffers.extend(p.bufs.iter().map(|b| &**b));
+            buffers.extend(p.vertex.iter().map(|(_, buffer, _)| &**buffer));
+            buffers.extend(p.index.iter().map(|b| &*b.0));
+            buffers.extend(p.blit.iter().map(|b| &*b.0));
+            buffers.extend(p.indirect.iter().map(|b| &*b.0));
+            buffers.extend(p.count.iter().map(|b| &*b.0));
+        }
+        if let Err(e) = self.backend.make_resident(queue, &buffers) {
+            tracing::warn!(error = %e, "pool buffers were not made resident");
+        }
+        #[cfg(target_os = "macos")]
+        drop(resident);
         self.passes.set(self.passes.get() + passes.len() as u64);
         #[cfg(target_os = "macos")]
         let _backend = Timer::new(Metric::Backend);

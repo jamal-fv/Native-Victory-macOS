@@ -1748,6 +1748,39 @@ fn a_dropped_command_between_two_dispatches_keeps_them_in_two_passes() {
     assert!(out.iter().enumerate().all(|(i, v)| *v == (i as u32 * 5 + 7) * 2), "{:?}", &out[..4]);
 }
 
+/// Consecutive identical dispatches reuse the first's preparation (`VICTORY_PREP_REUSE`, default
+/// on): same GPU result as preparing each, and `prep_reused` counts the replays.
+#[test]
+fn consecutive_identical_dispatches_reuse_prep() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 2);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[2, 3]);
+    l.set_compute_root_view(1, pool.va(0));
+    l.set_compute_root_view(2, pool.va(16384));
+    for _ in 0..8 {
+        l.dispatch((N / 64) as u32, 1, 1).unwrap();
+    }
+    let before = h.prep_reused();
+    run(&h, &[&l]);
+    assert!(
+        h.prep_reused() >= before + 7,
+        "7 of 8 identical dispatches reuse prep: before={before} after={}",
+        h.prep_reused()
+    );
+    assert_eq!(h.passes(), 1);
+    let out: Vec<u32> = pool.read(16384, N);
+    assert!(
+        out.iter().enumerate().all(|(i, v)| *v == i as u32 * 2 + 3),
+        "reused prep must match a fresh prep: {:?}",
+        &out[..4]
+    );
+}
+
 /// Two draws into the same target with a dispatch between them are two render passes, and stay two
 /// when the dispatch is dropped (it reads a root parameter nothing was set in): one encoder for
 /// both would lose the ordering of their pool-buffer accesses the backend keeps between passes.

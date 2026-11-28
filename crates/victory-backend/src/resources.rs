@@ -613,7 +613,7 @@ pub struct DepthTarget<'a, B: GraphicsBackend + ?Sized> {
     pub clear_stencil: Option<u8>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DrawCall {
     Arrays {
         vertex_count: u32,
