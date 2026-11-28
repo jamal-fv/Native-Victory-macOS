@@ -156,6 +156,7 @@ fn pass_label(metal: &Metal, pass: &Pass<'_, Metal>, kind: PassKind, cmds: u32, 
             groups,
         })
         .collect();
+    gpu_passes::log_all_pipes(cmds, gates, &pipes);
     gpu_passes::compute_label(cmds, gates, &pipes)
 }
 
