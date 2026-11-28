@@ -1150,14 +1150,12 @@ fn map_fresh_scatter(addresses: &[*mut c_void], pages: &[usize]) -> Option<(usiz
     };
     check_region(base, run * PAGE, &first);
     // If the host rejects the run, retry one page at a time so a failing scatter keeps
-    // its successful prefix. Each destination retains its own view and observer events.
+    // its successful prefix. Successful pages still extend into one view when adjacent.
     if host_map(base, run * PAGE, &first).is_err() {
         let mapped = (0..run).all(|k| map(&mut physical, base + k * PAGE, PAGE, slice_at(k)));
         return Some((run, mapped));
     }
-    for k in 0..run {
-        finish_map(&mut physical, base + k * PAGE, PAGE, slice_at(k));
-    }
+    finish_map(&mut physical, base, run * PAGE, first);
     Some((run, true))
 }
 
@@ -1181,17 +1179,31 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         return false;
     }
     unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
+    let mut k = 0;
+    while k < len {
         if from == 0 {
             break;
         }
-        let Some(slice) = slice_at(&physical, from + k) else {
+        let Some(first) = slice_at(&physical, from + k) else {
             return false;
         };
-        check_region(to + k, PAGE, &slice);
-        if !map(&mut physical, to + k, PAGE, slice) {
+        // One map per contiguous pool run, so aliases do not leave one Mach region per page.
+        let run = PAGE
+            + (k + PAGE..len)
+                .step_by(PAGE)
+                .take_while(|&off| {
+                    slice_at(&physical, from + off).is_some_and(|s| {
+                        Arc::ptr_eq(&s.pool, &first.pool)
+                            && s.index == first.index + (off - k) / PAGE
+                    })
+                })
+                .count()
+                * PAGE;
+        check_region(to + k, run, &first);
+        if !map(&mut physical, to + k, run, first) {
             return false;
         }
+        k += run;
     }
     true
 }
@@ -1235,29 +1247,24 @@ fn record(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
         }
         physical.owners.insert(base, owner);
     }
-    for k in 0..len / PAGE {
-        let at = base + k * PAGE;
-        match physical.shown.entry(slice.key(k)) {
-            Entry::Vacant(entry) => {
-                #[cfg(windows)]
-                victory_gpu::title_memory_aliased(at, &[]);
-                entry.insert(Addresses::One(at));
-            }
-            Entry::Occupied(mut entry) => {
-                let shown = entry.get_mut();
-                // Pages shown elsewhere already: guarded here too if they are there.
-                #[cfg(windows)]
-                victory_gpu::title_memory_aliased(at, shown.as_slice());
-                shown.push(at);
-            }
-        }
-    }
+    record_pages(physical, base, len, &slice);
     physical.views.insert(base, (len, slice));
 }
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in the title's reservation (on Windows, one placeholder).
+///
+/// On macOS, when the range continues a preceding view in title address, pool
+/// offset and READ_WRITE protection, the preceding mapping is remapped once to
+/// cover both (one Mach region) instead of a second `mach_vm_map`. A later
+/// unmap, protect or decommit of part of that run splits it again.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    #[cfg(target_os = "macos")]
+    if len > 0
+        && let Some(ok) = extend_adjacent(physical, base, len, &slice)
+    {
+        return ok;
+    }
     if let Err(error) = host_map(base, len, &slice) {
         tracing::warn!(
             address = format_args!("{base:#x}"),
@@ -1272,8 +1279,113 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         let _ = unsafe { mem::unmap_over(base as *mut u8, len) };
         return false;
     }
+    #[cfg(target_os = "macos")]
+    let for_succ = slice.clone();
     finish_map(physical, base, len, slice);
+    #[cfg(target_os = "macos")]
+    absorb_successor(physical, base, len, &for_succ);
     true
+}
+
+/// Whether `[at, at + len)` is still one READ_WRITE Mach region (a protect or
+/// decommit of part of a coalesced run would have split it).
+#[cfg(target_os = "macos")]
+fn region_is_one_read_write(at: usize, len: usize) -> bool {
+    mem::query(at).is_some_and(|r| {
+        r.protect == Protect::READ_WRITE && r.base <= at && r.base + r.len >= at + len
+    })
+}
+
+/// Grows the view ending at `base` over `[base, base + len)` with one remap of
+/// the combined run. `None` when the range does not continue that view.
+#[cfg(target_os = "macos")]
+fn extend_adjacent(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    slice: &Slice,
+) -> Option<bool> {
+    let (&prev_at, &(prev_size, ref prev)) = physical.views.range(..base).next_back()?;
+    if prev_at + prev_size != base
+        || !Arc::ptr_eq(&prev.pool, &slice.pool)
+        || prev.index + prev_size / PAGE != slice.index
+        || !region_is_one_read_write(prev_at, prev_size)
+    {
+        return None;
+    }
+    let combined = prev_size + len;
+    if host_map(prev_at, combined, prev).is_err() {
+        return Some(false);
+    }
+    if !commit(base, len) {
+        // SAFETY: only the new pages were added; put them back to no access.
+        let _ = unsafe { mem::unmap_over(base as *mut u8, len) };
+        return Some(false);
+    }
+    let (_, prev_slice) = physical.views.remove(&prev_at).expect("predecessor view");
+    record_pages(physical, base, len, slice);
+    physical.views.insert(prev_at, (combined, prev_slice.clone()));
+    if let Some(observer) = observer() {
+        // One event for the whole run so the pool table keeps a single entry.
+        observer.mapped(
+            prev_at,
+            combined,
+            &prev_slice.pool.info,
+            prev_slice.index * PAGE,
+        );
+    }
+    absorb_successor(physical, prev_at, combined, &prev_slice);
+    Some(true)
+}
+
+/// If a view starts exactly at the end of the run just mapped and continues the
+/// same pool inside one title reservation, remap once more to join them.
+#[cfg(target_os = "macos")]
+fn absorb_successor(physical: &mut Physical, at: usize, len: usize, slice: &Slice) {
+    let Some(end) = at.checked_add(len) else {
+        return;
+    };
+    let Some((succ_size, succ)) = physical.views.remove(&end) else {
+        return;
+    };
+    let combined = len + succ_size;
+    // Do not join across two VirtualAlloc reservations (aliases can sit in adjacent ones).
+    if !Arc::ptr_eq(&succ.pool, &slice.pool)
+        || succ.index != slice.index + len / PAGE
+        || !region_is_one_read_write(end, succ_size)
+        || crate::host_posix::region_of(at, combined).is_err()
+    {
+        physical.views.insert(end, (succ_size, succ));
+        return;
+    }
+    if host_map(at, combined, slice).is_err() {
+        physical.views.insert(end, (succ_size, succ));
+        return;
+    }
+    physical.views.insert(at, (combined, slice.clone()));
+    if let Some(observer) = observer() {
+        observer.mapped(at, combined, &slice.pool.info, slice.index * PAGE);
+    }
+}
+
+/// Where each page of `[base, base + len)` shows; the caller owns the view entry.
+fn record_pages(physical: &mut Physical, base: usize, len: usize, slice: &Slice) {
+    for k in 0..len / PAGE {
+        let at = base + k * PAGE;
+        match physical.shown.entry(slice.key(k)) {
+            Entry::Vacant(entry) => {
+                #[cfg(windows)]
+                victory_gpu::title_memory_aliased(at, &[]);
+                entry.insert(Addresses::One(at));
+            }
+            Entry::Occupied(mut entry) => {
+                let shown = entry.get_mut();
+                #[cfg(windows)]
+                victory_gpu::title_memory_aliased(at, shown.as_slice());
+                shown.push(at);
+            }
+        }
+    }
 }
 
 fn host_map(base: usize, len: usize, slice: &Slice) -> std::io::Result<()> {
@@ -1587,15 +1699,15 @@ mod tests {
             1
         );
         assert_eq!(maps(), before);
-        // The GPU's page-mapping copy, made twice: the second maps nothing.
+        // Contiguous alias pages are one host map (one run), not one per page.
         assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
-        assert_eq!(maps(), before + 2);
+        assert_eq!(maps(), before + 1);
         assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
         assert!(map_alias(at(b, 1) as u64, at(a, 1) as u64, PAGE as u64));
-        assert_eq!(maps(), before + 2);
+        assert_eq!(maps(), before + 1);
         // Another page, or one page of the range changed, maps again.
         assert!(map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
-        assert_eq!(maps(), before + 3);
+        assert_eq!(maps(), before + 2);
         // SAFETY: both mapped read-write, showing the second page.
         unsafe {
             at(a, 1).cast::<u8>().write(6);
@@ -1604,7 +1716,7 @@ mod tests {
         // Pages swapped at `a`: both differ, so both map again.
         let swapped = [pages[1], pages[0]];
         assert_eq!(XMemMapPhysicalPages(a, 2, swapped.as_ptr()), a);
-        assert_eq!(maps(), before + 5);
+        assert_eq!(maps(), before + 4);
         // SAFETY: mapped read-write; `a` shows the second page now.
         assert_eq!(unsafe { a.cast::<u8>().read() }, 6);
         for p in [a, b] {
@@ -1732,6 +1844,112 @@ mod tests {
         assert!(mapped(a));
         assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// Mach regions covering `[at, at + len)`.
+    #[cfg(target_os = "macos")]
+    fn region_count(at: usize, len: usize) -> usize {
+        let end = at + len;
+        let mut n = 0;
+        let mut cur = at;
+        while cur < end {
+            let Some(r) = mem::next_region(cur) else {
+                break;
+            };
+            if r.base >= end {
+                break;
+            }
+            n += 1;
+            cur = r.base.saturating_add(r.len).max(cur + 1);
+        }
+        n
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn adjacent_page_maps_coalesce_into_one_view_and_region() {
+        let pages = allocate(4);
+        let a = reserve(4);
+        let base = a as usize;
+        let view_at = |at| physical().views.get(&at).map(|(len, _)| *len);
+        let before = MAPS.with(std::cell::Cell::get);
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        assert_eq!(
+            XMemMapPhysicalPages(at(a, 1), 1, pages[1..].as_ptr()),
+            at(a, 1)
+        );
+        assert_eq!(
+            XMemMapPhysicalPages(at(a, 2), 1, pages[2..].as_ptr()),
+            at(a, 2)
+        );
+        // First map + two extends (each a remap of the growing run).
+        assert_eq!(MAPS.with(std::cell::Cell::get) - before, 3);
+        assert_eq!(
+            view_at(base),
+            Some(3 * PAGE),
+            "adjacent same-pool pages must be one view"
+        );
+        assert!(view_at(base + PAGE).is_none());
+        assert!(view_at(base + 2 * PAGE).is_none());
+        let regions = region_count(base, 3 * PAGE);
+        assert!(
+            regions <= 2,
+            "coalesced run should be ~1 Mach region, got {regions}"
+        );
+        // Unmap of the middle splits the run (split-on-unmap).
+        assert_eq!(
+            XMemMapPhysicalPages(at(a, 1), 1, std::ptr::null()),
+            at(a, 1)
+        );
+        assert!(!mapped(at(a, 1)));
+        assert!(mapped(a) && mapped(at(a, 2)));
+        assert_eq!(view_at(base), Some(PAGE));
+        assert_eq!(view_at(base + 2 * PAGE), Some(PAGE));
+        // Protect of one end must not change the other.
+        // SAFETY: both ends remain mapped.
+        unsafe { mem::protect(a.cast(), PAGE, Protect::READ) }.unwrap();
+        assert_eq!(mem::query(base).unwrap().protect, Protect::READ);
+        assert_eq!(
+            mem::query(base + 2 * PAGE).unwrap().protect,
+            Protect::READ_WRITE
+        );
+        // A page mapped after a protect split must not remake the READ pages as RW.
+        assert_eq!(
+            XMemMapPhysicalPages(at(a, 1), 1, pages[1..].as_ptr()),
+            at(a, 1)
+        );
+        assert_eq!(mem::query(base).unwrap().protect, Protect::READ);
+        assert!(mapped(at(a, 1)));
+        assert_eq!(XMemMapPhysicalPages(a, 4, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn decommit_over_a_coalesced_run_keeps_pool_views_no_access() {
+        let pages = allocate(3);
+        let a = reserve(3);
+        let base = a as usize;
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        assert_eq!(physical().views.get(&base).map(|(len, _)| *len), Some(3 * PAGE));
+        assert!(decommit(base + PAGE, PAGE));
+        assert_eq!(
+            physical().views.get(&base).map(|(len, _)| *len),
+            Some(3 * PAGE),
+            "decommit does not drop the view"
+        );
+        assert_eq!(
+            mem::query(base + PAGE).unwrap().protect,
+            Protect::NO_ACCESS
+        );
+        assert!(mapped(a) && mapped(at(a, 2)));
+        // SAFETY: ends stay read-write.
+        unsafe {
+            a.cast::<u8>().write(1);
+            at(a, 2).cast::<u8>().write(2);
+        }
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     #[cfg(target_os = "macos")]
