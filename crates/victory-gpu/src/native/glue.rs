@@ -981,6 +981,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     frame_time::report();
+    victory_metal::gpu_passes::report();
 }
 
 /// Window-title HUD: frames presented, draws recorded, draws dropped, GPU µs (0 until metal exposes it).
