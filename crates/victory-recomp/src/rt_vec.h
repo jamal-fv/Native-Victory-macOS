@@ -300,8 +300,12 @@ static inline Y h_vpermd(Y idx, Y t) {
 /* Masked moves: lanes whose mask sign bit is clear are neither read nor written. */
 static inline X128 h_maskld_d(const u8 *p, X128 m) { X128 r; LP(4) r.d[k] = (m.d[k] >> 31) ? ld32(p + 4 * k) : 0; return r; }
 static inline X128 h_maskld_q(const u8 *p, X128 m) { X128 r; LP(2) r.q[k] = (m.q[k] >> 63) ? ld64(p + 8 * k) : 0; return r; }
-static inline void h_maskst_d(u8 *p, X128 m, X128 v) { LP(4) if (m.d[k] >> 31) st32(p + 4 * k, v.d[k]); }
-static inline void h_maskst_q(u8 *p, X128 m, X128 v) { LP(2) if (m.q[k] >> 63) st64(p + 8 * k, v.q[k]); }
+static inline void h_maskst_d(u8 *p, X128 m, X128 v) {
+  LP(4) if (m.d[k] >> 31) { rt_note_store_n(p + 4 * k, 4); st32(p + 4 * k, v.d[k]); }
+}
+static inline void h_maskst_q(u8 *p, X128 m, X128 v) {
+  LP(2) if (m.q[k] >> 63) { rt_note_store_n(p + 8 * k, 8); st64(p + 8 * k, v.q[k]); }
+}
 
 /* ---- FMA: a*b + c with one rounding. `ng` negates the product, `sc` the addend. ---- */
 /* The x86 default NaN (negative) when the result is NaN and no input was. */

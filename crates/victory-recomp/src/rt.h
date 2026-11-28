@@ -106,6 +106,17 @@ void rt_fault_install(RtFaultHook hook);
 /* Write-watch reopen before SEH: non-zero ⇒ page opened, retry at pc (aarch64; x86 uses seh/signal). */
 typedef int (*RtWatchHook)(u64 addr, u64 pc);
 void rt_watch_install(RtWatchHook hook);
+/* Store hook (reports/arm-store-hook.md): mark dirty pages on shared stores without mprotect.
+ * `dirty` is called at most once per page per arm (open-once). Arm with the watched [start,end) ranges
+ * and the OS page size; empty n or clear() disarms. Returns 0 if the range table could not hold them. */
+typedef void (*RtDirtyFn)(u64 page);
+void rt_store_hook_install(RtDirtyFn dirty);
+int rt_store_hook_arm(const u64 *starts, const u64 *ends, unsigned n, u64 page);
+void rt_store_hook_clear(void);
+int rt_store_hook_armed(void);
+int rt_store_hook_overflowed(void);
+void rt_note_store_n(u8 *p, u64 n);
+static inline void rt_note_store(u8 *p) { rt_note_store_n(p, 1); }
 /* Per-thread guest state: the TEB `gs:` addresses and the guest stack [lo, hi). A thread that never calls this
  * gets a zeroed TEB and a 1 MiB stack on first use. */
 void rt_thread_init(u8 *gs_base, u8 *stack_lo, u8 *stack_hi);
@@ -157,43 +168,51 @@ static inline X128 o_ldx16(const u8 *p) { X128 r; r.q[0] = r.q[1] = 0; r.w[0] = 
 static inline X128 o_ldx32(const u8 *p) { X128 r; r.q[0] = r.q[1] = 0; r.d[0] = o_ld32(p); return r; }
 static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0; return r; }
 #define sld8 o_ld8
-#define sst8 o_st8
 #define sld16 o_ld16
 #define sld32 o_ld32
 #define sld64 o_ld64
-#define sst16 o_st16
-#define sst32 o_st32
-#define sst64 o_st64
 #define sld128 o_ld128
-#define sst128 o_st128
 #define sldf o_ldf
 #define sldg o_ldg
-#define sstf o_stf
-#define sstg o_stg
 #define sldx8 o_ldx8
 #define sldx16 o_ldx16
 #define sldx32 o_ldx32
 #define sldx64 o_ldx64
+#define RT_RAW_SST8 o_st8
+#define RT_RAW_SST16 o_st16
+#define RT_RAW_SST32 o_st32
+#define RT_RAW_SST64 o_st64
+#define RT_RAW_SST128 o_st128
+#define RT_RAW_SSTF o_stf
+#define RT_RAW_SSTG o_stg
 #else
 #define sld8 ld8
-#define sst8 st8
 #define sld16 ld16
 #define sld32 ld32
 #define sld64 ld64
-#define sst16 st16
-#define sst32 st32
-#define sst64 st64
 #define sld128 ld128
-#define sst128 st128
 #define sldf ldf
 #define sldg ldg
-#define sstf stf
-#define sstg stg
 #define sldx8 ldx8
 #define sldx16 ldx16
 #define sldx32 ldx32
 #define sldx64 ldx64
+#define RT_RAW_SST8 st8
+#define RT_RAW_SST16 st16
+#define RT_RAW_SST32 st32
+#define RT_RAW_SST64 st64
+#define RT_RAW_SST128 st128
+#define RT_RAW_SSTF stf
+#define RT_RAW_SSTG stg
 #endif
+/* Shared stores: note then store. When the store hook is disarmed, rt_note_store_n is a single NT branch. */
+static inline void sst8(u8 *p, u64 v) { rt_note_store_n(p, 1); RT_RAW_SST8(p, v); }
+static inline void sst16(u8 *p, u64 v) { rt_note_store_n(p, 2); RT_RAW_SST16(p, v); }
+static inline void sst32(u8 *p, u64 v) { rt_note_store_n(p, 4); RT_RAW_SST32(p, v); }
+static inline void sst64(u8 *p, u64 v) { rt_note_store_n(p, 8); RT_RAW_SST64(p, v); }
+static inline void sst128(u8 *p, X128 v) { rt_note_store_n(p, 16); RT_RAW_SST128(p, v); }
+static inline void sstf(u8 *p, float v) { rt_note_store_n(p, 4); RT_RAW_SSTF(p, v); }
+static inline void sstg(u8 *p, double v) { rt_note_store_n(p, 8); RT_RAW_SSTG(p, v); }
 
 #define MASK(n) ((n) == 64 ? ~0ull : ((1ull << (n)) - 1))
 static inline u64 sx(u64 v, int bits) { return (u64)((s64)(v << (64 - bits)) >> (64 - bits)); }
