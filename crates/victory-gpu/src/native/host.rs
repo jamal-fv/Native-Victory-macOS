@@ -244,7 +244,8 @@ const NOT_MAPPED: &str = "is not in a mapped pool";
 /// The host's side of the pool-offset contract ([`super::addr`]).
 /// A buffer over a title range whose 64 KiB pages come from several pools, or from places of one
 /// pool that are not next to each other: an alias of those pages side by side
-/// (`ComputeBackend::wrap_title_span`).
+/// (`ComputeBackend::wrap_title_span`), or a no-copy wrap of the title's own VA when that range is
+/// already mapped in this process (`wrap_title_memory`, `pieces == 0`).
 struct Span<B: GraphicsBackend> {
     buf: Rc<B::Buffer>,
     /// Where the alias is mapped: title address `start + n` is `base + n`.
@@ -256,6 +257,9 @@ struct Span<B: GraphicsBackend> {
     /// Which buffer this is of those made for the range: a heap entry written for another one
     /// shows a buffer since replaced.
     version: u64,
+    /// `mach_vm_remap` pieces in a [`victory_metal::mem::Stitch`] (one VM region each on macOS);
+    /// `0` when the span wraps the title's own already-mapped VA instead.
+    pieces: usize,
 }
 
 /// How many submissions a replaced span buffer outlives the rewrite of the heap entries that
@@ -288,6 +292,44 @@ fn span_may_go(at: u64, mark: Option<u64>, now: u64, done: impl FnOnce(u64) -> b
         Some(mark) => done(mark),
         None => at + SPAN_GRACE <= now,
     }
+}
+
+/// Whether `layout` covers `[start, start + size)` with no title-address gaps.
+fn covering_gapless(layout: &[(usize, usize, usize, usize)], start: usize, size: usize) -> bool {
+    let mut at = start;
+    for &(a, n, ..) in layout {
+        if a != at {
+            return false;
+        }
+        at = match at.checked_add(n) {
+            Some(next) => next,
+            None => return false,
+        };
+    }
+    at == start.saturating_add(size)
+}
+
+/// Whether `[start, start + size)` is mapped readable in this process (title VA is local).
+fn title_range_mapped(start: usize, size: usize) -> bool {
+    use victory_platform::mem::{Protect, query};
+    let Some(end) = start.checked_add(size.max(1)) else {
+        return false;
+    };
+    let mut at = start;
+    while at < end {
+        let Some(r) = query(at) else {
+            return false;
+        };
+        if r.protect.0 & Protect::READ.0 == 0 {
+            return false;
+        }
+        let next = r.base.saturating_add(r.len);
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
 }
 
 /// The most heap entries with a view of unmapped memory that are tried again when the pool table
@@ -1103,19 +1145,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
             s.generation = generation;
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
         }
-        let pieces: Vec<(usize, *mut u8, usize)> =
-            layout.iter().map(|&(at, n, _, from)| (at - start, from as *mut u8, n)).collect();
-        // A backend without such buffers leaves the range as unreachable as it was (the command
-        // is dropped and counted with the unmapped ones).
-        let (buf, base) = self.backend.wrap_title_span(size, &pieces).map_err(|e| {
-            tracing::debug!(error = %e, "no buffer over a title range of several pool runs");
-            unmapped()
-        })?;
-        let buf = Rc::new(buf);
         let mapped: usize = layout.iter().map(|p| p.1).sum();
         let mut pools: Vec<usize> = layout.iter().map(|p| p.2).collect();
         pools.sort_unstable();
         pools.dedup();
+        // Gapless + mapped title VA: wrap it (no Stitch regions). Else pool-pointer stitch (#639).
+        let gapless = covering_gapless(&layout, start, size);
+        let (buf, base, piece_count) = if gapless && title_range_mapped(start, size) {
+            match self.backend.wrap_title_memory(start as *mut u8, size) {
+                Ok(buf) => (Rc::new(buf), start as *mut u8, 0usize),
+                Err(e) => {
+                    tracing::debug!(error = %e, "title VA wrap refused; stitching pool pieces");
+                    let pieces: Vec<(usize, *mut u8, usize)> =
+                        layout.iter().map(|&(at, n, _, from)| (at - start, from as *mut u8, n)).collect();
+                    let (buf, base) = self.backend.wrap_title_span(size, &pieces).map_err(|e| {
+                        tracing::debug!(error = %e, "no buffer over a title range of several pool runs");
+                        unmapped()
+                    })?;
+                    (Rc::new(buf), base, pieces.len())
+                }
+            }
+        } else {
+            let pieces: Vec<(usize, *mut u8, usize)> =
+                layout.iter().map(|&(at, n, _, from)| (at - start, from as *mut u8, n)).collect();
+            // A backend without such buffers leaves the range as unreachable as it was (the command
+            // is dropped and counted with the unmapped ones).
+            let (buf, base) = self.backend.wrap_title_span(size, &pieces).map_err(|e| {
+                tracing::debug!(error = %e, "no buffer over a title range of several pool runs");
+                unmapped()
+            })?;
+            (Rc::new(buf), base, pieces.len())
+        };
         let made = self.spans_made.get() + 1;
         self.spans_made.set(made);
         if made <= 64 || made.is_power_of_two() {
@@ -1123,13 +1183,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 start = format!("{start:#x}"),
                 size = format!("{size:#x}"),
                 mapped = format!("{mapped:#x}"),
-                pieces = pieces.len(),
+                pieces = piece_count,
                 pools = pools.len(),
+                title_wrap = piece_count == 0,
                 made,
                 "a title range over several pool runs is shown through a buffer of its own"
             );
         }
-        if let Some(old) = spans.insert((start, size), Span { buf: buf.clone(), base, layout, generation, version: made }) {
+        if let Some(old) = spans.insert(
+            (start, size),
+            Span {
+                buf: buf.clone(),
+                base,
+                layout,
+                generation,
+                version: made,
+                pieces: piece_count,
+            },
+        ) {
             self.retired_spans.borrow_mut().push_back((self.submissions.get(), self.backend.work_mark(), old.buf));
         }
         Ok((buf, base.wrapping_add(a - start).cast_const(), ((start, size), made)))
@@ -1453,11 +1524,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// own pages (aliases of title pages: no memory of their own either), the host's own buffers
     /// (committed and heap-placed resources: memory of their own), released pools still held for
     /// work in flight, depth textures and twins, Metal's whole count, and descriptor-heap
-    /// asked-vs-allocated (title `NumDescriptors` vs Metal `HEAP_VIEWS` padding, #639).
+    /// asked-vs-allocated (title `NumDescriptors` vs Metal `HEAP_VIEWS` padding, #639). Span lines
+    /// split title wraps (`pieces=0`) from Stitch remaps (one anonymous VM region per piece).
     pub(crate) fn buffer_breakdown(&self) -> String {
         let mib = |b: u64| b >> 20;
         let pools = self.buffers.borrow().len();
         let tables = self.memory.mappings().1;
+        let mapping_n = tables.len();
         let mut pool_lens: HashMap<usize, usize> = HashMap::new();
         for (_, _, p, _) in &tables {
             pool_lens.insert(p.id, p.len);
@@ -1465,6 +1538,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pool_bytes: u64 = pool_lens.values().map(|&l| l as u64).sum();
         let spans = self.spans.borrow();
         let span_bytes: u64 = spans.keys().map(|&(_, size)| size as u64).sum();
+        let stitch_spans = spans.values().filter(|s| s.pieces > 0).count();
+        let stitch_pieces: u64 = spans.values().map(|s| s.pieces as u64).sum();
+        let title_wrap_spans = spans.values().filter(|s| s.pieces == 0).count();
         let retired = self.retired_spans.borrow().len();
         let aliases = self.aliases.borrow();
         let alias_bytes: u64 = aliases.keys().map(|&(b, e)| e - b).sum();
@@ -1494,7 +1570,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 + h.images.borrow().of.pages_made();
         }
         format!(
-            "metal allocated {} MiB; title pools mapped {} ({} MiB), wrapped {pools}; span buffers {} ({} MiB of title pages), replaced and kept {retired}; wraps of title pages {} ({} MiB); host buffers {} ({} MiB, {own_wrapped} wrapped); released pools held for work in flight {held_pools} in {} batches; depth textures {} ({} MiB), twins {} ({} MiB); resource heaps {heap_n}: title asked {} entries ({} MiB), Metal {} ({} MiB), dense entry pages {entry_pages}",
+            "metal allocated {} MiB; title pools mapped {} ({} MiB, {mapping_n} mappings), wrapped {pools}; span buffers {} ({} MiB of title pages; {stitch_spans} stitched with {stitch_pieces} pieces, {title_wrap_spans} title wraps), replaced and kept {retired}; wraps of title pages {} ({} MiB); host buffers {} ({} MiB, {own_wrapped} wrapped); released pools held for work in flight {held_pools} in {} batches; depth textures {} ({} MiB), twins {} ({} MiB); resource heaps {heap_n}: title asked {} entries ({} MiB), Metal {} ({} MiB), dense entry pages {entry_pages}",
             mib(self.backend.allocated_bytes()),
             pool_lens.len(), mib(pool_bytes),
             spans.len(), mib(span_bytes),

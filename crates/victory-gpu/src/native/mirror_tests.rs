@@ -975,8 +975,7 @@ fn a_pool_run_view_is_followed_by_the_quick_and_the_general_mirror_alike() {
     }
 }
 
-/// The title VA is a page-table key, not necessarily a pointer this process can dereference.
-/// The merge tried wrap_title_memory(VA, ...) here before trying the pool-backed span.
+/// Unmapped title VA (unit-test page-table keys): stitch pool pointers, never wrap the VA.
 #[test]
 fn a_two_pool_view_uses_pool_pointers_and_keeps_replaced_spans() {
     let h = NativeHost::new(Recording::default());
@@ -1019,6 +1018,59 @@ fn a_two_pool_view_uses_pool_pointers_and_keeps_replaced_spans() {
     h.execute(&(), &[], &[], &[]).unwrap();
     assert_eq!(heap.heap.borrow()[&0].1, 0, "a span without its starting page is null");
     assert!(heap.spanned.borrow().is_empty());
+}
+
+/// Gapless mapped title VA wraps that VA (no Stitch). Without the preference: 2 stitch pieces (#639).
+#[test]
+fn a_mapped_gapless_title_range_wraps_instead_of_stitching() {
+    unsafe extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+    let h = NativeHost::new(Recording::default());
+    const PAGE: usize = 65536;
+    // Span keys are 64 KiB title pages; reserve extra and align up (mmap is only host-page aligned).
+    // SAFETY: anonymous private mapping.
+    let raw = unsafe { mmap(std::ptr::null_mut(), 3 * PAGE, 3, 0x1002, -1, 0) };
+    assert!(!raw.is_null() && raw as isize != -1);
+    let va = (raw as usize + PAGE - 1) & !(PAGE - 1);
+    let pools: Vec<_> = (0..2)
+        .map(|i| PoolInfo {
+            id: i + 41,
+            base: 0x1000_4000 + i * 2 * PAGE,
+            len: 2 * PAGE,
+            memory_entry: None,
+        })
+        .collect();
+    h.memory.mapped(va, PAGE, &pools[0], PAGE);
+    h.memory.mapped(va + PAGE, PAGE, &pools[1], 0);
+    let records = [0u32; 8];
+    let start = records.as_ptr() as u64;
+    let _heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    let at = (va + PAGE - 8) as u64;
+    (view[1], view[4], view[8], view[10], view[11]) = (1, 64, 1, at as u32, (at >> 32) as u32);
+    crate::descriptor::create_placed_uav(std::ptr::null(), &resource, &view, start);
+    assert!(h.mirror(start).unwrap());
+    assert!(
+        h.backend.spans.borrow().is_empty(),
+        "mapped gapless title VA must not stitch pool pieces"
+    );
+    assert_eq!(h.backend.wraps.borrow().as_slice(), &[(va, 2 * PAGE)]);
+    let key = (va, 2 * PAGE);
+    assert_eq!(h.spans.borrow()[&key].pieces, 0);
+    unsafe {
+        munmap(raw, 3 * PAGE);
+    }
+}
+
+#[test]
+fn covering_gapless_requires_contiguous_title_runs() {
+    assert!(super::covering_gapless(&[(100, 50, 1, 0), (150, 50, 1, 50)], 100, 100));
+    assert!(!super::covering_gapless(&[(100, 50, 1, 0), (160, 40, 1, 50)], 100, 100));
+    assert!(!super::covering_gapless(&[], 100, 100));
 }
 
 /// A replaced span buffer is let go once the work submitted before it was replaced has finished,

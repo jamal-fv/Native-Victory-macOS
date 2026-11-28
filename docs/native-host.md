@@ -2483,9 +2483,13 @@ of its first 64 KiB non-zero). The host nulled it, so the culler read all-zero i
 9936 (52 MB) was nulled too.
 
 Title memory is mapped at its own addresses in this process. A view whose range the title maps
-without a gap, but not as one run of a pool, now wraps those addresses (`NativeHost::title_alias`:
-the backend's `wrap_title_memory` over whole 16 KiB host pages, the alignment the no-copy wrap
-needs). The wrap is an allocation the heap entry names, so it is resident as the pool buffers are,
+without a gap, but not as one run of a pool, is shown through a span (`NativeHost::span`) that
+**wraps those title addresses** when the range is mapped readable here (`wrap_title_memory`,
+`pieces=0`): a `Stitch` of pool pointers (`wrap_title_span`, one `mach_vm_remap` per 64 KiB piece)
+is kept only for unmapped / non-local title VAs and for ranges with gaps. Stitching a gapless
+world arena used to leave tens of thousands of untagged `VM_ALLOCATE` regions (~73 KiB average)
+for the process life (#639). `title_alias` still wraps 16 KiB host pages for resolve paths that
+never enter `span`. The wrap is an allocation the heap entry names, so it is resident as the pool buffers are,
 with residency sets or by per-encoder naming (`heap_entry`). A wrap is reused while the mappings
 under it are the same (`PoolTable::signature`, a hash of the mappings the range crosses), made
 again when they change. Every wrap a heap entry shows stays in that cache, with 64 others at most,

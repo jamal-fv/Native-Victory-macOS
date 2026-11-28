@@ -187,3 +187,71 @@ impl Drop for Stitch {
         unsafe { mach_vm_deallocate(mach_task_self(), self.ptr as u64, self.len as u64) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region_count_in(ptr: *mut u8, len: usize) -> usize {
+        unsafe extern "C" {
+            fn mach_vm_region(
+                task: u32,
+                addr: *mut u64,
+                size: *mut u64,
+                flavor: i32,
+                info: *mut i32,
+                count: *mut u32,
+                object: *mut u32,
+            ) -> i32;
+        }
+        const VM_REGION_BASIC_INFO_64: i32 = 9;
+        let end = ptr as u64 + len as u64;
+        let mut at = ptr as u64;
+        let mut n = 0usize;
+        while at < end {
+            let (mut addr, mut size, mut count, mut object) = (at, 0u64, 9u32, 0u32);
+            let mut info = [0i32; 9];
+            // SAFETY: local out-params; own task.
+            let r = unsafe {
+                mach_vm_region(
+                    mach_task_self(),
+                    &mut addr,
+                    &mut size,
+                    VM_REGION_BASIC_INFO_64,
+                    info.as_mut_ptr(),
+                    &mut count,
+                    &mut object,
+                )
+            };
+            if r != 0 || addr >= end {
+                break;
+            }
+            if addr + size > at {
+                n += 1;
+            }
+            at = addr.saturating_add(size).max(at + 1);
+        }
+        n
+    }
+
+    /// Each FIXED remap splits the anonymous allocation: N pieces → about N VM regions (#639).
+    #[test]
+    fn stitch_of_n_pages_makes_about_n_vm_regions() {
+        let page = page_size();
+        let n = 64usize;
+        let src = Region::new(n * page, None).expect("source pages");
+        let pieces: Vec<_> = (0..n)
+            .map(|i| (i * page, unsafe { src.ptr.add(i * page) }, page))
+            .collect();
+        let stitch = Stitch::new(n * page, &pieces).expect("stitch");
+        let regions = region_count_in(stitch.ptr, stitch.len);
+        assert!(
+            regions >= n / 2,
+            "expected ~{n} regions from {n} remaps, got {regions}"
+        );
+        assert!(
+            regions >= n - 2,
+            "stitch should leave roughly one region per piece: {regions} for {n}"
+        );
+    }
+}

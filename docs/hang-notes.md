@@ -144,4 +144,6 @@ texture copies by kind, format and size, with Metal's own size of each; copies o
 title range, the same start, or with identical bytes; covered copies; span buffers, wraps,
 host buffers, held pools, depth textures and twins, Metal's whole count, and resource-heap
 asked-vs-allocated (title entry count vs Metal `HEAP_VIEWS` padding, plus dense entry pages
-still held after `Paged::take` reclaim, #639).
+still held after `Paged::take` reclaim, #639). Buffer lines also report pool mapping count and
+split span buffers into Stitch remaps (`N stitched with P pieces` — one anonymous VM region per
+piece on macOS) versus title VA wraps (`pieces=0`, no new regions).
