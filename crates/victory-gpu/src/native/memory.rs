@@ -137,28 +137,49 @@ impl PoolTable {
     /// build buffer views across them). A range over a gap, over two pools, or over mappings that
     /// are not next to each other in the pool is refused: one pointer cannot show it.
     pub fn resolve(&self, addr: u64, len: u64) -> Option<(PoolInfo, *const u8)> {
+        self.resolve_or_refusal(addr, len).ok()
+    }
+
+    /// Why [`Self::resolve`] refuses `[addr, addr + len)`, when it does. `None` when resolve
+    /// would succeed.
+    pub fn resolve_refusal(&self, addr: u64, len: u64) -> Option<&'static str> {
+        match self.resolve_or_refusal(addr, len) {
+            Ok(_) => None,
+            Err(reason) => Some(reason.unwrap_or("unmapped at start")),
+        }
+    }
+
+    fn resolve_or_refusal(&self, addr: u64, len: u64) -> Result<(PoolInfo, *const u8), Option<&'static str>> {
         let (addr, len) = (
-            usize::try_from(addr).ok()?,
-            usize::try_from(len.max(1)).ok()?,
+            usize::try_from(addr).ok().ok_or(None)?,
+            usize::try_from(len.max(1)).ok().ok_or(None)?,
         );
         let g = self.lock();
-        let (&at, m) = g.maps.range(..=addr).next_back()?;
+        let (&at, m) = g.maps.range(..=addr).next_back().ok_or(None)?;
         if addr >= at + m.len {
-            return None;
+            return Err(None);
         }
-        let end = addr.checked_add(len)?;
+        let end = addr.checked_add(len).ok_or(None)?;
         let (mut title_end, mut pool_end) = (at + m.len, m.offset + m.len);
         while end > title_end {
-            let next = g.maps.get(&title_end)?;
+            let Some(next) = g.maps.get(&title_end) else {
+                return Err(Some("gap in title mappings"));
+            };
             // An empty mapping continues nothing: without this the walk would not advance.
-            if next.len == 0 || next.pool != m.pool || next.offset != pool_end {
-                return None;
+            if next.len == 0 {
+                return Err(Some("empty mapping"));
+            }
+            if next.pool != m.pool {
+                return Err(Some("two pools"));
+            }
+            if next.offset != pool_end {
+                return Err(Some("pool mappings not adjacent"));
             }
             title_end += next.len;
             pool_end += next.len;
         }
-        let pool = g.pools.get(&m.pool)?;
-        Some((
+        let pool = g.pools.get(&m.pool).ok_or(None)?;
+        Ok((
             pool.clone(),
             (pool.base + m.offset + (addr - at)) as *const u8,
         ))
@@ -527,6 +548,7 @@ mod tests {
         assert_eq!(ptr as usize, p.base + 0x1_0000 + 0x20_0000);
         // A range across the hole is refused; a remap over it replaces what it showed.
         assert!(t.resolve(0x700F_FFF0, 0x20).is_none());
+        assert_eq!(t.resolve_refusal(0x700F_FFF0, 0x20), Some("gap in title mappings"));
         let q = pool(2);
         t.mapped(0x7000_0000, 0x1000, &q, 0);
         assert_eq!(t.resolve(0x7000_0010, 1).unwrap().0.id, 2);

@@ -146,4 +146,7 @@ host buffers, held pools, depth textures and twins, Metal's whole count, and res
 asked-vs-allocated (title entry count vs Metal `HEAP_VIEWS` padding, plus dense entry pages
 still held after `Paged::take` reclaim, #639). Buffer lines also report pool mapping count and
 split span buffers into Stitch remaps (`N stitched with P pieces` — one anonymous VM region per
-piece on macOS) versus title VA wraps (`pieces=0`, no new regions).
+coalesced pool run on macOS, not per 64 KiB title page) versus title VA wraps (`pieces=0`, no
+new regions). Span make lines also log `resolve_refusal` (why `PoolTable::resolve` failed) and
+`wrap_skip` (why the title-VA wrap was not taken: `title_gap` / `title_unmapped` /
+`title_wrap_refused`).

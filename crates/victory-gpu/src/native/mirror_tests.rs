@@ -1073,6 +1073,62 @@ fn covering_gapless_requires_contiguous_title_runs() {
     assert!(!super::covering_gapless(&[], 100, 100));
 }
 
+/// Contiguous pool pages coalesce into one Stitch piece per run. Without coalesce: 4 pieces (#639).
+#[test]
+fn coalesce_span_pieces_joins_contiguous_pool_runs() {
+    const PAGE: usize = 65536;
+    let base = 0x1000_0000usize;
+    // Two runs of two pages: offsets 0..2PAGE then a jump to 10PAGE..12PAGE.
+    let layout = [
+        (0x7000_0000, PAGE, 1, base),
+        (0x7000_0000 + PAGE, PAGE, 1, base + PAGE),
+        (0x7000_0000 + 2 * PAGE, PAGE, 1, base + 10 * PAGE),
+        (0x7000_0000 + 3 * PAGE, PAGE, 1, base + 11 * PAGE),
+    ];
+    let pieces = super::coalesce_span_pieces(&layout, 0x7000_0000);
+    assert_eq!(
+        pieces,
+        [
+            (0, base as *mut u8, 2 * PAGE),
+            (2 * PAGE, (base + 10 * PAGE) as *mut u8, 2 * PAGE),
+        ]
+    );
+}
+
+/// A view over two non-adjacent runs of one pool stitches two pieces, not one per page (#639).
+#[test]
+fn a_two_run_pool_view_stitches_one_piece_per_run() {
+    let h = NativeHost::new(Recording::default());
+    const PAGE: usize = 65536;
+    const VA: usize = 0x23_4560_0000;
+    let pool = PoolInfo {
+        id: 77,
+        base: 0x1000_4000,
+        len: 16 * PAGE,
+        memory_entry: None,
+    };
+    // Four title pages: two contiguous pool runs (offsets PAGE,2PAGE then 8PAGE,9PAGE).
+    h.memory.mapped(VA, PAGE, &pool, PAGE);
+    h.memory.mapped(VA + PAGE, PAGE, &pool, 2 * PAGE);
+    h.memory.mapped(VA + 2 * PAGE, PAGE, &pool, 8 * PAGE);
+    h.memory.mapped(VA + 3 * PAGE, PAGE, &pool, 9 * PAGE);
+    assert_eq!(
+        h.memory.resolve_refusal(VA as u64, (4 * PAGE) as u64),
+        Some("pool mappings not adjacent")
+    );
+    h.resolve(VA as u64, (4 * PAGE) as u64).expect("span over two pool runs");
+    assert_eq!(
+        h.backend.spans.borrow()[0],
+        [
+            (0, pool.base + PAGE, 2 * PAGE),
+            (2 * PAGE, pool.base + 8 * PAGE, 2 * PAGE),
+        ],
+        "must stitch one piece per contiguous pool run, not per title page"
+    );
+    let key = (VA, 4 * PAGE);
+    assert_eq!(h.spans.borrow()[&key].pieces, 2);
+}
+
 /// A replaced span buffer is let go once the work submitted before it was replaced has finished,
 /// however many submissions that takes: a count of submissions let it go (and its alias be
 /// unmapped) while command buffers that read it were still queued (docs/hang-notes.md). A backend

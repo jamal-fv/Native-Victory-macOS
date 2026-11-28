@@ -309,6 +309,46 @@ fn covering_gapless(layout: &[(usize, usize, usize, usize)], start: usize, size:
     at == start.saturating_add(size)
 }
 
+/// Coalesce [`PoolTable::covering`] entries into Stitch pieces: one piece per contiguous run of
+/// the same pool (title-adjacent and pool-offset-adjacent), not one per 64 KiB title page. A
+/// world arena view of three non-adjacent pool runs becomes three remaps instead of thousands
+/// (#639). Different pools never merge even if their bases sit next to each other in a fixture.
+fn coalesce_span_pieces(
+    layout: &[(usize, usize, usize, usize)],
+    start: usize,
+) -> Vec<(usize, *mut u8, usize)> {
+    let mut pieces: Vec<(usize, *mut u8, usize, usize)> = Vec::new();
+    for &(at, n, pool, from) in layout {
+        let at_off = at - start;
+        if let Some((last_at, last_from, last_n, last_pool)) = pieces.last_mut()
+            && *last_pool == pool
+            && *last_at + *last_n == at_off
+            && (*last_from as usize).saturating_add(*last_n) == from
+        {
+            *last_n += n;
+            continue;
+        }
+        pieces.push((at_off, from as *mut u8, n, pool));
+    }
+    pieces
+        .into_iter()
+        .map(|(at, from, n, _)| (at, from, n))
+        .collect()
+}
+
+/// Why a gapless title wrap was not used for a span (Stitch path instead).
+fn wrap_skip_reason(gapless: bool, mapped: bool, wrap_err: Option<&str>) -> &'static str {
+    if !gapless {
+        "title_gap"
+    } else if !mapped {
+        "title_unmapped"
+    } else if wrap_err.is_some() {
+        "title_wrap_refused"
+    } else {
+        "stitched"
+    }
+}
+
 /// Whether `[start, start + size)` is mapped readable in this process (title VA is local).
 fn title_range_mapped(start: usize, size: usize) -> bool {
     use victory_platform::mem::{Protect, query};
@@ -1149,32 +1189,42 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pools: Vec<usize> = layout.iter().map(|p| p.2).collect();
         pools.sort_unstable();
         pools.dedup();
-        // Gapless + mapped title VA: wrap it (no Stitch regions). Else pool-pointer stitch (#639).
+        let layout_pages = layout.len();
+        // Gapless + mapped title VA: wrap it (no Stitch regions). Else one Stitch remap per
+        // contiguous pool run (not per title page) so world arenas stay a handful of regions (#639).
         let gapless = covering_gapless(&layout, start, size);
-        let (buf, base, piece_count) = if gapless && title_range_mapped(start, size) {
+        let title_mapped = gapless && title_range_mapped(start, size);
+        let resolve_refusal = self.memory.resolve_refusal(start as u64, size as u64);
+        let (buf, base, piece_count, wrap_skip, wrap_err) = if title_mapped {
             match self.backend.wrap_title_memory(start as *mut u8, size) {
-                Ok(buf) => (Rc::new(buf), start as *mut u8, 0usize),
+                Ok(buf) => (Rc::new(buf), start as *mut u8, 0usize, None, None),
                 Err(e) => {
-                    tracing::debug!(error = %e, "title VA wrap refused; stitching pool pieces");
-                    let pieces: Vec<(usize, *mut u8, usize)> =
-                        layout.iter().map(|&(at, n, _, from)| (at - start, from as *mut u8, n)).collect();
+                    tracing::debug!(error = %e, "title VA wrap refused; stitching pool runs");
+                    let pieces = coalesce_span_pieces(&layout, start);
                     let (buf, base) = self.backend.wrap_title_span(size, &pieces).map_err(|e| {
                         tracing::debug!(error = %e, "no buffer over a title range of several pool runs");
                         unmapped()
                     })?;
-                    (Rc::new(buf), base, pieces.len())
+                    let n = pieces.len();
+                    (Rc::new(buf), base, n, Some(wrap_skip_reason(true, true, Some(&e))), Some(e))
                 }
             }
         } else {
-            let pieces: Vec<(usize, *mut u8, usize)> =
-                layout.iter().map(|&(at, n, _, from)| (at - start, from as *mut u8, n)).collect();
+            let pieces = coalesce_span_pieces(&layout, start);
             // A backend without such buffers leaves the range as unreachable as it was (the command
             // is dropped and counted with the unmapped ones).
             let (buf, base) = self.backend.wrap_title_span(size, &pieces).map_err(|e| {
                 tracing::debug!(error = %e, "no buffer over a title range of several pool runs");
                 unmapped()
             })?;
-            (Rc::new(buf), base, pieces.len())
+            let n = pieces.len();
+            (
+                Rc::new(buf),
+                base,
+                n,
+                Some(wrap_skip_reason(gapless, false, None)),
+                None,
+            )
         };
         let made = self.spans_made.get() + 1;
         self.spans_made.set(made);
@@ -1183,9 +1233,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 start = format!("{start:#x}"),
                 size = format!("{size:#x}"),
                 mapped = format!("{mapped:#x}"),
+                layout_pages,
                 pieces = piece_count,
                 pools = pools.len(),
                 title_wrap = piece_count == 0,
+                resolve_refusal,
+                wrap_skip,
+                wrap_err,
                 made,
                 "a title range over several pool runs is shown through a buffer of its own"
             );
@@ -1525,7 +1579,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// (committed and heap-placed resources: memory of their own), released pools still held for
     /// work in flight, depth textures and twins, Metal's whole count, and descriptor-heap
     /// asked-vs-allocated (title `NumDescriptors` vs Metal `HEAP_VIEWS` padding, #639). Span lines
-    /// split title wraps (`pieces=0`) from Stitch remaps (one anonymous VM region per piece).
+    /// split title wraps (`pieces=0`) from Stitch remaps (one anonymous VM region per coalesced
+    /// pool run).
     pub(crate) fn buffer_breakdown(&self) -> String {
         let mib = |b: u64| b >> 20;
         let pools = self.buffers.borrow().len();

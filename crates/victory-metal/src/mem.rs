@@ -254,4 +254,19 @@ mod tests {
             "stitch should leave roughly one region per piece: {regions} for {n}"
         );
     }
+
+    /// One remap of a contiguous run leaves about one region, not one per page (#639).
+    #[test]
+    fn stitch_of_one_contiguous_run_is_about_one_region() {
+        let page = page_size();
+        let n = 64usize;
+        let src = Region::new(n * page, None).expect("source pages");
+        let pieces = [(0usize, src.ptr, n * page)];
+        let stitch = Stitch::new(n * page, &pieces).expect("stitch");
+        let regions = region_count_in(stitch.ptr, stitch.len);
+        assert!(
+            regions <= 2,
+            "one contiguous remap should be ~1 region, got {regions}"
+        );
+    }
 }
