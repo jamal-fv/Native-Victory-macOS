@@ -235,6 +235,11 @@ pub(crate) fn arm(heaps: &[(usize, usize)], textures: &[(usize, usize, usize)]) 
     armed_keys.sort_unstable();
     armed_keys.dedup();
     *ARMED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = armed_keys;
+    // On aarch64 with the lift store hook registered, arm without mprotect (reports/arm-store-hook.md).
+    #[cfg(target_arch = "aarch64")]
+    victory_platform::watch::prefer_store_hook(victory_platform::watch::store_hook_available());
+    #[cfg(not(target_arch = "aarch64"))]
+    victory_platform::watch::prefer_store_hook(false);
     victory_platform::watch::watch(&ranges);
 }
 

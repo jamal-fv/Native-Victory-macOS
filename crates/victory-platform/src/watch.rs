@@ -28,6 +28,7 @@
 //! a record is the record's page.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::OnceLock;
 
 unsafe extern "C" {
     fn mprotect(addr: *mut std::ffi::c_void, len: usize, prot: i32) -> i32;
@@ -237,6 +238,33 @@ static SITES_SEEN: Sites<SITES> = Sites::new();
 static DIRTY_PAGES: Sites<DIRTY> = Sites::new();
 /// Set after a non-empty [`watch`]; remirror may trust dirty pages only then.
 static ARMED: AtomicBool = AtomicBool::new(false);
+/// Prefer the lift store hook (no `mprotect`) when a [`StoreHookBridge`] is registered.
+static PREFER_STORE_HOOK: AtomicBool = AtomicBool::new(false);
+static STORE_HOOK: OnceLock<StoreHookBridge> = OnceLock::new();
+
+/// Lift runtime callbacks for store-hook mode (`reports/arm-store-hook.md`). Registered from the
+/// aarch64 host after `victory_rt::open`.
+pub struct StoreHookBridge {
+    pub arm: fn(ranges: &[(usize, usize)], page: usize) -> bool,
+    pub clear: fn(),
+    pub overflowed: fn() -> bool,
+}
+
+pub fn register_store_hook_bridge(bridge: StoreHookBridge) {
+    let _ = STORE_HOOK.set(bridge);
+}
+
+pub fn store_hook_available() -> bool {
+    STORE_HOOK.get().is_some()
+}
+
+pub fn prefer_store_hook(on: bool) {
+    PREFER_STORE_HOOK.store(on, Ordering::Release);
+}
+
+fn store_hook_preferred() -> bool {
+    PREFER_STORE_HOOK.load(Ordering::Acquire) && STORE_HOOK.get().is_some()
+}
 
 /// The title image, whose instructions count as store sites (from the loader, at the start).
 pub fn set_image(base: usize, len: usize) {
@@ -326,10 +354,12 @@ pub fn armable_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Watches `ranges` (each `[start, end)`, read-write memory of the caller's) until the next call:
-/// publishes them, then makes their pages read-only. Pages no range covers any more are made
-/// writable again; an empty list ends the watch. Ranges that are not [`range_armable`] are skipped
-/// (not published, not protected) so dirty skips fall toward a full read for those.
+/// Watches `ranges` (each `[start, end)`, read-write memory of the caller's) until the next call.
+///
+/// Write-watch mode (default): publishes them and makes their pages read-only; a fault reopens and
+/// dirties. Store-hook mode ([`prefer_store_hook`] + bridge): publishes to the lift, leaves pages
+/// writable, and shared stores mark dirty — no `mprotect`. Ranges that are not [`range_armable`]
+/// are skipped so dirty skips fall toward a full read for those.
 pub fn watch(ranges: &[(usize, usize)]) {
     static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = WRITER.lock().unwrap_or_else(|e| e.into_inner());
@@ -341,12 +371,35 @@ pub fn watch(ranges: &[(usize, usize)]) {
         |(s, e): (usize, usize)| (s & !(page - 1))..(e.saturating_add(page - 1) & !(page - 1));
     let current = CURRENT.load(Ordering::Relaxed);
     let mut old = [(0, 0); RANGES];
-    // Only this writer writes the tables, so the one in use reads whole.
     let n = TABLES[current].read(&mut old).unwrap_or(0);
     let old = &old[..n];
-    // New interval: prior faults are spent; the host should have remirrored them already.
     clear_dirty();
-    // The table not in use: its pages are all in the one in use, whose pages the handler sees.
+
+    if store_hook_preferred() {
+        if let Some(bridge) = STORE_HOOK.get() {
+            (bridge.clear)();
+            // Drop any prior write-watch RO so title stores never fault under the hook.
+            for &r in old {
+                for at in pages(r).step_by(page) {
+                    unsafe { set(at, page, READ_WRITE) };
+                }
+            }
+            TABLES[1 - current].write(ranges);
+            CURRENT.store(1 - current, Ordering::Release);
+            ACTIVE.store(false, Ordering::Release);
+            let ok = !ranges.is_empty() && (bridge.arm)(ranges, page);
+            ARMED.store(ok, Ordering::Release);
+            if !ok {
+                TABLES[1 - current].write(&[]);
+                (bridge.clear)();
+            }
+            return;
+        }
+    }
+
+    if let Some(bridge) = STORE_HOOK.get() {
+        (bridge.clear)();
+    }
     TABLES[1 - current].write(ranges);
     if !ranges.is_empty() {
         ACTIVE.store(true, Ordering::Release);
@@ -365,7 +418,6 @@ pub fn watch(ranges: &[(usize, usize)]) {
         }
     }
     if !protect_ok {
-        // Partial arm would SIGBUS or silently look clean — fail the interval toward a full read.
         for &r in ranges {
             let p = pages(r);
             unsafe { set(p.start, p.end - p.start, READ_WRITE) };
@@ -374,12 +426,10 @@ pub fn watch(ranges: &[(usize, usize)]) {
         ARMED.store(false, Ordering::Release);
         ACTIVE.store(false, Ordering::Release);
     }
-    // Only now, with both tables readable, the pages the new ranges leave out.
     let live = if protect_ok { ranges } else { &[] };
     for &r in old.iter().filter(|r| !live.contains(r)) {
         for at in pages(r).step_by(page) {
             if !live.iter().any(|&n| pages(n).contains(&at)) {
-                // SAFETY: a page this watch made read-only; it only becomes writable again.
                 unsafe { set(at, page, READ_WRITE) };
             }
         }
@@ -411,9 +461,15 @@ pub fn armed() -> bool {
     ARMED.load(Ordering::Acquire)
 }
 
-/// Faults that did not fit in the dirty table: the host must scan every bound page.
+/// Faults / notes that did not fit in the dirty table (or the store-hook open set): full scan.
 pub fn dirty_overflowed() -> bool {
-    DIRTY_PAGES.overflow() != 0
+    if DIRTY_PAGES.overflow() != 0 {
+        return true;
+    }
+    store_hook_preferred()
+        && STORE_HOOK
+            .get()
+            .is_some_and(|b| (b.overflowed)())
 }
 
 /// Record page base `page` as dirty (tests and host writes that open a page without faulting).
