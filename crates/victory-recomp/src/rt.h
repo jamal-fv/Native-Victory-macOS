@@ -103,6 +103,9 @@ typedef void (*RtFaultHook)(const RtFault *);
 /* Installs the signal handlers; the hook runs on the faulting thread, on its stack below the fault, and must not
  * return (it dispatches the exception and ends in rt_resume, or aborts). */
 void rt_fault_install(RtFaultHook hook);
+/* Write-watch reopen before SEH: non-zero ⇒ page opened, retry at pc (aarch64; x86 uses seh/signal). */
+typedef int (*RtWatchHook)(u64 addr, u64 pc);
+void rt_watch_install(RtWatchHook hook);
 /* Per-thread guest state: the TEB `gs:` addresses and the guest stack [lo, hi). A thread that never calls this
  * gets a zeroed TEB and a 1 MiB stack on first use. */
 void rt_thread_init(u8 *gs_base, u8 *stack_lo, u8 *stack_hi);

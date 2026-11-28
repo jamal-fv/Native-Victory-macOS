@@ -139,6 +139,15 @@ pub mod arm64 {
         victory_loader::native::guest::install_resume(resume_context);
         victory_loader::native::guest::install_callback_frame(callback_frame);
         victory_rt::install_fault_hook(on_fault);
+        victory_rt::install_watch_hook(on_watch_fault);
+    }
+
+    /// Reopen a write-watched page in signal context (aarch64 `rt_host`; x86 uses `seh/signal`).
+    unsafe extern "C" fn on_watch_fault(addr: u64, pc: u64) -> i32 {
+        i32::from(
+            victory_platform::watch::active()
+                && victory_platform::watch::on_write_fault(addr as usize, pc as usize),
+        )
     }
 
     // ---- exceptions: the Windows CONTEXT over the lifted `Cpu`, faults, and the two raw imports ----

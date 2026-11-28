@@ -283,15 +283,60 @@ pub fn on_write_fault(addr: usize, rip: usize) -> bool {
     unsafe { set(at, page, READ_WRITE) }
 }
 
+/// Whether `[start, end)` is safe to arm: every page is mapped with read or write access (not
+/// reserved/NO_ACCESS, not past a mapping). Unarmable ranges are left out of [`watch`] so the host
+/// fails toward a full read instead of faulting on unmapped memory.
+pub fn range_armable(start: usize, end: usize) -> bool {
+    if end <= start {
+        return false;
+    }
+    let page = crate::mem::page_size();
+    let mut at = start & !(page - 1);
+    let last = (end - 1) & !(page - 1);
+    while at <= last {
+        let Some(r) = crate::mem::query(at) else {
+            return false;
+        };
+        // Need a committed mapping we can mprotect to READ and later reopen RW.
+        if r.protect.0 & (READ as u32 | READ_WRITE as u32) == 0 {
+            return false;
+        }
+        let page_end = match at.checked_add(page) {
+            Some(e) => e,
+            None => return false,
+        };
+        if r.base > at || r.base.saturating_add(r.len) < page_end {
+            return false;
+        }
+        if at == last {
+            break;
+        }
+        at = page_end;
+    }
+    true
+}
+
+/// Filters to armable ranges, capped at [`RANGES`].
+pub fn armable_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    ranges
+        .iter()
+        .copied()
+        .filter(|&(s, e)| range_armable(s, e))
+        .take(RANGES)
+        .collect()
+}
+
 /// Watches `ranges` (each `[start, end)`, read-write memory of the caller's) until the next call:
 /// publishes them, then makes their pages read-only. Pages no range covers any more are made
-/// writable again; an empty list ends the watch.
+/// writable again; an empty list ends the watch. Ranges that are not [`range_armable`] are skipped
+/// (not published, not protected) so dirty skips fall toward a full read for those.
 pub fn watch(ranges: &[(usize, usize)]) {
     static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let page = crate::mem::page_size();
     PAGE.store(page, Ordering::Relaxed);
-    let ranges = &ranges[..ranges.len().min(RANGES)];
+    let armed: Vec<(usize, usize)> = armable_ranges(ranges);
+    let ranges = armed.as_slice();
     let pages =
         |(s, e): (usize, usize)| (s & !(page - 1))..(e.saturating_add(page - 1) & !(page - 1));
     let current = CURRENT.load(Ordering::Relaxed);
@@ -310,21 +355,36 @@ pub fn watch(ranges: &[(usize, usize)]) {
         ARMED.store(false, Ordering::Release);
     }
     CURRENT.store(1 - current, Ordering::Release);
+    let mut protect_ok = true;
     for &r in ranges {
         let p = pages(r);
-        // SAFETY: the caller's read-write memory; a write to it faults and reopens its page.
-        unsafe { set(p.start, p.end - p.start, READ) };
+        // SAFETY: the caller's mapped memory; a write to it faults and reopens its page.
+        if !unsafe { set(p.start, p.end - p.start, READ) } {
+            protect_ok = false;
+            unsafe { set(p.start, p.end - p.start, READ_WRITE) };
+        }
+    }
+    if !protect_ok {
+        // Partial arm would SIGBUS or silently look clean — fail the interval toward a full read.
+        for &r in ranges {
+            let p = pages(r);
+            unsafe { set(p.start, p.end - p.start, READ_WRITE) };
+        }
+        TABLES[1 - current].write(&[]);
+        ARMED.store(false, Ordering::Release);
+        ACTIVE.store(false, Ordering::Release);
     }
     // Only now, with both tables readable, the pages the new ranges leave out.
-    for &r in old.iter().filter(|r| !ranges.contains(r)) {
+    let live = if protect_ok { ranges } else { &[] };
+    for &r in old.iter().filter(|r| !live.contains(r)) {
         for at in pages(r).step_by(page) {
-            if !ranges.iter().any(|&n| pages(n).contains(&at)) {
+            if !live.iter().any(|&n| pages(n).contains(&at)) {
                 // SAFETY: a page this watch made read-only; it only becomes writable again.
                 unsafe { set(at, page, READ_WRITE) };
             }
         }
     }
-    if ranges.is_empty() {
+    if live.is_empty() {
         ACTIVE.store(false, Ordering::Release);
     }
 }
@@ -469,8 +529,14 @@ mod tests {
         assert_eq!(t.read(&mut out), Some(2));
     }
 
+    /// Process-global watch / dirty tables: these tests take turns.
+    #[cfg(target_os = "macos")]
+    static WATCH_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn dirty_pages_mark_clear_and_overflow_flag() {
+        #[cfg(target_os = "macos")]
+        let _one = WATCH_TEST.lock().unwrap_or_else(|e| e.into_inner());
         clear_dirty();
         assert!(!page_dirty(0x2000));
         mark_dirty(0x2000);
@@ -482,5 +548,104 @@ mod tests {
         clear_dirty();
         assert!(!page_dirty(0x2000));
         assert!(!dirty_overflowed());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn range_armable_skips_unmapped_and_keeps_writable() {
+        use crate::mem::{self, Protect};
+        let _one = WATCH_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let page = mem::page_size();
+        // SAFETY: fresh RW mapping for this test.
+        let p = unsafe { mem::alloc(None, page, Protect::READ_WRITE) }.unwrap() as usize;
+        assert!(range_armable(p, p + page));
+        assert!(range_armable(p + 16, p + 48));
+        assert!(!range_armable(p, p), "empty");
+        assert!(!range_armable(0x10, 0x20), "unmapped low");
+        // Past the mapping: not armable.
+        assert!(!range_armable(p, p + 2 * page));
+        // SAFETY: release before NO_ACCESS check on another alloc.
+        unsafe { mem::release(p as *mut u8, page) }.unwrap();
+        assert!(!range_armable(p, p + page), "freed");
+
+        let p2 = unsafe { mem::alloc(None, page, Protect::READ_WRITE) }.unwrap() as usize;
+        // SAFETY: refuse NO_ACCESS / non-readable spans.
+        unsafe { mem::protect(p2 as *mut u8, page, Protect::NO_ACCESS) }.unwrap();
+        assert!(!range_armable(p2, p2 + page));
+        unsafe { mem::protect(p2 as *mut u8, page, Protect::READ_WRITE) }.unwrap();
+        unsafe { mem::release(p2 as *mut u8, page) }.unwrap();
+    }
+
+    /// Arm + store must reopen without the x86 SEH installer (aarch64 uses this path / rt_host hook).
+    #[cfg(all(target_os = "macos", not(windows)))]
+    #[test]
+    fn watch_arms_and_fault_reopens_without_seh_module() {
+        use crate::mem::{self, Protect};
+
+        let _one = WATCH_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        install_watch_signal_handler();
+
+        let page = mem::page_size();
+        // SAFETY: fresh memory of this test's.
+        let p = unsafe { mem::alloc(None, 2 * page, Protect::READ_WRITE) }.unwrap() as usize;
+        set_image(0, usize::MAX);
+        let range = (p + 16, p + 48);
+        assert!(range_armable(range.0, range.1));
+        watch(&[range]);
+        assert!(armed());
+        assert_eq!(
+            mem::query(p).map(|r| r.protect),
+            Some(Protect::READ),
+            "armed read-only"
+        );
+        clear_dirty();
+        // SAFETY: inside the allocation; the handler reopens for the store.
+        unsafe { ((p + 16) as *mut u64).write_volatile(0xA1B2_C3D4) };
+        assert_eq!(unsafe { ((p + 16) as *const u64).read_volatile() }, 0xA1B2_C3D4);
+        assert_eq!(
+            mem::query(p).map(|r| r.protect),
+            Some(Protect::READ_WRITE),
+            "reopened"
+        );
+        assert!(page_dirty(p & !(page - 1)));
+        watch(&[]);
+        assert!(!active());
+        // SAFETY: the allocation above.
+        unsafe { mem::release(p as *mut u8, 2 * page) }.unwrap();
+    }
+
+    /// Minimal SIGSEGV/SIGBUS → [`on_write_fault`] (same contract as aarch64 `rt_host` watch hook).
+    #[cfg(all(target_os = "macos", not(windows)))]
+    fn install_watch_signal_handler() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            #[repr(C)]
+            struct SigAction {
+                handler: usize,
+                mask: u32,
+                flags: i32,
+            }
+            unsafe extern "C" {
+                fn sigaction(signal: i32, action: *const SigAction, old: *mut SigAction) -> i32;
+            }
+            const SA_SIGINFO: i32 = 0x40;
+            unsafe extern "C" fn on_sig(_sig: i32, info: *mut u8, _uc: *mut u8) {
+                // siginfo_t.si_addr at offset 24 on Darwin.
+                let addr = unsafe { info.add(24).cast::<usize>().read() };
+                let _ = on_write_fault(addr, 0);
+            }
+            let action = SigAction {
+                handler: on_sig as *const () as usize,
+                mask: 0,
+                flags: SA_SIGINFO,
+            };
+            for sig in [10i32, 11] {
+                // SAFETY: process-wide test handler for the watch litmus only.
+                unsafe {
+                    sigaction(sig, &action, std::ptr::null_mut());
+                }
+            }
+        });
     }
 }

@@ -214,6 +214,10 @@ pub(crate) fn arm(heaps: &[(usize, usize)], textures: &[(usize, usize, usize)]) 
         if ranges.len() >= cap {
             break;
         }
+        // Skip unmapped / NO_ACCESS spans: watch would refuse them; treat as fully dirty.
+        if !victory_platform::watch::range_armable(r.0, r.1) {
+            continue;
+        }
         ranges.push(r);
     }
     if textures_ok() {
@@ -221,7 +225,7 @@ pub(crate) fn arm(heaps: &[(usize, usize)], textures: &[(usize, usize, usize)]) 
             if ranges.len() >= cap {
                 break;
             }
-            if end <= start {
+            if end <= start || !victory_platform::watch::range_armable(start, end) {
                 continue;
             }
             ranges.push((start, end));
