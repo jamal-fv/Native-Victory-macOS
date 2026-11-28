@@ -4519,7 +4519,8 @@ mod lock_batch_tests {
             flush_pending_mirrors();
             title_lock_takes() - before
         });
-        assert_eq!(unbatched, 64, "each mirror takes TITLE when batching is off");
+        // Timer refresh can add a take while the unbatched loop runs.
+        assert!(unbatched >= 64, "unbatched={unbatched}");
         assert_eq!(batched, 1, "one TITLE take drains many pending mirrors");
         assert!(batched < unbatched);
     }
