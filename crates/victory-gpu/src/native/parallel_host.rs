@@ -1,4 +1,4 @@
-//! `VICTORY_PARALLEL_HOST`: fan out independent host CPU work. Off by default. See `reports/arm-parallel.md`.
+//! `VICTORY_PARALLEL_HOST`: across-texture/host fan-out only (within-texture rayon inert — nested map-lock blow-up; `reports/harvest-conflict.md`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -11,7 +11,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Worker threads for one fan-out when [`enabled`]. `VICTORY_PARALLEL_HOST_WORKERS=<n>` caps it;
-/// otherwise `available_parallelism` (at least 1). Ignored when the flag is off.
+/// otherwise `available_parallelism − 2` (leave cores for the title), clamped 2..=16.
 pub(crate) fn workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -21,13 +21,14 @@ pub(crate) fn workers() -> usize {
             }
         }
         std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .max(1)
+            .map_or(4, |n| n.get())
+            .saturating_sub(2)
+            .clamp(2, 16)
     })
 }
 
 /// How many workers `prepare` should use. Flag off → historical six; flag on → [`workers`].
+/// Always across-texture: within-texture rayon stays inert on this tree.
 pub(crate) fn prepare_threads(job_count: usize) -> usize {
     let cap = if enabled() { workers() } else { 6 };
     cap.min(job_count.max(1)).max(1)
