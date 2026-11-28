@@ -99,6 +99,18 @@ static int litmus(void) {
   st64(mem + PAGE + 24, 7);
   if (dirty_n != 0) { fprintf(stderr, "plain st64 noted\n"); free(mem); return 9; }
 
+  /* Repeat hit on the same page: dirty once; open-table must not re-fire (TLS added-page cache). */
+  clear_dirty();
+  rt_store_hook_arm(starts, ends, 1, PAGE);
+  sst64(mem + PAGE + 32, 1);
+  sst64(mem + PAGE + 40, 2);
+  sst64(mem + PAGE + 48, 3);
+  if (dirty_n != 1) {
+    fprintf(stderr, "repeat hit dirty_n=%u (want 1)\n", dirty_n);
+    free(mem);
+    return 10;
+  }
+
   printf("litmus ok\n");
   free(mem);
   return 0;
