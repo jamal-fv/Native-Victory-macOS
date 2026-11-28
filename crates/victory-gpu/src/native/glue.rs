@@ -268,9 +268,9 @@ thread_local! {
 /// Pending device mirrors coalesced under the next TITLE take (`VICTORY_LOCK_BATCH`, default on).
 static PENDING_MIRRORS: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
 
-/// Soft flush size for singular `mirror` when no other TITLE user drains the queue.
-/// Large enough that view creation (~18k/frame) is a handful of takes, not thousands.
-const MIRROR_BATCH_LIMIT: usize = 1024;
+/// Soft flush size for singular `mirror` when no list-end/submit drain has run yet.
+/// Keeps view-creation bursts off the submit path so the GPU is not left idle behind a backlog.
+const MIRROR_BATCH_LIMIT: usize = 256;
 
 /// Soft flush size for deferred list ops (`root_table` / `dispatch`).
 /// Prefer draining on the next `with_list` for the same list (same TITLE take as the caller).
@@ -496,17 +496,18 @@ fn flush_pending_for_submit(lists: &[This]) {
     flush_pending_mirrors();
 }
 
-/// End of list recording (`Close`): apply that list's deferred ops and pending mirrors now so
-/// ExecuteCommandLists does not hold TITLE draining a backlog while the GPU idles.
+/// End of list recording (`Close`): apply that list's deferred ops now so ExecuteCommandLists
+/// does not hold TITLE draining a backlog while the GPU idles. Mirrors flush at submit/soft-limit
+/// (not every Close — Close is frequent and must stay light).
 pub(crate) fn finish_list(this: This) {
     if this.is_null() || !lock_batch_on() {
         return;
     }
     let mine = take_pending_for(this);
-    if !mine.is_empty() {
-        let _ = with_list_now(this, mine, |_, _| ());
+    if mine.is_empty() {
+        return;
     }
-    flush_pending_mirrors();
+    let _ = with_list_now(this, mine, |_, _| ());
 }
 
 /// Runs `f` on the native host and a title list's recording.
