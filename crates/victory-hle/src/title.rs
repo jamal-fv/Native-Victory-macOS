@@ -129,6 +129,14 @@ pub mod arm64 {
             return unsafe { host(a(0), a(1), a(2), a(3), a(4), a(5)) };
         }
         attach_thread();
+        struct GuestGuard;
+        impl Drop for GuestGuard {
+            fn drop(&mut self) {
+                victory_gpu::frame_time::guest_leave();
+            }
+        }
+        victory_gpu::frame_time::guest_enter();
+        let _g = GuestGuard;
         victory_rt::call_guest(f as u64, args, 0).0
     }
 

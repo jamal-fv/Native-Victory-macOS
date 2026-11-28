@@ -177,10 +177,12 @@ pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
 }
 
 /// [`with_title`], the time the lock is held counted under `kind`; with [`lock_traced`], also
-/// under the caller's line.
+/// under the caller's line. With `VICTORY_TRACE_FRAME_TIME`, every take is attributed by callsite
+/// for the frame's `frame lock waits:` line (wait and hold).
 #[track_caller]
 fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
-    if !lock_traced() {
+    let site = frame_time::enabled() || lock_traced();
+    if !site {
         return with_title_untraced(kind, f);
     }
     let at = std::panic::Location::caller();
@@ -191,7 +193,14 @@ fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Opt
         f(t)
     });
     if let Some(got) = got {
-        note_lock((at.file(), at.line()), got - asked, got.elapsed());
+        let wait = got - asked;
+        let hold = got.elapsed();
+        if frame_time::enabled() {
+            frame_time::note_lock_site(at.file(), at.line(), wait, hold);
+        }
+        if lock_traced() {
+            note_lock((at.file(), at.line()), wait, hold);
+        }
     }
     r
 }
@@ -257,8 +266,13 @@ fn start_timer() {
                     refresh(&mut t.0);
                 }
                 drop(guard);
+                let wait = got - asked;
+                let hold = got.elapsed();
+                if frame_time::enabled() {
+                    frame_time::note_lock_site("timer refresh", 0, wait, hold);
+                }
                 if lock_traced() {
-                    note_lock(("timer refresh", 0), got - asked, got.elapsed());
+                    note_lock(("timer refresh", 0), wait, hold);
                 }
             }
         });
