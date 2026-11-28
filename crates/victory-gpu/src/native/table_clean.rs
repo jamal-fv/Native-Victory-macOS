@@ -1,5 +1,6 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
+//! [`PersistentTables`] keeps table→deps across submissions for `VICTORY_PERSISTENT_DESC`.
 use std::{cell::{Cell, RefCell}, collections::HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,32 @@ type Table = (u64, usize, usize); // heap address, first entry, exclusive end
 pub(super) struct CleanTables {
     active: Cell<bool>,
     entries: RefCell<HashMap<Table, Dependencies>>,
+}
+
+/// Cross-submission remirror deps; dirty-only visit when this still matches (see persistent-desc).
+#[derive(Default)]
+pub(super) struct PersistentTables {
+    entries: RefCell<HashMap<Table, Dependencies>>,
+}
+
+impl PersistentTables {
+    pub fn contains(&self, table: Table, dependencies: Dependencies) -> bool {
+        self.entries.borrow().get(&table) == Some(&dependencies)
+    }
+
+    pub fn mark(&self, table: Table, dependencies: Dependencies) {
+        self.entries.borrow_mut().insert(table, dependencies);
+    }
+
+    pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
+        self.entries
+            .borrow_mut()
+            .retain(|&(h, a, b), _| h != heap || end <= a || b <= first);
+    }
+
+    pub fn clear(&self) {
+        self.entries.borrow_mut().clear();
+    }
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -51,6 +78,24 @@ impl CleanTables {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn persistent_tables_survive_across_marks_and_invalidate_like_clean() {
+        let p = PersistentTables::default();
+        let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
+        let table = (100, 4, 16);
+        assert!(!p.contains(table, deps));
+        p.mark(table, deps);
+        assert!(p.contains(table, deps));
+        assert!(!p.contains(table, Dependencies { memory: 9, ..deps }));
+        p.invalidate(100, 5, 6);
+        assert!(!p.contains(table, deps));
+        p.mark(table, deps);
+        p.invalidate(100, 0, 4);
+        assert!(p.contains(table, deps), "non-overlapping invalidate leaves the mark");
+        p.clear();
+        assert!(!p.contains(table, deps));
+    }
+
     #[test]
     fn boundaries_dependencies_and_overlapping_writes() {
         let clean = CleanTables::default();
