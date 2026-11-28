@@ -13,7 +13,10 @@ pending retries, spans, title views, three twin maps, shown textures). They are 
 `native::entries::Entries`: lazily made pages of 256 slots (`descriptor::paged::Paged`).
 Stamps are stored in the slot, not behind an `Rc`. Both forms iterate in index order, so
 nothing depends on which one holds the state. Indices past the heap's end (none today) fall
-back to a small ordered map instead of panicking.
+back to a small ordered map instead of panicking. Clearing the last held entry of a page
+drops that page (`Paged::take`, #639): a ring heap that rewrites far ahead of what it keeps
+live otherwise retained every page it ever touched (empty `Option<T>` slots) for the process
+life — on the order of the MALLOC share of a 14 GB world footprint.
 
 **Metal heap ownership is a slab** (`victory-metal/src/dense.rs`). Each entry holds a small
 id into a per-heap list of allocations; each allocation holds its Metal object, its entry

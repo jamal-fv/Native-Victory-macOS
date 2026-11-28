@@ -142,4 +142,6 @@ logged: `gate: failed command buffer #n held k fills: ...`.
 and "memory by kind: buffers: ..." (`Title::trace_memory`, `NativeHost::buffer_breakdown`):
 texture copies by kind, format and size, with Metal's own size of each; copies over the same
 title range, the same start, or with identical bytes; covered copies; span buffers, wraps,
-host buffers, held pools, depth textures and twins, and Metal's whole count.
+host buffers, held pools, depth textures and twins, Metal's whole count, and resource-heap
+asked-vs-allocated (title entry count vs Metal `HEAP_VIEWS` padding, plus dense entry pages
+still held after `Paged::take` reclaim, #639).

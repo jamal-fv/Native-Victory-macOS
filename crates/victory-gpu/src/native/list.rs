@@ -199,7 +199,7 @@ pub type TitleView = (u64, u64, Option<u64>);
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
-    of: Entries<usize>,
+    pub(crate) of: Entries<usize>,
     entries: std::collections::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: std::collections::HashMap<usize, Vec<usize>>,

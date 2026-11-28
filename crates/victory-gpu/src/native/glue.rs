@@ -37,6 +37,12 @@ pub fn pools() -> &'static Arc<PoolTable> {
     POOLS.get_or_init(Default::default)
 }
 
+/// Crash diagnostics: what GPU memory or views cover `at`, if the native host is up.
+pub fn describe(at: u64) -> Option<String> {
+    let guard = TITLE.try_lock().ok()?;
+    guard.as_ref().map(|t| t.0.host.describe(at))
+}
+
 /// What `victory_hle`'s physical-memory observer forwards its four calls to
 /// (`pool_created`, `pool_released`, `mapped`, `unmapped`): a plain handle on the pool table the
 /// native host reads, safe to call from any title thread, before or after the GPU exists.

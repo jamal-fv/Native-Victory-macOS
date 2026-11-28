@@ -1452,7 +1452,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// (they wrap title memory: no memory of their own), span buffers and wraps of the title's
     /// own pages (aliases of title pages: no memory of their own either), the host's own buffers
     /// (committed and heap-placed resources: memory of their own), released pools still held for
-    /// work in flight, depth textures and twins, and Metal's whole count.
+    /// work in flight, depth textures and twins, Metal's whole count, and descriptor-heap
+    /// asked-vs-allocated (title `NumDescriptors` vs Metal `HEAP_VIEWS` padding, #639).
     pub(crate) fn buffer_breakdown(&self) -> String {
         let mib = |b: u64| b >> 20;
         let pools = self.buffers.borrow().len();
@@ -1476,8 +1477,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let depth_bytes: u64 = depths.values().map(|(t, _)| self.backend.texture_bytes(t)).sum();
         let twins = self.twins.borrow();
         let twin_bytes: u64 = twins.values().flatten().map(|t| self.backend.texture_bytes(&t.depth)).sum();
+        // Title-asked descriptor slots vs Metal heap length (`resource_entries` pads to HEAP_VIEWS).
+        const ENTRY: u64 = 24;
+        let (mut heap_n, mut asked, mut metal_entries, mut entry_pages) = (0u64, 0u64, 0u64, 0usize);
+        for h in self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource) {
+            heap_n += 1;
+            asked += h.count as u64;
+            metal_entries += Self::resource_entries(h.count) as u64;
+            entry_pages += h.mirrored.borrow().pages_made()
+                + h.pending_mirror.borrow().pages_made()
+                + h.title_views.borrow().pages_made()
+                + h.spanned.borrow().pages_made()
+                + h.twin_uavs.borrow().pages_made()
+                + h.twin_srvs.borrow().pages_made()
+                + h.depth_srvs.borrow().pages_made()
+                + h.images.borrow().of.pages_made();
+        }
         format!(
-            "metal allocated {} MiB; title pools mapped {} ({} MiB), wrapped {pools}; span buffers {} ({} MiB of title pages), replaced and kept {retired}; wraps of title pages {} ({} MiB); host buffers {} ({} MiB, {own_wrapped} wrapped); released pools held for work in flight {held_pools} in {} batches; depth textures {} ({} MiB), twins {} ({} MiB)",
+            "metal allocated {} MiB; title pools mapped {} ({} MiB), wrapped {pools}; span buffers {} ({} MiB of title pages), replaced and kept {retired}; wraps of title pages {} ({} MiB); host buffers {} ({} MiB, {own_wrapped} wrapped); released pools held for work in flight {held_pools} in {} batches; depth textures {} ({} MiB), twins {} ({} MiB); resource heaps {heap_n}: title asked {} entries ({} MiB), Metal {} ({} MiB), dense entry pages {entry_pages}",
             mib(self.backend.allocated_bytes()),
             pool_lens.len(), mib(pool_bytes),
             spans.len(), mib(span_bytes),
@@ -1486,7 +1503,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
             held.len(),
             depths.len(), mib(depth_bytes),
             twins.values().flatten().count(), mib(twin_bytes),
+            asked, mib(asked * ENTRY),
+            metal_entries, mib(metal_entries * ENTRY),
         )
+    }
+
+    /// Crash diagnostics for one address: pool membership and buffer views that cover it.
+    pub fn describe(&self, at: u64) -> String {
+        let pool = if self.memory.resolve(at, 1).is_some() {
+            "in a pool"
+        } else {
+            "in no pool"
+        };
+        let mut over = Vec::new();
+        for h in self.heaps.borrow().iter() {
+            for (i, &(a, n, _)) in h.title_views.borrow().iter() {
+                if at >= a && at < a.saturating_add(n) {
+                    over.push(format!("heap {:#x}[{i}] {a:#x}+{n:#x}", h.start));
+                    if over.len() == 8 {
+                        break;
+                    }
+                }
+            }
+            if over.len() == 8 {
+                break;
+            }
+        }
+        format!("{pool}, {} buffer views over it {}", over.len(), over.join(", "))
     }
 
     /// Where title range `[addr, addr + len)` lies now, for diagnostics: its pool and offset, the

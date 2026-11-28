@@ -64,6 +64,7 @@ impl<T> Paged<T> {
     /// Slot `index`, to write; none past the end. Its page is made only if
     /// `make` (the write is of something): with no page the slot is empty,
     /// and writing nothing there is no change, so none is returned.
+    /// Prefer [`Self::take`] to clear: empty pages are then dropped.
     pub(crate) fn slot(&mut self, index: usize, make: bool) -> Option<&mut Option<T>> {
         if index >= self.len {
             return None;
@@ -79,6 +80,25 @@ impl<T> Paged<T> {
                 .collect()
         });
         Some(&mut page[index % PAGE])
+    }
+
+    /// Removes slot `index` and drops its page when no held entry remains
+    /// (ring heaps otherwise keep every page they ever touch).
+    pub(crate) fn take(&mut self, index: usize) -> Option<T> {
+        if index >= self.len {
+            return None;
+        }
+        let page_i = index / PAGE;
+        let page = self.pages.get_mut(page_i)?.as_mut()?;
+        let old = page[index % PAGE].take();
+        if old.is_some() && page.iter().all(Option::is_none) {
+            self.pages[page_i] = None;
+        }
+        old
+    }
+
+    pub(crate) fn pages_made(&self) -> usize {
+        self.pages.iter().flatten().count()
     }
 }
 
@@ -111,14 +131,56 @@ mod tests {
             (table.get(6), table.get(PAGE), table.get(8 * PAGE)),
             (None, None, None)
         );
-        // A page that is made takes writes of nothing: the old entry comes back.
-        assert_eq!(table.slot(5, false).unwrap().take(), Some(7));
+        // Clearing the last entry of a page drops that page (#639): a ring heap
+        // otherwise keeps every page it ever touched for the process life.
+        assert_eq!(table.take(5), Some(7));
         assert_eq!(table.get(5), None);
-        assert_eq!(made(&table), 2);
+        assert_eq!(made(&table), 1, "empty page reclaimed");
         // Replacing returns the old entry.
         let slot = table.slot(7 * PAGE + 3, true).unwrap();
         assert_eq!(slot.replace(10), Some(9));
         assert_eq!(table.get(7 * PAGE + 3), Some(&10));
+    }
+
+    #[test]
+    fn clearing_the_last_entry_of_a_page_drops_that_page() {
+        let mut table = Paged::<u32>::new(4 * PAGE);
+        for i in 0..PAGE {
+            *table.slot(i, true).unwrap() = Some(i as u32);
+        }
+        *table.slot(2 * PAGE, true).unwrap() = Some(1);
+        assert_eq!(made(&table), 2);
+        // Leave one entry on the first page: the page stays.
+        for i in 0..PAGE - 1 {
+            assert_eq!(table.take(i), Some(i as u32));
+        }
+        assert_eq!(made(&table), 2);
+        assert_eq!(table.take(PAGE - 1), Some((PAGE - 1) as u32));
+        assert_eq!(made(&table), 1, "first page gone once empty");
+        assert_eq!(table.take(2 * PAGE), Some(1));
+        assert_eq!(made(&table), 0);
+        // A ring that rewrites far ahead of what it keeps live only holds the
+        // live window's pages, not every index it ever wrote.
+        let slots = 1 << 18; // 262,144, as large as a title ring heap's window
+        let mut ring = Paged::<[u8; 64]>::new(slots);
+        let window = 94_000usize;
+        for i in 0..slots {
+            *ring.slot(i, true).unwrap() = Some([0; 64]);
+            if i >= window {
+                assert!(ring.take(i - window).is_some());
+            }
+        }
+        let live = ring.pages_made();
+        let if_kept = slots.div_ceil(PAGE);
+        assert_eq!(
+            live,
+            window.div_ceil(PAGE),
+            "live pages track the ring window, not every slot ever written"
+        );
+        assert!(
+            live < if_kept,
+            "reclaim must leave fewer pages than touching every slot without it ({live} vs {if_kept})"
+        );
     }
 
     #[test]

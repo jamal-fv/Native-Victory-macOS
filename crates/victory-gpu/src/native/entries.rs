@@ -49,11 +49,17 @@ impl<T> Entries<T> {
     pub fn remove(&mut self, index: &usize) -> Option<T> {
         if self.occupied == 0 { return None; }
         let old = match &mut self.dense {
-            Some(d) if *index < self.slots => d.slot(*index, false).and_then(Option::take),
+            // `take` drops an empty page so a ring heap does not keep every page it ever touched.
+            Some(d) if *index < self.slots => d.take(*index),
             _ => self.sparse.remove(index),
         };
         self.occupied -= usize::from(old.is_some());
         old
+    }
+
+    /// Pages of the dense table that still hold something (0 when sparse-only).
+    pub fn pages_made(&self) -> usize {
+        self.dense.as_ref().map_or(0, |d| d.pages_made())
     }
 
     /// Reads of neighbouring entries (a table's span) that find a dense page once.
