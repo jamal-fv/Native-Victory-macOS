@@ -120,7 +120,7 @@ fn pass_label(metal: &Metal, pass: &Pass<'_, Metal>, kind: PassKind, cmds: u32, 
         return gpu_passes::label(kind, cmds, gates, mesh_extra);
     };
     let names = metal.pipe_names.borrow();
-    let mut by_key: HashMap<usize, (String, u32, [usize; 3], Option<[usize; 3]>, bool)> = HashMap::new();
+    let mut by_key: HashMap<usize, (String, u32, [usize; 3], gpu_passes::GroupsKind)> = HashMap::new();
     for d in dispatches.iter().filter(|d| d.indirect.is_some() || !d.groups.contains(&0)) {
         let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
         let entry = by_key.entry(key).or_insert_with(|| {
@@ -128,32 +128,42 @@ fn pass_label(metal: &Metal, pass: &Pass<'_, Metal>, kind: PassKind, cmds: u32, 
                 .get(&key)
                 .cloned()
                 .unwrap_or_else(|| format!("{key:#x}"));
-            (name, 0, d.threads_per_group, None, false)
+            (
+                name,
+                0,
+                d.threads_per_group,
+                if d.indirect.is_some() {
+                    gpu_passes::GroupsKind::Indirect
+                } else {
+                    gpu_passes::GroupsKind::Direct(d.groups)
+                },
+            )
         });
         entry.1 += 1;
         entry.2 = d.threads_per_group;
         if d.indirect.is_some() {
-            entry.4 = true;
-            entry.3 = None;
-        } else if !entry.4 {
-            match entry.3 {
-                None => entry.3 = Some(d.groups),
-                Some(prev) if prev != d.groups => {
-                    entry.4 = true;
-                    entry.3 = None;
-                }
-                Some(_) => {}
+            entry.3 = gpu_passes::GroupsKind::Indirect;
+        } else if let gpu_passes::GroupsKind::Direct(prev) = entry.3 {
+            if prev != d.groups {
+                entry.3 = gpu_passes::GroupsKind::Mixed;
             }
         }
     }
     drop(names);
     let pipes: Vec<_> = by_key
         .into_values()
-        .map(|(name, cmds, threads_per_group, groups, _)| gpu_passes::ComputePipeShare {
-            name,
-            cmds,
-            threads_per_group,
-            groups,
+        .map(|(name, cmds, threads_per_group, groups_kind)| {
+            let groups = match groups_kind {
+                gpu_passes::GroupsKind::Direct(g) => Some(g),
+                _ => None,
+            };
+            gpu_passes::ComputePipeShare {
+                name,
+                cmds,
+                threads_per_group,
+                groups,
+                groups_kind,
+            }
         })
         .collect();
     gpu_passes::log_all_pipes(cmds, gates, &pipes);
