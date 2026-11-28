@@ -1251,17 +1251,22 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     assert!(Rc::ptr_eq(&p.bufs[0], &table.buf), "the submission retains the address table");
     // SAFETY: the table owns at least eight dwords and no backend work reads or writes it.
     let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };
-    assert_eq!(words(), [0, 0xC000_0000, 0x0007_C00F, 0x9000_0FAC, 0x3450_0000, 0x12, 0, 0]);
+    // Raw placed buffer: 64 elements × 4 bytes → record count 256 and a nominal dword 3 (#387).
+    let raw = super::super::descriptors::buffer_dword3(true);
+    assert_eq!(
+        words(),
+        [0, 0xC000_0000, 0x0007_C00F, 0x9000_0FAC, 0x3450_0000, 0x12, 256, raw]
+    );
     view[11] = 0x23;
     h.memory.mapped(0x23_3450_0000, 65536, &PoolInfo {
         id: 1, base: 0x1000_0000, len: 65536, memory_entry: None,
     }, 0);
     crate::descriptor::create_placed_srv(std::ptr::null(), &buffer, &view, start + 32);
     assert!(h.mirror(start + 32).unwrap());
-    assert_eq!(&words()[4..], [0x3450_0000, 0x23, 0, 0]);
+    assert_eq!(&words()[4..], [0x3450_0000, 0x23, 256, raw]);
     crate::descriptor::create_cbv(std::ptr::null(), &[0, 0, 256, 0], start + 32);
     assert!(h.mirror(start + 32).unwrap());
-    assert_eq!(&words()[4..], [0; 4]);
+    assert_eq!(&words()[4..], [0, 0, 256, raw]);
 }
 
 /// Native registrations accept opaque keys, including placed hashes, not just Resource objects.
@@ -1314,8 +1319,9 @@ fn view_addresses_never_dereference_native_resource_keys() {
         h.forget_resource(key);
         assert_eq!(h.address_words(Some(&View::Shader(key, None))), [0; 4], "stale record");
         h.register_buffer(key, 0x23_3450_0000, 256);
+        let raw = super::super::descriptors::buffer_dword3(true);
         for view in [View::Shader(key, None), View::Unordered(key, 0, None)] {
-            assert_eq!(h.address_words(Some(&view)), [0x3450_0000, 0x23, 0, 0]);
+            assert_eq!(h.address_words(Some(&view)), [0x3450_0000, 0x23, 256, raw]);
         }
         h.forget_resource(key);
         crate::descriptor::forget(key);

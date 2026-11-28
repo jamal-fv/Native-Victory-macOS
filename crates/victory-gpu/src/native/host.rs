@@ -2378,7 +2378,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // `mirror_quick`, outside the lock.
             None => Quick::Nothing { kind: Nothing::undecoded(view, resources), words: None },
             Some(Decoded::Buffer { addr, size }) if addr != 0 && typed_buffer(view, resources).is_none() => {
-                let words = Some(([addr as u32, (addr >> 32) as u32 & 0xFFFF, 0, 0], super::descriptors::stride_word(view, resources)));
+                let words = Some((
+                    super::descriptors::buffer_words(view, resources).unwrap_or([0; 4]),
+                    super::descriptors::stride_word(view, resources),
+                ));
                 use crate::descriptor::View;
                 // As `stamp_of`: a view of a buffer object follows that object's version.
                 let key = match view {
@@ -3641,7 +3644,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The four dwords of a heap entry in the view addresses: a buffer view's title address
-    /// (dword 0, and dword 1 bits 0-15), a texture view's size fields
+    /// (dword 0, and dword 1 bits 0-15), stride (dword 1 bits 16-29) and record count (dword 2)
+    /// ([`super::descriptors::buffer_words`]), a texture view's size fields
     /// ([`crate::descriptor::texture_words`]), zeros for anything else.
     fn address_words(&self, view: Option<&crate::descriptor::View>) -> [u32; 4] {
         use crate::descriptor::View;
@@ -3659,10 +3663,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if texture && let Some(words) = crate::descriptor::texture_words(view) {
             return words;
         }
-        match decode(view, &resources) {
-            Some(Decoded::Buffer { addr, .. }) => [addr as u32, (addr >> 32) as u32 & 0xFFFF, 0, 0],
-            _ => [0; 4],
-        }
+        super::descriptors::buffer_words(view, &resources).unwrap_or([0; 4])
     }
 
     /// The view addresses of `heap` (the translator's root SRV `t1` of the memory space,
