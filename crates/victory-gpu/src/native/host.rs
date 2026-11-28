@@ -2056,6 +2056,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The entry is not marked mirrored, so the real view is written once the memory is mapped.
     /// Undecodable records and image or sampler views the host cannot make still leave the entry
     /// as it was: a buffer in a texture or sampler entry is not something to hand the GPU.
+    /// Whether heap entry `handle` currently has a mirrored backend view.
+    pub(crate) fn is_mirrored(&self, handle: u64) -> bool {
+        self.heaps.borrow().iter().any(|h| {
+            handle
+                .checked_sub(h.start)
+                .map(|at| (at / Self::step(h.kind)) as usize)
+                .is_some_and(|idx| idx < h.count && h.mirrored.borrow().contains_key(&idx))
+        })
+    }
+
     pub fn mirror(&self, handle: u64) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));

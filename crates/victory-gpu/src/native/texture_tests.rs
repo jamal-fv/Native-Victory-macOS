@@ -2531,14 +2531,14 @@ fn multi_mip_array_and_placed_depth_twins_preserve_all_subresources_and_remirror
     placed_srv[10] = placed_va as u32;
     placed_srv[11] = (placed_va >> 32) as u32;
     crate::descriptor::record(start + 28 * 32, crate::descriptor::View::Placed(false, res_words, placed_srv));
-    glue::mirror(start + 28 * 32);
+    glue::mirror(start + 28 * 32, false);
     let mut placed_uav = [0u32; 16];
     placed_uav[0] = 41; // R32_FLOAT
     placed_uav[1] = 4; // Texture2D
     placed_uav[10] = placed_va as u32;
     placed_uav[11] = (placed_va >> 32) as u32;
     crate::descriptor::record(start + 29 * 32, crate::descriptor::View::Placed(true, res_words, placed_uav));
-    glue::mirror(start + 29 * 32);
+    glue::mirror(start + 29 * 32, false);
     let pkey = crate::native::textures::placed_key(placed_va, &res_words);
     with_title(|t| {
         let tex = t.texture_of(pkey).unwrap();
