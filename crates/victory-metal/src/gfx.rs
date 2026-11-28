@@ -4076,7 +4076,6 @@ impl Metal {
             }
             i = end;
         }
-        let mut named = Vec::new();
         for (j, d) in work.iter().enumerate() {
             if self.gate_stats.is_some() {
                 let id = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32;
