@@ -55,4 +55,30 @@ fn store_hook_bench_prints_ns_per_store() {
     eprintln!("{out}");
     assert!(out.contains("bench ns/store"), "{out}");
     assert!(out.contains("prediction:"), "{out}");
+    // Repeat armed hits must skip store_open_add (TLS added-page cache). Without the
+    // cache, armed_hit ≈ armed_miss (~17 ns); with it, hit is a TLS compare (few ns).
+    let hit = parse_bench_field(&out, "armed_hit=");
+    let miss = parse_bench_field(&out, "armed_miss=");
+    assert!(
+        hit < miss * 0.5,
+        "armed_hit ({hit}) must be much cheaper than armed_miss ({miss}): {out}"
+    );
+    assert!(
+        hit < 8.0,
+        "armed_hit ({hit} ns) should be a few ns (TLS compare), got: {out}"
+    );
+}
+
+fn parse_bench_field(out: &str, key: &str) -> f64 {
+    let line = out
+        .lines()
+        .find(|l| l.contains("bench ns/store"))
+        .unwrap_or(out);
+    let after = line
+        .split(key)
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing {key} in {out}"));
+    let tok = after.split_whitespace().next().unwrap_or("");
+    tok.parse::<f64>()
+        .unwrap_or_else(|e| panic!("parse {key}{tok:?}: {e} in {out}"))
 }
