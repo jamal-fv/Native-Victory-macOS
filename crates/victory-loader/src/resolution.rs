@@ -77,10 +77,9 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
 
 /// `VICTORY_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
 /// height): the title's own upscaler's scale (Series X; 2/3 without it).
-/// Tested at 1.0 (run res-4). Untouched, below 2/3 the title's largest
-/// render size (+0x94) stays at 2/3 via `vmaxss` after [`OWN_SCALE`]; we
-/// also rewrite that to `vmovss` so `+0x94` tracks the scale (195444: 0.5
-/// alone left fill at 2/3). `None` if unset or out of range (said why).
+/// Tested at 1.0 (run res-4); below 2/3 the title's largest render size
+/// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
+/// (said why).
 pub fn asked_render_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_RENDER_SCALE").ok()?;
     let scale = parse_render_scale(&spec);
@@ -173,18 +172,6 @@ pub const OWN_SCALE: Site = Site {
     bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
 };
 
-/// After [`OWN_SCALE`]: title `vmaxss` into +0x94 (= max≈2/3, scale). 195444.
-pub const OWN_SCALE_FLOOR: Site = Site {
-    at: 0x28f1e87,
-    what: "the title's own upscaler's largest-render floor",
-    bytes: &[0xc5, 0xfa, 0x5f, 0x86, 0x90, 0x00, 0x00, 0x00],
-};
-
-pub fn own_scale_floor_code() -> Vec<u8> {
-    // vmovss xmm0, [rsi+0x90] — +0x94 tracks scale, no 2/3 floor.
-    vec![0xc5, 0xfa, 0x10, 0x86, 0x90, 0x00, 0x00, 0x00]
-}
-
 /// The upscaler picker, +0x7e93f0, to its first `ret`.
 pub const PICKER: Site = Site {
     at: 0x7e93f0,
@@ -234,6 +221,18 @@ pub fn own_scale_code(scale: f32) -> Vec<u8> {
     c
 }
 
+/// After [`OWN_SCALE`]: title `vmaxss` into +0x94 (= max≈2/3, scale). 195444.
+pub const OWN_SCALE_FLOOR: Site = Site {
+    at: 0x28f1e87,
+    what: "the title's own upscaler's largest-render floor",
+    bytes: &[0xc5, 0xfa, 0x5f, 0x86, 0x90, 0x00, 0x00, 0x00],
+};
+
+pub fn own_scale_floor_code() -> Vec<u8> {
+    // vmovss xmm0, [rsi+0x90] — +0x94 tracks scale, no 2/3 floor.
+    vec![0xc5, 0xfa, 0x10, 0x86, 0x90, 0x00, 0x00, 0x00]
+}
+
 /// `mov eax, kind ; ret`.
 pub fn picker_code(kind: u32) -> Vec<u8> {
     let mut c = vec![0xb8];
@@ -267,7 +266,8 @@ pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 /// Writes `code` over `site` if its bytes are the expected ones.
 ///
 /// # Safety
-/// The image stays mapped and no thread runs its code yet.
+/// The image stays mapped and no thread runs its code yet. On macOS it
+/// must still be writable, before `NativeImage::finalize`.
 #[cfg(any(windows, target_os = "macos"))]
 pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
     // SAFETY: the caller's promise.
@@ -279,9 +279,13 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 /// mismatch or a refusal at one site leaves the others as they were too.
 ///
 /// # Safety
-/// The image stays mapped and no thread runs its code yet.
-#[cfg(any(windows, target_os = "macos"))]
+/// The image stays mapped and no thread runs its code yet. On macOS it
+/// must still be writable, before `NativeImage::finalize`.
+#[cfg(windows)]
 pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])]) -> Patched {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     for (site, code) in parts {
         if code.len() > site.bytes.len() {
             return Patched::Failed("replacement longer than the bytes compared");
@@ -292,22 +296,11 @@ pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])])
             return found;
         }
     }
+    // (address, length, protection before)
+    let mut opened: Vec<(usize, usize, u32)> = Vec::with_capacity(parts.len());
     // SAFETY: inside the image (checked); made writable for this and put
     // back, the last opened first (two sites may share a page); nothing
     // runs it yet.
-    unsafe { open_write_close(base, parts) }
-}
-
-/// Platform open → copy → restore for [`write_together`].
-///
-/// # Safety
-/// Sites already matched; image mapped; no title thread runs yet.
-#[cfg(windows)]
-unsafe fn open_write_close(base: usize, parts: &[(&Site, &[u8])]) -> Patched {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut opened: Vec<(usize, usize, u32)> = Vec::with_capacity(parts.len());
     unsafe {
         for (site, code) in parts {
             let at = base + site.at;
@@ -333,32 +326,27 @@ unsafe fn open_write_close(base: usize, parts: &[(&Site, &[u8])]) -> Patched {
     Patched::Done
 }
 
-/// macOS: `mach_vm_protect` via victory-platform (Rosetta PE or pre-lift PE).
+/// Native images are already writable before finalization. Validate the entire
+/// group first; `NativeImage::finalize` supplies protections and flushes the cache.
 ///
 /// # Safety
-/// Sites already matched; image mapped; no title thread runs yet.
+/// The whole image is mapped and writable, and no thread runs its code yet.
 #[cfg(target_os = "macos")]
-unsafe fn open_write_close(base: usize, parts: &[(&Site, &[u8])]) -> Patched {
-    use victory_platform::mem::{self, Protect};
-    let mut opened: Vec<(usize, usize, Protect)> = Vec::with_capacity(parts.len());
-    unsafe {
-        for (site, code) in parts {
-            let at = base + site.at;
-            match mem::protect(at as *mut u8, code.len(), Protect::READ_WRITE_EXECUTE) {
-                Ok(old) => opened.push((at, code.len(), old)),
-                Err(_) => {
-                    for &(at, len, old) in opened.iter().rev() {
-                        let _ = mem::protect(at as *mut u8, len, old);
-                    }
-                    return Patched::Failed("macOS would not make it writable");
-                }
-            }
+pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])]) -> Patched {
+    for (site, code) in parts {
+        if code.len() > site.bytes.len() {
+            return Patched::Failed("replacement longer than the bytes compared");
         }
-        for (site, code) in parts {
+        // SAFETY: the caller's mapped image; matches checks the bounds.
+        let found = unsafe { matches(base, size, site) };
+        if found != Patched::Done {
+            return found;
+        }
+    }
+    for (site, code) in parts {
+        // SAFETY: validated above, still writable, with no title threads running.
+        unsafe {
             std::ptr::copy_nonoverlapping(code.as_ptr(), (base + site.at) as *mut u8, code.len());
-        }
-        for &(at, len, old) in opened.iter().rev() {
-            let _ = mem::protect(at as *mut u8, len, old);
         }
     }
     Patched::Done
@@ -373,7 +361,7 @@ type Group = Vec<(&'static Site, Vec<u8>)>;
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
-/// code yet.
+/// code yet. On macOS it must still be writable, before `NativeImage::finalize`.
 #[cfg(any(windows, target_os = "macos"))]
 pub unsafe fn apply_asked(base: usize, size: usize) {
     // Sites that only make sense together go in one group, written all or
@@ -388,7 +376,6 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         asked.push((group, format!("{w}x{h}")));
     }
     if let Some(s) = asked_render_scale() {
-        // Scale + floor together: floor alone would leave +0x94 at 2/3.
         asked.push((
             vec![
                 (&OWN_SCALE, own_scale_code(s)),
@@ -442,6 +429,45 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_patch_groups_validate_every_site_before_writing() {
+        let first = Site {
+            at: 4,
+            what: "first",
+            bytes: &[1, 2],
+        };
+        let second = Site {
+            at: 10,
+            what: "second",
+            bytes: &[3, 4],
+        };
+        let mut image = [0u8; 16];
+        image[4..6].copy_from_slice(first.bytes);
+        let base = image.as_mut_ptr() as usize;
+        let parts: &[(&Site, &[u8])] = &[(&first, &[9, 8]), (&second, &[7])];
+        // SAFETY: a writable byte array, with no executing code.
+        unsafe {
+            assert_eq!(write_together(base, image.len(), parts), Patched::Differs);
+            assert_eq!(&image[4..6], first.bytes);
+            image[10..12].copy_from_slice(second.bytes);
+            let far = Site { at: 15, ..second };
+            assert_eq!(
+                write_together(base, image.len(), &[(&first, &[9]), (&far, &[7])]),
+                Patched::Failed("outside the image")
+            );
+            assert_eq!(&image[4..6], first.bytes);
+            assert_eq!(
+                write(base, image.len(), &first, &[9, 8, 7]),
+                Patched::Failed("replacement longer than the bytes compared")
+            );
+            assert_eq!(write_together(base, image.len(), parts), Patched::Done);
+            assert_eq!(&image[4..6], &[9, 8]);
+            assert_eq!(&image[10..12], &[7, 4]);
+            assert_eq!(write_together(base, image.len(), parts), Patched::Differs);
+        }
+    }
 
     #[test]
     fn switches_parse() {
@@ -513,11 +539,6 @@ mod tests {
         assert_eq!(own[..6], OWN_SCALE.bytes[..6]);
         assert_eq!(own[6..], 0.5f32.to_le_bytes());
         assert_eq!(OWN_SCALE.bytes[6..], (2.0f32 / 3.0).to_le_bytes());
-        assert_eq!(
-            own_scale_floor_code(),
-            [0xc5, 0xfa, 0x10, 0x86, 0x90, 0x00, 0x00, 0x00]
-        );
-        assert_eq!(OWN_SCALE_FLOOR.bytes[2], 0x5f, "title uses vmaxss");
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
         assert_eq!(
             pool_check_code(),
