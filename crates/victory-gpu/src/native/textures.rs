@@ -398,10 +398,10 @@ const DROP_SECOND_MIP_MIN_SIDE: u32 = 4096;
 /// without their top levels, for hosts whose unified memory cannot hold the title's full set (an
 /// iPad's ~9 GiB before it swaps). `1`: the top level of textures whose larger side is at least
 /// 1024 texels (about 75% of each one's memory). `2`: also a second level of those at least 4096
-/// (about 94% of each of those). Sampling with implicit LOD then uses the next level kept, blurrier
-/// up close. Shortcut, not console behaviour: explicit-LOD samples come out that many levels
-/// blurrier and integer texel loads address the smaller texture; render targets, UAV and 3D
-/// textures are never touched.
+/// (about 94% of each of those). **Cannot meet pixel parity** with the flag off: those levels are
+/// what close-up / explicit-LOD / culling samples read. Prefer the texture byte budget and
+/// unmapped-leading-mip trim for memory without a wrong picture. Render targets, UAV and 3D
+/// textures are never touched; `VICTORY_COPY_FULL` restores full levels when a GPU copy names one.
 pub fn drop_top_mip_levels() -> usize {
     #[cfg(test)]
     if DROP_TOP_MIP_FORCED.with(std::cell::Cell::get) {
@@ -1465,6 +1465,7 @@ fn probe_round<B: ResourceBackend>(
     hot_serial: Option<u64>,
     scratch: &mut Vec<u8>,
     dirty: &mut std::collections::HashSet<usize>,
+    confirmed: &mut std::collections::HashSet<usize>,
 ) {
     if keys.is_empty() {
         *cursor = 0;
@@ -1526,7 +1527,7 @@ fn probe_round<B: ResourceBackend>(
         let sample = if hot_serial.is_some() {
             ProbeSample::Hot(probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), false, t.partial, scratch))
         } else { ProbeSample::Blank(probe_nonzero(at, t.info.size, &t.info.layout, scratch)) };
-        let leave = apply_probe(t, key, hot_serial, sample, dirty, &mut whole, &mut spare);
+        let leave = apply_probe(t, key, hot_serial, sample, dirty, confirmed, &mut whole, &mut spare);
         if leave {
             remove(keys, idx, &mut start, wrapped);
         } else {
@@ -1542,7 +1543,9 @@ enum ProbeSample { Hot(ContentHash), Blank(bool) }
 // Shared by the locked reference path and off-lock snapshots: scheduling/backoff is unchanged.
 fn apply_probe<B: ResourceBackend>(
     t: &mut Tracked<B>, key: usize, hot_serial: Option<u64>, sample: ProbeSample,
-    dirty: &mut std::collections::HashSet<usize>, whole: &mut usize, spare: &mut usize,
+    dirty: &mut std::collections::HashSet<usize>,
+    confirmed: &mut std::collections::HashSet<usize>,
+    whole: &mut usize, spare: &mut usize,
 ) -> bool {
     if let Some(sync_serial) = hot_serial {
         let ProbeSample::Hot(sampled) = sample else { return false };
@@ -1565,6 +1568,7 @@ fn apply_probe<B: ResourceBackend>(
                 // lock ([`prepare`]), and uploaded if that is not what the host texture holds
                 // (a write the samples missed: `sync_apply`). Hashed here, the hot textures
                 // of a title that streams were hundreds of MiB a second under the lock.
+                // Not confirmed: L2 may skip when the store-hook dirty table is clean.
                 dirty.insert(key);
                 *whole += t.info.size;
                 WHOLE_PROBES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1574,6 +1578,7 @@ fn apply_probe<B: ResourceBackend>(
         if changed {
             t.skipped = 0;
             dirty.insert(key);
+            confirmed.insert(key);
         } else if t.hot_until <= sync_serial {
             t.hot_until = 0;
         }
@@ -1582,6 +1587,7 @@ fn apply_probe<B: ResourceBackend>(
         let ProbeSample::Blank(written) = sample else { return false };
         if written {
             dirty.insert(key);
+            confirmed.insert(key);
             t.blank = false;
         }
         written
@@ -2961,23 +2967,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// blank texture is probed).
     pub(super) fn sync_jobs_within(&mut self, budget: Option<std::time::Duration>) -> Vec<Job> {
         let mut dirty = self.begin_sync();
+        // Scanner content-hash hits are confirmed writes; whole-verify probes are not.
+        let mut confirmed = dirty.clone();
         let pools = self.host.memory();
         // Hot textures (a movie's planes, a glyph cache) are probed synchronously, round-robin within
         // a time budget so world streaming (thousands of blank textures) never stalls submissions;
         // the ones that changed lately first, then the blank ones.
         let started = std::time::Instant::now();
         let until = budget.map(|budget| started + budget);
-        probe_round(&pools, &mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, Some(self.sync_serial), &mut self.probe_buf, &mut dirty);
+        probe_round(&pools, &mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, Some(self.sync_serial), &mut self.probe_buf, &mut dirty, &mut confirmed);
         // The blank ones get a budget of their own: a busy movie must not starve its next planes.
         let hot = std::time::Instant::now();
         let until = budget.map(|budget| hot + budget);
-        probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &mut self.probe_buf, &mut dirty);
+        probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &mut self.probe_buf, &mut dirty, &mut confirmed);
         sync_phase(lock_traced(), 3, started);
         if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
             SyncCost { probe: [hot - started, hot.elapsed()], hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
         }
         let unloaded = std::mem::take(&mut self.unloaded);
-        self.jobs(self.filter_change_proportional(keys_to_sync(&unloaded, &dirty), &unloaded))
+        self.jobs(self.filter_change_proportional(keys_to_sync(&unloaded, &dirty), &unloaded, &confirmed))
     }
 
     /// Staging ranges the platform write watch may arm: `(key, start, end)` from watched textures.
@@ -2991,25 +2999,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         })
     }
 
-    /// Drop already-uploaded keys whose armed staging has no write-fault page (arm64 change signal).
+    /// Drop already-uploaded keys whose armed staging has no dirty page (arm64 change signal).
+    /// Confirmed content changes (scanner / probe sample / blank→written) are never skipped.
     fn filter_change_proportional(
         &self,
         keys: Vec<usize>,
         unloaded: &HashSet<usize>,
+        confirmed: &HashSet<usize>,
     ) -> Vec<usize> {
         if !super::change_proportional::textures_ok() {
             return keys;
         }
+        let skip = super::change_proportional::TextureSkip::capture();
         keys.into_iter()
             .filter(|key| {
-                if unloaded.contains(key) {
-                    return true;
-                }
                 let Some(t) = self.textures.get(key) else {
                     return true;
                 };
-                !super::change_proportional::skip_clean_texture(
+                super::change_proportional::keep_texture_key(
                     *key,
+                    unloaded.contains(key),
+                    confirmed.contains(key),
+                    &skip,
                     t.info.memory as usize,
                     t.info.size,
                 )
@@ -3040,8 +3051,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn probe_jobs(&mut self) -> (Vec<Job>, ProbeJobs) {
         let dirty = self.begin_sync();
+        let confirmed = dirty.clone();
         let unloaded = std::mem::take(&mut self.unloaded);
-        let initial = self.jobs(self.filter_change_proportional(keys_to_sync(&unloaded, &dirty), &unloaded));
+        let initial = self.jobs(self.filter_change_proportional(keys_to_sync(&unloaded, &dirty), &unloaded, &confirmed));
         let serial = self.sync_serial;
         self.hot_keys.retain(|key| {
             let Some(t) = self.textures.get_mut(key) else { return false };
@@ -3070,6 +3082,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn apply_probes(&mut self, results: ProbeResults) -> Vec<Job> {
         let mut dirty = std::collections::HashSet::new();
+        let mut confirmed = std::collections::HashSet::new();
         for (round, entries) in results.rounds.into_iter().enumerate() {
             let mut last = None;
             let mut remove = std::collections::HashSet::new();
@@ -3082,7 +3095,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     victory_metal::frame_time::count(victory_metal::frame_time::Metric::ProbeStale, 1);
                     continue;
                 };
-                if apply_probe(t, job.key, (round == 0).then_some(results.serial), sample, &mut dirty, &mut whole, &mut spare) {
+                if apply_probe(t, job.key, (round == 0).then_some(results.serial), sample, &mut dirty, &mut confirmed, &mut whole, &mut spare) {
                     remove.insert(job.key);
                 }
             }
@@ -3093,7 +3106,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             keys.retain(|k| !remove.contains(k));
             if keys.is_empty() { *cursor = 0; } else { *cursor %= keys.len(); }
         }
-        self.jobs(dirty.into_iter().collect())
+        let unloaded = HashSet::new();
+        self.jobs(self.filter_change_proportional(dirty.into_iter().collect(), &unloaded, &confirmed))
     }
 
     pub(super) fn jobs(&self, keys: Vec<usize>) -> Vec<Job> {
@@ -4962,6 +4976,7 @@ mod tests {
         let mut keys = vec![0, 1, 2, 3, 4, 5];
         let mut cursor = 4usize;
         let mut dirty = HashSet::new();
+        let mut confirmed = HashSet::new();
         probe_round(
             &pools,
             &mut textures,
@@ -4971,6 +4986,7 @@ mod tests {
             Some(sync_serial),
             &mut scratch,
             &mut dirty,
+            &mut confirmed,
         );
         assert!(dirty.is_empty());
         assert_eq!(textures[&0].skipped, 0, "expired entry evicted without probing");
@@ -5002,6 +5018,7 @@ mod tests {
                 let mut keys: Vec<usize> = (0..N).collect();
                 let mut cursor = start_cursor;
                 let mut dirty = HashSet::new();
+                let mut confirmed = HashSet::new();
                 probe_round(
                     &pools,
                     &mut textures,
@@ -5011,6 +5028,7 @@ mod tests {
                     Some(sync_serial),
                     &mut scratch,
                     &mut dirty,
+                    &mut confirmed,
                 );
                 let mut want_survivors = Vec::new();
                 for k in 0..N {
@@ -5108,6 +5126,7 @@ mod tests {
         let mut keys: Vec<usize> = (0..N).collect();
         let mut cursor = 0usize;
         let mut dirty = HashSet::new();
+        let mut confirmed = HashSet::new();
         let mut early_ms = 0.0;
         let mut post_cool_ms = 0.0;
         for s in 1..=SUBMISSIONS {
@@ -5121,6 +5140,7 @@ mod tests {
                 Some(s),
                 &mut scratch,
                 &mut dirty,
+                &mut confirmed,
             );
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             if s <= u64::from(HOT) {

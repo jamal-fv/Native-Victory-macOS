@@ -202,14 +202,110 @@ pub(crate) fn texture_bytes_key_level(
 }
 
 fn range_has_dirty_page(start: usize, end: usize, page: usize, dirty: &[usize]) -> bool {
-    let mut at = start & !(page - 1);
-    while at < end {
-        if dirty.binary_search(&at).is_ok() {
+    if dirty.is_empty() || end <= start || page == 0 {
+        return false;
+    }
+    // O(log D): first dirty page base ≥ the range's first page overlaps iff it is still < end.
+    let first = start & !(page - 1);
+    let i = dirty.partition_point(|&p| p < first);
+    i < dirty.len() && dirty[i] < end
+}
+
+/// One-shot snapshot for texture skip decisions in a single sync/submit.
+///
+/// Built once per submission: armed keys + sorted dirty page bases. Empty dirty ⇒ every armed
+/// texture may skip without a page walk. Unarmed keys and overflow/never-armed never skip.
+#[derive(Clone, Debug)]
+pub(crate) struct TextureSkip {
+    armed_keys: Vec<usize>,
+    dirty: Vec<usize>,
+    page: usize,
+    ok: bool,
+}
+
+impl TextureSkip {
+    /// Capture armed texture keys and the platform dirty table (macOS). Off / unarmed → never skip.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn capture() -> Self {
+        if !textures_ok() {
+            return Self::inert();
+        }
+        if !victory_platform::watch::armed() || victory_platform::watch::dirty_overflowed() {
+            return Self::inert();
+        }
+        let armed_keys = ARMED_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dirty = sorted_dirty_pages();
+        Self {
+            armed_keys,
+            dirty,
+            page: victory_platform::mem::page_size(),
+            ok: true,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn capture() -> Self {
+        Self::inert()
+    }
+
+    fn inert() -> Self {
+        Self {
+            armed_keys: Vec::new(),
+            dirty: Vec::new(),
+            page: 0,
+            ok: false,
+        }
+    }
+
+    /// Test helper: build a skip oracle from known armed keys + dirty pages.
+    #[cfg(test)]
+    pub(crate) fn from_parts(armed_keys: Vec<usize>, dirty: Vec<usize>, page: usize) -> Self {
+        let mut armed_keys = armed_keys;
+        armed_keys.sort_unstable();
+        armed_keys.dedup();
+        let mut dirty = dirty;
+        dirty.sort_unstable();
+        dirty.dedup();
+        Self {
+            armed_keys,
+            dirty,
+            page,
+            ok: true,
+        }
+    }
+
+    /// Whether an already-uploaded texture may be left alone this submission.
+    /// False when inert, unarmed, or a staging page is dirty. Empty dirty + armed → skip, no walk.
+    pub(crate) fn skip_clean(&self, key: usize, base: usize, size: usize) -> bool {
+        if !self.ok {
+            return false;
+        }
+        if self.armed_keys.binary_search(&key).is_err() {
+            return false;
+        }
+        if size == 0 {
             return true;
         }
-        at = at.saturating_add(page);
+        if self.dirty.is_empty() {
+            return true;
+        }
+        !range_has_dirty_page(base, base.saturating_add(size), self.page, &self.dirty)
     }
-    false
+}
+
+/// Keep this key in the sync set? Unloaded / confirmed-content changes never skip; else ask `skip`.
+pub(crate) fn keep_texture_key(
+    key: usize,
+    unloaded: bool,
+    confirmed: bool,
+    skip: &TextureSkip,
+    base: usize,
+    size: usize,
+) -> bool {
+    unloaded || confirmed || !skip.skip_clean(key, base, size)
 }
 
 /// Whether remirror may skip a record at `handle` because its page is clean.
@@ -240,33 +336,11 @@ pub(crate) fn skip_clean_record(_handle: u64, _step: usize) -> bool {
 
 /// Whether texture sync may skip an already-uploaded texture: armed, no dirty page in staging.
 ///
-/// False (must read) when textures are not ok, the watch was never armed, dirtiness overflowed,
-/// `key` was not in the armed set, or any staging page faulted.
+/// Prefer [`TextureSkip::capture`] + [`TextureSkip::skip_clean`] once per submission (one lock, one
+/// dirty snapshot, empty-dirty early-out). This one-shot form is for tests and rare call sites.
 #[cfg(target_os = "macos")]
 pub(crate) fn skip_clean_texture(key: usize, base: usize, size: usize) -> bool {
-    if !textures_ok() {
-        return false;
-    }
-    if !victory_platform::watch::armed() || victory_platform::watch::dirty_overflowed() {
-        return false;
-    }
-    if size == 0 {
-        return true;
-    }
-    let armed = ARMED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if armed.binary_search(&key).is_err() {
-        return false;
-    }
-    let page = victory_platform::mem::page_size();
-    let end = base.saturating_add(size);
-    let mut at = base & !(page - 1);
-    while at < end {
-        if victory_platform::watch::page_dirty(at) {
-            return false;
-        }
-        at = at.saturating_add(page);
-    }
-    true
+    TextureSkip::capture().skip_clean(key, base, size)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -446,6 +520,53 @@ mod tests {
         let ranges = [(0x50_0000, 0x50_0000 + page)];
         assert_eq!(texture_bytes_key_level(&ranges, page, &[], true), 0);
         assert_eq!(texture_bytes_key_level(&ranges, page, &[], false), page as u64);
+    }
+
+    #[test]
+    fn texture_skip_empty_dirty_skips_armed_without_page_walk() {
+        let page = 16 * 1024;
+        let skip = TextureSkip::from_parts(vec![10, 20], vec![], page);
+        // Armed + empty dirty → skip (no per-page probe).
+        assert!(skip.skip_clean(10, 0x20_0000, 256 * page));
+        assert!(skip.skip_clean(20, 0x30_0000, page));
+        // Unarmed → must read.
+        assert!(!skip.skip_clean(99, 0x20_0000, page));
+    }
+
+    #[test]
+    fn texture_skip_dirty_page_forces_read_only_for_overlapping_key() {
+        let page = 16 * 1024;
+        let dirty = vec![0x20_0000 + 3 * page];
+        let skip = TextureSkip::from_parts(vec![1, 2], dirty, page);
+        assert!(!skip.skip_clean(1, 0x20_0000, 8 * page), "staging overlaps dirty page");
+        assert!(skip.skip_clean(2, 0x40_0000, 8 * page), "other armed texture stays clean");
+        // Range before the dirty page only.
+        assert!(skip.skip_clean(1, 0x20_0000, 2 * page));
+    }
+
+    #[test]
+    fn range_has_dirty_page_is_log_in_dirty_count() {
+        let page = 4096usize;
+        let dirty: Vec<usize> = (0..100).map(|i| 0x1000_0000 + i * page).collect();
+        assert!(range_has_dirty_page(0x1000_0000 + 50 * page, 0x1000_0000 + 51 * page, page, &dirty));
+        assert!(!range_has_dirty_page(0x2000_0000, 0x2000_0000 + page, page, &dirty));
+        assert!(!range_has_dirty_page(0x1000_0000, 0x1000_0000 + page, page, &[]));
+    }
+
+    #[test]
+    fn confirmed_content_change_is_never_skipped_when_pages_look_clean() {
+        let page = 16 * 1024;
+        let skip = TextureSkip::from_parts(vec![7], vec![], page);
+        assert!(skip.skip_clean(7, 0x20_0000, page), "oracle alone would skip");
+        assert!(
+            keep_texture_key(7, false, true, &skip, 0x20_0000, page),
+            "probe/scanner-confirmed write must still sync"
+        );
+        assert!(
+            !keep_texture_key(7, false, false, &skip, 0x20_0000, page),
+            "whole-verify-only may skip when pages are clean"
+        );
+        assert!(keep_texture_key(7, true, false, &skip, 0x20_0000, page));
     }
 
     #[test]
