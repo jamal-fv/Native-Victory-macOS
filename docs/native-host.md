@@ -426,6 +426,8 @@ Further forms are taken at a join of several edges (27 November; met in the titl
 
 The G-buffer's six 32-lane compute programs (`4359f972`, `d8ff071a`, `e456bd43`, `3a137e94`, `5e820fc2`, `c56c4093`; 27 November) stopped at the head of one waterfall loop over descriptors, at about 0x1e4, with the same refusal. Two things the structure did not know caused it. (1) A 32-lane program makes two masks at once with `s_mov_b64 s[10:11], 0` or `s_bfm_b64 s[10:11], 32, 32` (none, and every lane). These are now constants for each half (`const32`), and a 32-lane value that a lane-width operation does not make falls through to that check. (2) VCC holds a mask from before the loop, and the loop copies it to another SGPR and back inside an if. At the loop head, every edge brings either VCC, a copy of it, or a join of those. `Lanes::unchanged` (`structure.rs`) follows that web of joins and `s_mov` copies (at most 64 values), and when it ends in one value, the join is that value. This is plain SSA equality: `s_mov` ignores EXEC, so lanes need no reasoning. With both, all six translate offline. Over the 1,756 refused compute programs, 51 more translate (347 to 398) and none regress. Tests (`victory-gpu`, Metal), in `split_wave_tests`: `a_mask_a_32_lane_wave_starts_as_a_pairs_constant_holds_the_lanes_ored_in` (both constants), `a_mask_a_divergent_loop_copies_away_and_back_is_the_mask_it_entered_with`, and the negative `a_mask_a_divergent_loop_replaces_is_not_taken_as_the_one_it_entered_with`. In that negative, the copy back is of another mask: it stays refused, or runs right.
 
+Pixel, vertex and mesh programs (`MaskData::Host`, `MaskData::None`, #444) also reach joins of tracked and untracked lane masks ("a lane-mask join of an untracked mask: data, on the host's lanes") when a host-wave waterfall loop peels active lanes with `s_bitset0(mask, s_ff1(mask))`, when a uniform `SCC` branch (`Lower::host_uniform_join`: no two lanes at the join with equal `Atom::Uniform` values take different incoming edges) joins a `v_cmp` mask with a 1-bit scalar broadcast (`s_bfe_i32` / `s_bfe_i64` of width 1, `s_mul_i32` by `-1`, or `s_bitreplicate_b64_b32` of a quad-invariant pattern; `s_bfe_i64` is also lowered in `Lower::sop`), or when an `s_cbranch_execz` skip edge brings stale SGPR data into a join whose reads under the narrowed `EXEC` are only `v_cndmask_b32`, `s_nor_*`, `s_orn2_*`/`s_andn2_*` with `EXEC` in either source position, or `s_*_{saveexec,wrexec}_*` (`Lower::unneeded_edges`). Those host-wave-consistent mask joins now lower through `Lower::host_number` (or uniform loop joins in mesh programs), while per-lane divergent jump arms and reads after restoring `EXEC` stay refused (`gfx_refusal_tests::host_lanes_waterfall_and_bfe_mask_joins_translate_while_divergent_jump_arms_stay_refused`, `gfx_refusal_tests::exec_skip_joins_read_only_by_v_cndmask_or_saveexec_translate_while_restored_exec_stays_refused`, `scaled_vertex_tests::pixel_waterfall_and_exec_skip_mask_joins_run_on_the_gpu`).
+
 ## Lane masks holding lanes elsewhere, read as data
 
 A lane mask read as a number is the ballot of its lanes' bits where it is written; a mask that also holds lanes not running there (a complement, a copy made where EXEC is not known) is instead the scalar operation that writes it, applied to its operands' numbers (`Lower::mask_number`). Where that is not possible the refusal now says why: "a lane mask holding lanes elsewhere read as data: " then "in a mesh, hull or geometry program" (any stage but compute, pixel and vertex), "a program input", "not written by a scalar ALU instruction", "written by a scalar instruction of the other width" (a `_b32` operation in a wave64 program, such as `s_and_saveexec_b32`), "the EXEC a saveexec keeps, or a mask written with EXEC", "shifted on the host's lanes", "an operand no SGPR or constant gives" or "a scalar operation not modelled". The story-load log of issue #110 (Series S) has three compute programs refused with the old, single message; the next log says which of these they are. Of the forms tried by hand in a single-block wave64 compute program (`s_and_saveexec_b64`, `s_orn1_saveexec_b64`, `s_brev_b64`, `s_wqm_b64`, `s_cselect_b32`, `s_mov_b32` and `s_not_b32` of `vcc_lo`), only `s_and_saveexec_b32` reached this refusal when `EXEC` on entry covered every lane (`st.active` held the mask, and `s_wqm_b64` hit the `Atom::Quad => true` derivative shortcut); once written under a narrowed `EXEC` (`!st.active.contains(&lo)`), `s_*_saveexec`, `s_*_wrexec`, `s_brev_*`, and `s_wqm_*` entered `Lower::mask_number` and were refused.
@@ -751,6 +753,37 @@ heaps"), none regress and no output changes. The 305 compute programs move on to
 field the table gives as 0: a buffer's stride or swizzle" (290), "a descriptor's address or
 format read as data" (14) and "a register joining a lane mask and data, read as data" (1). Test:
 `resource::tests::a_descriptor_spilled_again_in_a_loop_is_still_the_load`.
+
+Three more forms of a per-lane join, ported from VIctory-macOS 6f8fe556 (the ray-traced shadow
+traces' BVH walks, `CS_RTShadowTrace32*`):
+- An edge that brings a join of masks (a loop's back edge carrying what an inner region left in
+  the register: that region's compare for the lanes that ran it, the header's mask for the
+  others), or a mask spilled to VGPR lanes and read back, is that join (`Lower::restored_mask`).
+- An edge whose lanes are in none of the masks the other edges bring, those masks being joins of
+  masks a region made, reads 0 (`no_mask_lane_through_joins`): `no_mask_lane_on_edge` through
+  joins, with the same reasoning (the compiler merges no value for those lanes, so where the
+  whole wave skips the region the data there is a reused register).
+- In compute, wave32, data written along the edge only (a region the other lanes skip reused
+  the register for a constant-buffer or descriptor-table dword) is no mask for that edge's lanes:
+  with the console's lanes, the lane's bit of the number, as at a uniform join, else 0. Only data
+  made from no mask counts (`made_without_masks`: loads, inputs, and scalar work on them); data
+  from before the region (it dominates the join, `dominates_join`) stays refused, and so does a
+  mask XORed with data (`split_wave_tests::a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a_join`).
+Guesses: in the second form, where the whole wave skips the region, the data the skipping lanes
+bring is never read as a mask; in the third, the mask was dead where the compiler reused its
+register, so what the other edges' lanes read from it (their mask here; on the console, where the
+region's write is the whole wave's, the data's bits) changes no result. Neither was checked on the
+GPU against the console.
+On the r81 corpus (19,127 containers, Series S, the native host's options), 22 more compute
+programs translate (19,011 to 19,033): 19 by the first form (`0a5ecfee6b79e13b`,
+`17af15c4015cb4b6`, `a53a7977fe762268`, ...) and 3 of the 7 traces, which need all three
+(`534b3645dd344ab2`, `d50c03da6d935d87`, `ffd9788ba9fec033`); none regress and no output
+changes. Two other traces now stop at a later join. Tests (`emit::lower::tests`):
+`a_loops_mask_its_back_edge_brings_as_a_join_of_masks_lowers`,
+`a_join_of_masks_a_region_made_is_no_mask_for_the_lanes_that_skipped_it`,
+`a_mask_register_reused_for_data_a_region_loads_is_no_mask_for_its_lanes` (each fails without its
+arm), and `a_mask_joined_with_a_reused_registers_data_lowers` (data from before the region stays
+refused).
 
 In a mesh shader, a uniform branch can skip a block that replaces a scalar mask with a
 vector compare result. At the join each mesh thread uses its group index modulo the console
@@ -2590,7 +2623,8 @@ root SRV `t1` of the memory space (`victory_shader::emit`, "View addresses"; `Ho
 view_addresses`). The native host bound no such table and refused every such program ("needs view
 addresses or write marks"; write marks stay refused, as "needs write marks"). Each resource heap now
 has one (`NativeHost::view_addresses`, `NativeHeap::addresses`): four dwords per title entry, a
-buffer view's title address (dword 0, and the low 16 bits of dword 1), a texture view's size fields
+buffer view's title address (dword 0, and the low 16 bits of dword 1; its stride, record count and
+type word since, below), a texture view's size fields
 (`descriptor::texture_words`, the D3D12 path's, now shared), zeros for anything else. It is made
 the first time a shader reads it, from the heap's records as they are then, and kept current by
 every mirrored write (`NativeHost::mirror`). It follows the page table in the argument buffer
@@ -2661,6 +2695,29 @@ check, a read of a buffer's whole dword 1 translated.
 
 shortcut: the kind of view is the load's (eight dwords at a whole descriptor are an image), and the
 swizzle reads as the identity.
+
+**A buffer's stride, record count and type word (27 November).** The view addresses now hold the
+first three dwords of the console's buffer descriptor and a nominal fourth, and the translator's
+per-dword masks (`seen_bits`) take a buffer's dword 1 bits 0-29 and dwords 0, 2 and 3 as held
+(`descriptors::buffer_words`): the base address (dword 0, dword 1 bits 0-15), the stride (dword 1
+bits 16-29: the element size, 0 for a raw view), `NUM_RECORDS` (dword 2: elements, or bytes for a
+raw view) and dword 3 (identity channel selects, a 32-bit float format, RESOURCE_LEVEL 1, OOB_SELECT
+3 for a raw view or 0),. The
+console compiler reads these to size a loop (`GetDimensions`) or to make a raw view of a structured
+one: keep dword 0, clear dword 1's stride (`and 0xc000ffff`), multiply the record count by the stride
+for the size in bytes, and set OOB_SELECT to raw in dword 3 (`and 0xcfffffff`, `or 0x30000000`).
+Programs doing either were refused, "a descriptor read only as data". Guesses, marked in the code:
+the console's driver writes a structured view's stride and element count, a typed view's element
+size and count, and a raw view's stride 0 and size in bytes; dword 3's format field is not the
+view's own (programs read it to rebuild a descriptor, not to choose a format). Measured on a corpus
+of the 19,173 shaders one run registered (Series S, through the story load), against main
+b998bb65: 53 more translate (52 vertex, 1 compute: reads of a buffer's record count), 0 regress, 54
+that translated before change output (they load a buffer descriptor's dwords 2-3, now read from the
+view addresses, and leave them unused). A buffer's swizzle bits (dword 1 bits 30-31) stay refused:
+four dwords at a per-lane heap index can be a texture's first four (#407), whose dword 1 the table
+holds as the width's low bits only, so a test of the whole dword against 0 would take a texture of
+some widths for a null view. Tests: `descriptors::tests::buffer_views_give_the_console_descriptor_words`,
+`gfx_refusal_tests::a_buffer_descriptors_record_count_and_type_word_read_as_numbers_translate`.
 
 ## Descriptor dwords read as data
 

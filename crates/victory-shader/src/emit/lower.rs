@@ -3848,6 +3848,38 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, keep, r, t)
     }
 
+    /// 64-bit signed bit-field extract (`s_bfe_i64`): `off` is masked to 6 bits, `width` >= 64
+    /// keeps all remaining bits.
+    fn bfe64(&mut self, a: V, off: V, width: V) -> V {
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        self.s.flags |= flags::INT64;
+        let (k63, k64, zero, one, ones) = (
+            self.s.m.int_const(i64t, 63),
+            self.s.m.int_const(i64t, 64),
+            self.s.m.int_const(i64t, 0),
+            self.s.m.int_const(i64t, 1),
+            self.s.m.int_const(i64t, -1),
+        );
+        let off = self.s.m.cast(c, Cast::ZExt, off, i64t);
+        let width = self.s.m.cast(c, Cast::ZExt, width, i64t);
+        let off = self.s.m.bin(c, Bin::And, off, k63);
+        let shifted = self.s.m.bin(c, Bin::AShr, a, off);
+        let full = self.s.m.cmp(c, pred::IUGE, width, k64);
+        let w = self.s.m.bin(c, Bin::And, width, k63);
+        let mask = self.s.m.bin(c, Bin::Shl, one, w);
+        let mask = self.s.m.bin(c, Bin::Sub, mask, one);
+        let mask = self.s.m.select(c, full, ones, mask);
+        let r = self.s.m.bin(c, Bin::And, shifted, mask);
+        let left = self.s.m.bin(c, Bin::Sub, k64, w);
+        let left = self.s.m.bin(c, Bin::And, left, k63);
+        let t = self.s.m.bin(c, Bin::Shl, r, left);
+        let t = self.s.m.bin(c, Bin::AShr, t, left);
+        let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
+        let keep = self.s.m.bin(c, Bin::Or, full, is0);
+        self.s.m.select(c, keep, r, t)
+    }
+
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
@@ -4347,6 +4379,17 @@ impl<'a> Lower<'a> {
                 src_ok && old_ok
             }
             "s_ashr_i32" => src.get(1).and_then(|&s| scalar_constant(s)) == Some(31),
+            "s_bfe_i32" => src
+                .get(1)
+                .and_then(|&s| scalar_constant(s))
+                .is_some_and(|imm| (imm >> 16 & 0x7F) == 1),
+            "s_mul_i32" => {
+                src.len() == 2
+                    && ((scalar_constant(src[0]) == Some(u32::MAX)
+                        && self.is_scalar_flag(def, src[1], depth - 1))
+                        || (scalar_constant(src[1]) == Some(u32::MAX)
+                            && self.is_scalar_flag(def, src[0], depth - 1)))
+            }
             "s_sub_i32" | "s_sub_u32" => {
                 src.first().and_then(|&s| scalar_constant(s)) == Some(0)
                     && src
@@ -4593,6 +4636,21 @@ impl<'a> Lower<'a> {
                 let want = if wave64 { 63 } else { 31 };
                 return src.get(1).and_then(|&s| scalar_constant(s)) == Some(want);
             }
+            if name == (if wave64 { "s_bfe_i64" } else { "s_bfe_i32" }) {
+                return src
+                    .get(1)
+                    .and_then(|&s| scalar_constant(s))
+                    .is_some_and(|imm| (imm >> 16 & 0x7F) == 1);
+            }
+            if wave64 && name == "s_bitreplicate_b64_b32" {
+                return match src.first().copied() {
+                    Some(op) if scalar_constant(op).is_some_and(|c| c.rotate_left(2) == c) => true,
+                    Some(Operand::Scalar { code, .. }) if code != NULL => lo_inst
+                        .read(Reg::S(code))
+                        .is_some_and(|v| self.is_uniform_bitmask32(v, 8)),
+                    _ => false,
+                };
+            }
             if !wave64 {
                 match name {
                     "s_movk_i32" => {
@@ -4606,6 +4664,13 @@ impl<'a> Lower<'a> {
                             imm.map(|x| i32::from(x as i16) as u32),
                             Some(0 | u32::MAX)
                         ) && dst.is_some_and(|d| op_mask(lo_inst, d, visited));
+                    }
+                    "s_mul_i32" => {
+                        return src.len() == 2
+                            && ((scalar_constant(src[0]) == Some(u32::MAX)
+                                && self.is_scalar_flag(lo_inst, src[1], 8))
+                                || (scalar_constant(src[1]) == Some(u32::MAX)
+                                    && self.is_scalar_flag(lo_inst, src[0], 8)));
                     }
                     "s_sub_u32" | "s_sub_i32" => {
                         // `0 - mask`, `0 - flag`, or `mask - 1`.
@@ -6344,6 +6409,26 @@ impl<'a> Lower<'a> {
                     self.set(hi, Val::I32(rhi));
                     Ok(())
                 }
+                "s_bfe_i64" => {
+                    let (a, ah, b) = (half(self, 0, 0)?, half(self, 0, 1)?, src32(self, 1)?);
+                    let i64t = self.s.m.int(64);
+                    self.s.flags |= flags::INT64;
+                    let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
+                    let ah = self.s.m.cast(c, Cast::ZExt, ah, i64t);
+                    let k32 = self.s.m.int_const(i64t, 32);
+                    let ah = self.s.m.bin(c, Bin::Shl, ah, k32);
+                    let a = self.s.m.bin(c, Bin::Or, a, ah);
+                    let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
+                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
+                    let w = self.s.m.bin(c, Bin::And, w, k127);
+                    let r = self.bfe64(a, b, w);
+                    let (rl, rh) = self.split64(r);
+                    self.set(lo, Val::I32(rl));
+                    self.set(hi, Val::I32(rh));
+                    let s = nonzero(self, rl, rh);
+                    self.set(scc, Val::Bit(s));
+                    Ok(())
+                }
                 _ => Err(name),
             };
         }
@@ -7706,9 +7791,12 @@ impl<'a> Lower<'a> {
     /// dwords 1-3 (width, height, first and last level, type: size queries
     /// of a texture the program never samples). They come from the host's
     /// view addresses, `t1` in [`super::shader::MEMORY_SPACE`]: four dwords
-    /// per heap index. The table gives every other field as 0, so a program
-    /// that can see one of their bits (`seen_bits`) is refused: a buffer's
-    /// stride and swizzle (dword 1 bits 16-31) and dwords 2-3, an image's
+    /// per heap index: a buffer's stride and record count and a nominal format
+    /// and type word too (the host's `descriptors::buffer_words`: programs
+    /// size loops by the record count, or make a raw view of a structured one
+    /// by clearing the stride and setting OOB_SELECT in dword 3). The table
+    /// gives every other field as 0, so a program that can see one of their
+    /// bits (`seen_bits`) is refused: a buffer's swizzle (dword 1 bits 30-31), an image's
     /// base address, minimum level and format (dword 0, dword 1 bits 0-29),
     /// dword 2 bits 30-31, tiling (dword 3 bits 20-27) and dwords 4-7.
     // shortcut: the swizzle reads as the identity; the kind of view is the
@@ -7717,15 +7805,24 @@ impl<'a> Lower<'a> {
     // multiples).
     fn view_addresses(&mut self, inst: &Inst, site: Site, code: u8, count: u32) -> Result<(), Why> {
         // What the table holds of each dword, and why reading the rest stops the program.
-        const BUFFER: [(u32, Why); 2] = [
+        // A buffer's: the address (dword 0, dword 1 bits 0-15), the stride (dword 1 bits 16-29),
+        // the record count (dword 2) and the host's nominal format and type word (dword 3), as
+        // `descriptors::buffer_words` writes them. A program that sees dword 1's top bits stays
+        // refused: four dwords at a per-lane heap index can be a texture's (#407), whose dword 1
+        // the table holds as the width's low bits only, so a test of the whole dword against 0
+        // would take a texture of some widths for a null view.
+        const BUFFER: [(u32, Why); 4] = [
             (!0, ""),
             (
-                0xFFFF,
-                "a view address field the table gives as 0: a buffer's stride or swizzle",
+                0x3FFF_FFFF,
+                "a view address field the table gives as 0: a buffer's swizzle (or a texture's \
+                 dword 1, #407)",
             ),
+            (!0, ""),
+            (!0, ""),
         ];
         const BUFFER_REST: Why =
-            "a view address field the table gives as 0: a buffer's record count or format";
+            "a view address field the table gives as 0: a dword past a buffer's descriptor";
         const IMAGE: [(u32, Why); 4] = [
             (
                 0,
@@ -11850,15 +11947,62 @@ impl<'a> Lower<'a> {
             let mut on_cycle = |x: usize| -> bool {
                 *cycle_cache[x].get_or_insert_with(|| self.on_cycle(x))
             };
-            // What reading a joined mask keeps: `Some(true)` the lanes of EXEC (an AND, a NAND, or
-            // `s_orn2` by EXEC), `Some(false)` the others (`s_andn2` by EXEC), `None` anything else.
-            let keeps_exec_read = |inst: &Inst| -> Option<bool> {
-                let by_exec = matches!(&inst.fields, Fields::Sop { src, .. }
-                    if matches!(src.get(1), Some(Operand::Scalar { code: EXEC, .. })));
+            // What reading a joined mask keeps: `Some(true)` the lanes of EXEC (an AND, a NAND,
+            // `s_orn2` by EXEC, `s_{and,nand,andn1,orn2}_{saveexec,wrexec}`, or `v_cndmask_b32`),
+            // `Some(false)` the others (`s_andn2` by EXEC, `s_nor` with EXEC, or
+            // `s_{andn2,nor,orn1}_{saveexec,wrexec}`), `None` anything else.
+            let keeps_exec_read = |inst: &Inst, reg: Reg| -> Option<bool> {
+                if matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    return None;
+                }
+                if let Fields::Valu(v) = &inst.fields {
+                    return (inst.name() == "v_cndmask_b32" && v.dpp.is_none() && v.sdwa.is_none())
+                        .then_some(true);
+                }
+                let is_exec = |op: Option<&Operand>| {
+                    matches!(op, Some(Operand::Scalar { code: EXEC, .. }))
+                };
+                let (s0, s1) = match &inst.fields {
+                    Fields::Sop { src, .. } => (is_exec(src.first()), is_exec(src.get(1))),
+                    _ => (false, false),
+                };
                 match inst.name() {
-                    "s_and_b32" | "s_and_b64" | "s_nand_b32" | "s_nand_b64" => Some(true),
-                    "s_orn2_b32" | "s_orn2_b64" if by_exec => Some(true),
-                    "s_andn2_b32" | "s_andn2_b64" if by_exec => Some(false),
+                    "s_and_b32" | "s_and_b64" | "s_nand_b32" | "s_nand_b64" if s0 || s1 => {
+                        Some(true)
+                    }
+                    "s_nor_b32" | "s_nor_b64" if s0 || s1 => Some(false),
+                    "s_orn2_b32" | "s_orn2_b64" if s1 => Some(true),
+                    "s_orn2_b32" | "s_orn2_b64" if s0 => Some(false),
+                    "s_andn2_b32" | "s_andn2_b64" if s1 => Some(false),
+                    "s_andn2_b32" | "s_andn2_b64" if s0 => Some(true),
+                    "s_and_saveexec_b32"
+                    | "s_and_saveexec_b64"
+                    | "s_and_wrexec_b32"
+                    | "s_and_wrexec_b64"
+                    | "s_nand_saveexec_b32"
+                    | "s_nand_saveexec_b64"
+                    | "s_nand_wrexec_b32"
+                    | "s_nand_wrexec_b64"
+                    | "s_andn1_saveexec_b32"
+                    | "s_andn1_saveexec_b64"
+                    | "s_andn1_wrexec_b32"
+                    | "s_andn1_wrexec_b64"
+                    | "s_orn2_saveexec_b32"
+                    | "s_orn2_saveexec_b64"
+                    | "s_orn2_wrexec_b32"
+                    | "s_orn2_wrexec_b64" => Some(true),
+                    "s_andn2_saveexec_b32"
+                    | "s_andn2_saveexec_b64"
+                    | "s_andn2_wrexec_b32"
+                    | "s_andn2_wrexec_b64"
+                    | "s_nor_saveexec_b32"
+                    | "s_nor_saveexec_b64"
+                    | "s_nor_wrexec_b32"
+                    | "s_nor_wrexec_b64"
+                    | "s_orn1_saveexec_b32"
+                    | "s_orn1_saveexec_b64"
+                    | "s_orn1_wrexec_b32"
+                    | "s_orn1_wrexec_b64" => Some(false),
                     _ => None,
                 }
             };
@@ -11894,7 +12038,9 @@ impl<'a> Lower<'a> {
                         let inst = &p.blocks[bb].insts[i];
                         // The lanes whose bits of the join the result keeps: EXEC's, or
                         // (`s_andn2` by EXEC) the others.
-                        let Some(keeps_exec) = keeps_exec_read(inst) else { return false };
+                        let Some(keeps_exec) = keeps_exec_read(inst, phi.reg) else {
+                            return false;
+                        };
                         // In another block the edge's lanes are the same lanes only where
                         // neither block runs again (the else part of an if, further down).
                         let Some(exec) = inst
@@ -11965,7 +12111,7 @@ impl<'a> Lower<'a> {
                     && rd.iter().all(|&(bb, ii)| {
                         let inst = &p.blocks[bb].insts[ii];
                         bb == e
-                            && keeps_exec_read(inst) == Some(true)
+                            && keeps_exec_read(inst, p.blocks[e].phis[i].reg) == Some(true)
                             && inst.read(Reg::S(EXEC)).is_some_and(|x| {
                                 let y = self
                                     .phi_at
@@ -12048,6 +12194,299 @@ impl<'a> Lower<'a> {
                     .all(|a| matches!(a, Atom::Uniform(v) if uniform_scc(*v))),
                 _ => true,
             })
+    }
+
+    /// The mask a lane-mask phi (phi `i` of block `b`) gets along edge `n`
+    /// where the register holds no tracked mask but one the pass can
+    /// follow: a mask spilled to VGPR lanes and read back (`v_readlane_b32`
+    /// of the lanes `v_writelane_b32` filled), or a join of masks (a loop
+    /// whose back edge brings the mask an inner join or a restore left).
+    /// In wave64 both dwords must be the pair's. (Port of VIctory-macOS 6f8fe556.)
+    fn restored_mask(
+        &mut self,
+        b: usize,
+        i: usize,
+        n: usize,
+        at: usize,
+    ) -> Option<Result<V, Why>> {
+        let (p, st) = (self.x.p, self.x.st);
+        let phi = &p.blocks[b].phis[i];
+        let (mut lo, mut hi) = (phi.args[n], None);
+        if self.x.native.wave64 {
+            let Reg::S(c) = phi.reg else { return None };
+            let high = p.blocks[b].phis.iter().find(|q| q.reg == Reg::S(c + 1))?;
+            hi = Some(high.args[n]);
+        }
+        // Through restores to the value spilled.
+        for _ in 0..8 {
+            let Some(&r) = st.restored.get(&lo) else { break };
+            lo = r;
+            if let Some(h) = hi {
+                hi = Some(*st.restored.get(&h)?);
+            }
+        }
+        if hi.is_some() && self.pair_high(lo) != hi {
+            return None;
+        }
+        if let Some(&m) = st.masks.get(&lo) {
+            return Some(self.boolean(m, at));
+        }
+        (self.phi_at.contains_key(&lo) && self.joins_masks(lo, &mut Vec::new()))
+            .then(|| self.atom(Atom::Phi(lo), at))
+    }
+
+    /// Whether value `v` is defined in a block dominating block `b` (an
+    /// input, or a value from before every path to `b`). `idom` caches the
+    /// immediate dominators.
+    fn dominates_join(&self, v: Value, b: usize, idom: &mut Vec<usize>) -> bool {
+        let p = self.x.p;
+        let def = match (self.def_block.get(&v), self.phi_at.get(&v)) {
+            (Some(&d), _) | (_, Some(&(d, _))) => d,
+            _ => return true,
+        };
+        if idom.is_empty() {
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            *idom = crate::ir::idoms(&p.blocks, &order, &self.rpo);
+        }
+        let mut d = b;
+        loop {
+            if d == def {
+                return true;
+            }
+            match idom.get(d) {
+                Some(&up) if up != d && up != usize::MAX => d = up,
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether scalar value `v` is data no mask is made of, followed `depth` scalar steps back: a
+    /// dword a scalar memory load gives, a program input, or scalar ALU work on such values
+    /// (constants moved in, shifts of a loaded pointer). A tracked mask, EXEC, SCC, a join or a
+    /// lane read (a mask may be read back from VGPR lanes) is not, nor anything made from one (a
+    /// mask XORed with data, say).
+    fn made_without_masks(&self, v: Value, depth: u8) -> bool {
+        let st = self.x.st;
+        if st.masks.contains_key(&v) || st.highs.contains_key(&v) || st.restored.contains_key(&v) {
+            return false;
+        }
+        let Some(inst) = self.def_inst(v) else {
+            return self.x.p.inputs.iter().any(|&(reg, x)| x == v && matches!(reg, Reg::S(_)));
+        };
+        match &inst.fields {
+            Fields::Smem { .. } => true,
+            Fields::Sop { .. } if depth > 0 => inst.reads.iter().all(|&(reg, r)| match reg {
+                Reg::S(c) if c == EXEC || c == EXEC + 1 => false,
+                Reg::S(_) => self.made_without_masks(r, depth - 1),
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether phi value `v` joins a tracked mask (directly, through
+    /// restores of spilled lanes or through other phis).
+    fn joins_masks(&self, v: Value, seen: &mut Vec<Value>) -> bool {
+        let st = self.x.st;
+        if st.masks.contains_key(&v) {
+            return true;
+        }
+        if let Some(&r) = st.restored.get(&v) {
+            return self.joins_masks(r, seen);
+        }
+        let Some(&(b, i)) = self.phi_at.get(&v) else {
+            return false;
+        };
+        if seen.contains(&v) || seen.len() > 64 {
+            return false;
+        }
+        seen.push(v);
+        self.x.p.blocks[b].phis[i]
+            .args
+            .iter()
+            .any(|&a| self.joins_masks(a, seen))
+    }
+
+    /// [`Self::no_mask_lane_on_edge`] where the masks of the other edges
+    /// may be joins of masks or masks spilled and read back: each mask
+    /// they are made of is clear in every lane of edge `n` (data among
+    /// them, as data on another edge there, does not count).
+    fn no_mask_lane_through_joins(&self, b: usize, args: &[Value], n: usize) -> bool {
+        let on_n = self.lane_edge(self.x.p.blocks[b].preds[n], b);
+        let mut some = false;
+        for (k, &arg) in args.iter().enumerate() {
+            if k == n || !self.joins_masks(arg, &mut Vec::new()) {
+                continue;
+            }
+            some = true;
+            let budget = std::cell::Cell::new(4096);
+            if !self.mask_clear_in(arg, &on_n, &mut Vec::new(), &budget) {
+                return false;
+            }
+        }
+        some
+    }
+
+    /// Whether every lane meeting `lanes` reads 0 from mask value `v`: its
+    /// tracked mask cannot hold such a lane, or it is a join (or a restore)
+    /// of masks that each cannot. A join met again on a cycle adds no mask
+    /// (by induction over the iterations). `budget` bounds the steps.
+    fn mask_clear_in(
+        &self,
+        v: Value,
+        lanes: &[(Bool, bool)],
+        seen: &mut Vec<Value>,
+        budget: &std::cell::Cell<u32>,
+    ) -> bool {
+        let st = self.x.st;
+        if budget.get() == 0 {
+            return false;
+        }
+        budget.set(budget.get() - 1);
+        if let Some(&m) = st.masks.get(&v) {
+            let mut l = lanes.to_vec();
+            l.push((m, true));
+            if !st.bools.meet(&l) {
+                return true;
+            }
+        }
+        if let Some(&r) = st.restored.get(&v) {
+            return self.mask_clear_in(r, lanes, seen, budget);
+        }
+        if seen.contains(&v) {
+            return true;
+        }
+        if let Some(inst) = self.def_inst(v) {
+            if seen.len() > 64 {
+                return false;
+            }
+            seen.push(v);
+            return self.made_clear_in(inst, v, lanes, seen, budget);
+        }
+        let Some(&(b, i)) = self.phi_at.get(&v) else {
+            return false;
+        };
+        if seen.len() > 64 {
+            return false;
+        }
+        seen.push(v);
+        self.x.p.blocks[b].phis[i].args.iter().all(|&a| {
+            !self.joins_masks(a, &mut Vec::new()) && !st.masks.contains_key(&a)
+                || self.mask_clear_in(a, lanes, seen, budget)
+        })
+    }
+
+    /// [`Self::mask_clear_in`] for the mask `v` that `inst` writes, by what
+    /// it is made of: a compare (and a carry) holds only lanes EXEC holds
+    /// there; an AND is clear where either side is, an OR or a select where
+    /// both are, a copy where its source is; `s_*_saveexec` saves EXEC and
+    /// `s_andn2_wrexec` keeps lanes of its source only.
+    fn made_clear_in(
+        &self,
+        inst: &Inst,
+        v: Value,
+        lanes: &[(Bool, bool)],
+        seen: &[Value],
+        budget: &std::cell::Cell<u32>,
+    ) -> bool {
+        let clear = |r: Option<Value>| {
+            r.is_some_and(|x| self.mask_clear_in(x, lanes, &mut seen.to_vec(), budget))
+        };
+        let exec = || clear(inst.read(Reg::S(EXEC)));
+        if matches!(inst.fields, Fields::Valu(_)) {
+            let n = inst.name();
+            let carry = ["v_add_co", "v_sub_co", "v_subrev_co"];
+            let mask = n.starts_with("v_cmp") || carry.iter().any(|c| n.starts_with(c));
+            return mask && exec();
+        }
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return false;
+        };
+        let width = if self.x.native.wave64 { "_b64" } else { "_b32" };
+        let Some(op) = inst.name().strip_prefix("s_").and_then(|o| o.strip_suffix(width)) else {
+            return false;
+        };
+        let operand = |k: usize| match src.get(k) {
+            Some(&Operand::Scalar { code: NULL, .. }) | Some(&Operand::Const(128)) => true,
+            Some(&Operand::Scalar { code, .. }) => clear(inst.read(Reg::S(code))),
+            _ => false,
+        };
+        if let Some(f) = op.strip_suffix("_saveexec") {
+            if inst.write(Reg::S(EXEC)) != Some(v) {
+                return exec();
+            }
+            return match f {
+                "and" => operand(0) || exec(),
+                "andn2" => operand(0),
+                "andn1" => exec(),
+                "or" => operand(0) && exec(),
+                _ => false,
+            };
+        }
+        match op {
+            "andn2_wrexec" | "mov" | "andn2" => operand(0),
+            "andn1_wrexec" => exec(),
+            "and" => operand(0) || operand(1),
+            "or" | "xor" | "cselect" => operand(0) && operand(1),
+            _ => false,
+        }
+    }
+
+    /// Whether every lane that reaches IR block `b` enters it along the same
+    /// incoming edge as the rest of its host wave: every branch on an incoming
+    /// predecessor is uniform (`uniform_join`), and under every assignment to
+    /// the host-wave-uniform SCC atoms (`uniform_scc`), no reachable incoming
+    /// edge can be taken by some lanes at `b` while skipped by others.
+    fn host_uniform_join(&self, b: usize, uniform_scc: impl Fn(Value) -> bool) -> bool {
+        if !self.uniform_join(b, &uniform_scc) {
+            return false;
+        }
+        let st = self.x.st;
+        let reach_b = st.reach[b];
+        for &q in &self.x.p.blocks[b].preds {
+            if self.block[q].is_none() || self.never_taken(q, b) {
+                continue;
+            }
+            let edge = self.lane_edge(q, b);
+            let mut uniforms = Vec::new();
+            for &(f, _) in std::iter::once(&(reach_b, true)).chain(&edge) {
+                for a in st.bools.support(f) {
+                    if let Atom::Uniform(v) = a {
+                        if !uniform_scc(v) {
+                            return false;
+                        }
+                        if let Some(u) = st.bools.literal(a)
+                            && !uniforms.contains(&u)
+                        {
+                            uniforms.push(u);
+                        }
+                    }
+                }
+            }
+            if uniforms.len() > 6 {
+                return false;
+            }
+            for bits in 0..(1u32 << uniforms.len()) {
+                let mut base = Vec::with_capacity(1 + uniforms.len() + edge.len());
+                base.push((reach_b, true));
+                for (k, &u) in uniforms.iter().enumerate() {
+                    base.push((u, bits >> k & 1 != 0));
+                }
+                let mut taken = base.clone();
+                taken.extend_from_slice(&edge);
+                if !st.bools.meet(&taken) {
+                    continue;
+                }
+                for &(ef, es) in &edge {
+                    let mut missed = base.clone();
+                    missed.push((ef, !es));
+                    if st.bools.meet(&missed) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Whether no lane goes from IR block `q` to `b`.
@@ -15853,6 +16292,7 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(phi, incoming);
         }
         let mut mesh_split = None;
+        let mut idom = Vec::new();
         loop {
             // Either kind of join can ask for the other: drain both.
             self.fill_numeric_masks().map_err(|why| unsupported(0, why))?;
@@ -15868,19 +16308,29 @@ impl<'a> Lower<'a> {
             // single block, the whole wave brings either its mask or the scalar
             // data. Two unconditional jumps from separate arms prove no such thing.
             let preds = &p.blocks[b].preds;
+            let has_mask_pair = phi.args.iter().enumerate().any(|(n, &lo)| {
+                self.x.st.mask_bits(lo, high.map(|h| h.args[n])).is_some()
+            });
             let mesh_branch = self.s.mesh.is_some()
                 && matches!(preds.as_slice(), &[a, c] if a != b && c != b
                     && (p.blocks[a].preds == [c] || p.blocks[c].preds == [a]))
-                && phi.args.iter().enumerate().any(|(n, &lo)| {
-                    self.x.st.mask_bits(lo, high.map(|h| h.args[n])).is_some()
-                });
+                && has_mask_pair;
             let uniform = self.uniform_join(b, |_| true);
-            let mesh_number = uniform && mesh_branch && {
+            let mesh_number = uniform && self.s.mesh.is_some() && has_mask_pair && {
                 // Each host half can read a different first lane.
                 let split = mesh_split.get_or_insert_with(|| split_scc(p, &Set::default()));
                 !split.contains(&phi.value)
                     && high.is_none_or(|h| !split.contains(&h.value))
-                    && self.uniform_join(b, |scc| !split.contains(&scc))
+                    && ((mesh_branch && self.uniform_join(b, |scc| !split.contains(&scc)))
+                        || self.host_uniform_join(b, |scc| !split.contains(&scc)))
+            };
+            let host_uniform = self.mask_data == MaskData::Host && {
+                let split_wave = self.x.native.wave64 && self.x.wave32_host;
+                let split = mesh_split.get_or_insert_with(|| split_scc(p, &Set::default()));
+                (!split_wave
+                    || (!split.contains(&phi.value)
+                        && high.is_none_or(|h| !split.contains(&h.value))))
+                    && self.host_uniform_join(b, |scc| !split_wave || !split.contains(&scc))
             };
             let number = self.console_lanes && uniform || mesh_number;
             let mut incoming = Vec::new();
@@ -15910,6 +16360,24 @@ impl<'a> Lower<'a> {
                 } else {
                     self.x.st.masks.get(&arg).copied()
                 };
+                // A spilled and restored mask, or a join of masks (made before the match, which
+                // borrows the values).
+                let restored = if mask.is_none()
+                    && !self.unneeded_edges().contains(&(phi.value, n))
+                    && !(number && matches!(self.vals.get(&arg), Some(&Val::I32(_))))
+                    && !(!uniform && self.no_mask_lane_on_edge(b, &phi.args, n))
+                {
+                    self.restored_mask(b, i, n, qb)
+                } else {
+                    None
+                };
+                let host_number = !number
+                    && host_uniform
+                    && self.is_host_wave_mask(
+                        arg,
+                        high.map(|h| h.args[n]),
+                        &mut Set::default(),
+                    );
                 let x = match (mask, self.vals.get(&arg)) {
                     (Some(m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
                     // Console flow: every lane arrives by the wave's edge, so data on it is the
@@ -15939,7 +16407,7 @@ impl<'a> Lower<'a> {
                     (None, _) if self.unneeded_edges().contains(&(phi.value, n)) => {
                         self.s.m.bool(false)
                     }
-                    (None, Some(&Val::I32(word))) if number => {
+                    (None, Some(&Val::I32(word))) if number || host_number => {
                         let hi = if self.x.native.wave64 {
                             match high.and_then(|h| self.vals.get(&h.args[n])) {
                                 Some(&Val::I32(hi)) => Some(hi),
@@ -15947,6 +16415,11 @@ impl<'a> Lower<'a> {
                             }
                         } else {
                             None
+                        };
+                        let hi = if host_number && self.x.wave32_host {
+                            None
+                        } else {
+                            hi
                         };
                         self.lane_bit(qb, word, hi)
                     }
@@ -15964,6 +16437,43 @@ impl<'a> Lower<'a> {
                             }) =>
                     {
                         self.boolean(m, qb).map_err(|w| unsupported(offset, w))?
+                    }
+                    // A mask spilled to VGPR lanes and read back, or a join of masks (VIctory-macOS
+                    // 6f8fe556).
+                    (None, _) if let Some(r) = restored => r.map_err(|w| unsupported(offset, w))?,
+                    // As `no_mask_lane_on_edge`, through joins of masks (a region's mask its
+                    // inner join made, the saved EXEC of an inner region): every mask they join
+                    // is clear in the lanes of this edge.
+                    // Guess, as there: where the whole wave skips the region, the data this edge
+                    // brings is a reused register the code never reads as a mask.
+                    (None, _) if !uniform && self.no_mask_lane_through_joins(b, &phi.args, n) => {
+                        self.s.m.bool(false)
+                    }
+                    // A per-lane join in compute where the register holds data written along
+                    // this edge only (a descriptor, a constant, a constant-buffer dword loaded in
+                    // a region the other lanes skip: the compiler reused a register the mask was
+                    // dead in, so lanes coming along it read no mask from it). With console lanes
+                    // the lane's bit of the number, as at a uniform join; else, or where it is no
+                    // number, 0. Only data made from no mask (`made_without_masks`) counts. Data
+                    // from before the region (an old value the region's mask replaces for every
+                    // lane on the console, the saved EXEC say) stays refused.
+                    // VIctory-macOS 6f8fe556 (the ray-traced shadows' BVH walks).
+                    // Guess: the mask was dead where the compiler reused its register, so what the
+                    // other edges' lanes read from it (their mask here; on the console, where the
+                    // region's write is the whole wave's, the data's bits) changes no result.
+                    (None, v)
+                        if self.mask_data == MaskData::Console
+                            && !self.x.native.wave64
+                            && !uniform
+                            && self.made_without_masks(arg, 8)
+                            && !self.dominates_join(arg, b, &mut idom) =>
+                    {
+                        match v {
+                            Some(&Val::I32(word)) if self.console_lanes => {
+                                self.lane_bit(qb, word, None)
+                            }
+                            _ => self.s.m.bool(false),
+                        }
                     }
                     // Data that is all lanes or none (`s_mov_b64 s, -1`) is that bit on any lanes.
                     (None, Some(&Val::I32(word)))
@@ -16512,6 +17022,135 @@ mod tests {
             vec![buffer],
         )
         .map(|_| ())
+    }
+
+    #[test]
+    fn a_mask_joined_with_a_reused_registers_data_lowers() {
+        // s20 holds a compare's mask, then (in a branch some lanes take) a
+        // sampler dword; after the join it is read as a mask (compute
+        // 43ce3255529b200a; port of VIctory-macOS 6f8fe556).
+        let body = [
+            0xD4C5_0014, // v_cmp_ne_u32 s20, 0, v1
+            0x0002_0280,
+            0x7D8A_0480, // v_cmp_ne_u32 vcc_lo, 0, v2
+            0xBE95_3C6A, // s_and_saveexec_b32 s21, vcc_lo
+            0xBF88_0001, // s_cbranch_execz +1
+            0xB014_0092, // s_movk_i32 s20, 0x92
+            0xBEFE_0315, // s_mov_b32 exec_lo, s21
+            0xD501_0000, // v_cndmask_b32 v0, 0, 1, s20
+            0x0051_0280,
+        ];
+        assert_eq!(refusal(lowers_valu(&body)), None);
+        // The old value on the skip edge instead, the region's mask the
+        // saved EXEC (every lane, the skipping ones included, on the
+        // console): refused (`synthetic_tests::
+        // a_compare_mask_joined_with_data_on_the_skip_edge_is_0_there`).
+        let body = [
+            0xBE86_0385, // s_mov_b32 s6, 5
+            0x7D88_0290, // v_cmp_gt_u32 vcc_lo, 16, v1
+            0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+            0xBF88_0001, // s_cbranch_execz +1
+            0xBE86_030C, // s_mov_b32 s6, s12
+            0xBEFE_030C, // s_mov_b32 exec_lo, s12
+            0xD501_0000, // v_cndmask_b32 v0, 0, 1, s6
+            0x0019_0280,
+        ];
+        let what = refusal(lowers_valu(&body)).expect("the saved EXEC joined with data");
+        assert!(what.contains("lane-mask join"), "{what}");
+    }
+
+    #[test]
+    fn a_mask_register_reused_for_data_a_region_loads_is_no_mask_for_its_lanes() {
+        // s20 holds a compare's mask; in a region some lanes take the compiler reuses it for a
+        // constant-buffer dword or a descriptor-table dword (`s_buffer_load_dword`,
+        // `s_load_dword`), and after the join reads it as a mask: the ray-traced shadows' BVH
+        // walks (`CS_RTShadowTrace32HQ_TiledFarOnly` 534b3645dd344ab2). Port of VIctory-macOS
+        // 6f8fe556.
+        let body = |load: [u32; 2]| {
+            let mut w = vec![
+                0xD4C5_0014,
+                0x0202_0280, // v_cmp_ne_u32_e64 s20, 0, v1
+                0x7D8A_0480, // v_cmp_ne_u32 vcc_lo, 0, v2
+                0xBE95_3C6A, // s_and_saveexec_b32 s21, vcc_lo
+                0xBF88_0003, // s_cbranch_execz JOIN
+            ];
+            w.extend(load);
+            w.extend([
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xBEFE_0315, // JOIN: s_mov_b32 exec_lo, s21
+                0xD501_0000,
+                0x0051_0280, // v_cndmask_b32_e64 v0, 0, 1, s20
+            ]);
+            w
+        };
+        let buffer = [0xF420_0504, 0xFA00_0010]; // s_buffer_load_dword s20, s[8:11], 0x10
+        let table = [0xF400_0502, 0xFA00_0010]; // s_load_dword s20, s[4:5], 0x10
+        for load in [buffer, table] {
+            assert_eq!(refusal(lowers_valu(&body(load))), None, "{load:x?}");
+        }
+        // Data from before the region (the saved EXEC joined with data) stays refused:
+        // `a_mask_joined_with_a_reused_registers_data_lowers`; data made from a mask (XORed with
+        // another pair) too: `victory-gpu`'s
+        // `a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a_join`.
+    }
+
+    #[test]
+    fn a_loops_mask_its_back_edge_brings_as_a_join_of_masks_lowers() {
+        // s20 is a compare's mask on entry to a loop and is read as a mask in it; the back edge
+        // brings what an inner region left there: its own compare's mask for the lanes that ran
+        // it, the header's for the others, a join of masks and no mask itself. The header's join
+        // takes it as that join (`restored_mask`). Port of VIctory-macOS 6f8fe556; 19 of the
+        // title's compute programs join a mask so.
+        let body = [
+            0xD4C5_0014,
+            0x0002_0280, // v_cmp_ne_u32_e64 s20, 0, v1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xD501_0000,
+            0x0051_0280, // HEADER: v_cndmask_b32_e64 v0, 0, 1, s20
+            0x7D8A_0480, // v_cmp_ne_u32 vcc_lo, 0, v2
+            0xBE95_3C6A, // s_and_saveexec_b32 s21, vcc_lo
+            0xBF88_0002, // s_cbranch_execz INNER
+            0xD4C5_0014,
+            0x0002_0680, // v_cmp_ne_u32_e64 s20, 0, v3
+            0xBEFE_0315, // INNER: s_mov_b32 exec_lo, s21
+            0x8007_8107, // s_add_u32 s7, s7, 1
+            0xBF0A_8207, // s_cmp_lt_u32 s7, 2
+            0xBF85_FFF5, // s_cbranch_scc1 HEADER
+        ];
+        assert_eq!(refusal(lowers_valu(&body)), None);
+    }
+
+    #[test]
+    fn a_join_of_masks_a_region_made_is_no_mask_for_the_lanes_that_skipped_it() {
+        // s20 holds data (5) before a region of the lanes with v2 != 0; inside it, a compare's
+        // mask, then in an inner region another compare's: after the inner region s20 is a join
+        // of masks, and after the outer one a join of that with the data the skipping lanes
+        // bring. Every mask joined there was made inside the region, so no lane that skipped it
+        // is in any: s20 reads 0 for them (the ray-traced shadows' BVH walks,
+        // `CS_RTShadowTrace32HQ_TiledFarOnly` 534b3645dd344ab2). Port of VIctory-macOS 6f8fe556.
+        let body = [
+            0xBE94_0385, // s_mov_b32 s20, 5
+            0x7D8A_0480, // v_cmp_ne_u32 vcc_lo, 0, v2
+            0xBE95_3C6A, // s_and_saveexec_b32 s21, vcc_lo
+            0xBF88_0008, // s_cbranch_execz JOIN
+            0xD4C2_0014,
+            0x0002_0280, // v_cmp_eq_u32_e64 s20, 0, v1
+            0x7D8A_0680, // v_cmp_ne_u32 vcc_lo, 0, v3
+            0xBE96_3C6A, // s_and_saveexec_b32 s22, vcc_lo
+            0xBF88_0002, // s_cbranch_execz INNER
+            0xD4C5_0014,
+            0x0002_0880, // v_cmp_ne_u32_e64 s20, 0, v4
+            0xBEFE_0316, // INNER: s_mov_b32 exec_lo, s22
+            0xBEFE_0315, // JOIN: s_mov_b32 exec_lo, s21
+            0xD501_0000,
+            0x0051_0280, // v_cndmask_b32_e64 v0, 0, 1, s20
+        ];
+        assert_eq!(refusal(lowers_valu(&body)), None);
+    }
+
+    /// What a lowering was refused for, if it was.
+    fn refusal<T>(r: Result<T, crate::ShaderError>) -> Option<String> {
+        r.err().map(|e| e.to_string())
     }
 
     #[test]
