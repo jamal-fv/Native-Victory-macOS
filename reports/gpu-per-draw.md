@@ -89,9 +89,10 @@ of which ≈ 58 ms fat = real memory volume at large groups (offline scratch ≪
 
 - **CONFIRMED:** kind split (~89% compute); fat = memory volume (offline scratch ≪ in-game); bulk = per-command; ICB engages and cuts ~50 ms / ~10 µs/draw (376→362); M3 floor ~5 µs offline.
 - **ASSUMED:** residual ~40 ms bulk after ICB is real descriptor/root traffic per slot (not a second issue floor of 30 µs).
-- **BLOCKED:** tip re-measure with this exact binary was interrupted by another agent’s game run on the shared lock; numbers above use 376 (off) + 362 (on). Re-run on `perf/gpu-per-draw-cut` when the lock is free to confirm the same band.
+- **BLOCKED:** tip re-measure with this exact binary lost the shared game lock twice to other agents (logs 378/380 were other binaries; no `icb_runs` field). Numbers above use **376 (off)** + **362 (on, ICB engaged)**. Coordinator can re-run on `perf/gpu-per-draw-cut` with `VICTORY_INDIRECT_COMMANDS=1`.
 
 ## Commits
 
 1. `21b62a9d` — metal: coalesce direct compute runs via ICB  
 2. `79f58aad` — metal: label mixed direct grids apart from indirect  
+3. `ac411563` / `cf7257b7` — this report  
