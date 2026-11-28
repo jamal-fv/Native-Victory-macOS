@@ -269,9 +269,11 @@ thread_local! {
 static PENDING_MIRRORS: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
 
 /// Soft flush size for singular `mirror` when no other TITLE user drains the queue.
-const MIRROR_BATCH_LIMIT: usize = 256;
+/// Large enough that view creation (~18k/frame) is a handful of takes, not thousands.
+const MIRROR_BATCH_LIMIT: usize = 1024;
 
 /// Soft flush size for deferred list ops (`root_table` / `dispatch`).
+/// Prefer draining on the next `with_list` for the same list (same TITLE take as the caller).
 const LIST_BATCH_LIMIT: usize = 256;
 
 fn lock_batch_on() -> bool {
@@ -4549,6 +4551,28 @@ mod lock_batch_tests {
         // Timer refresh can add a take or two while the unbatched loop runs.
         assert!(unbatched >= u64::from(n), "unbatched={unbatched}");
         assert_eq!(batched, 1, "one with_list drains a run of root_table ops");
+    }
+
+    #[test]
+    fn with_list_drains_that_lists_pending_in_the_same_title_take() {
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let list = crate::list::test_list(true, std::ptr::null());
+        with_lock_batch(true, || {
+            for i in 0..16u32 {
+                root_table(list, false, 0, 0xB100_0000 + u64::from(i) * 32);
+            }
+            let before = title_lock_takes();
+            // A later with_list for the same list must apply the pending ops without a soft flush.
+            let _ = with_list(list, |_, _| ());
+            assert_eq!(title_lock_takes() - before, 1);
+            assert!(
+                PENDING_LIST
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+            );
+        });
     }
 }
 
