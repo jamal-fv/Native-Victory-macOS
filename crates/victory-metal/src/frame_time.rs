@@ -48,6 +48,9 @@ metrics! {
     HoldFence => ("hold_fence", Ms),
     HoldResource => ("hold_resource", Ms),
     HoldOther => ("hold_other", Ms),
+    Guest => ("guest", Ms),
+    GuestHost => ("guest_host", Ms),
+    Guests => ("guests", Count),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
@@ -286,6 +289,7 @@ pub fn lock_acquired(waiting: Instant) -> Instant {
     let held = Instant::now();
     TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
     TOTAL.add(Metric::LockTakes, 1);
+    guest_host_enter();
     held
 }
 
@@ -295,6 +299,127 @@ pub fn lock_released(held: Instant, kind: Metric) {
     TOTAL.add(Metric::LockHeld, ns);
     TOTAL.add(kind, ns);
     TOTAL.max(Metric::LockMaxHold, ns);
+    guest_host_leave(ns);
+}
+
+thread_local! {
+    static GUEST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static GUEST_PURE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static GUEST_HOST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Outermost entry into lifted title code (`rt_call_guest` / bridge `call_win64`).
+pub fn guest_enter() {
+    if !enabled() {
+        return;
+    }
+    GUEST_DEPTH.with(|d| {
+        let n = d.get().saturating_add(1);
+        d.set(n);
+        if n == 1 {
+            GUEST_PURE.set(Some(Instant::now()));
+            TOTAL.add(Metric::Guests, 1);
+        }
+    });
+}
+
+/// Matching leave for [`guest_enter`].
+pub fn guest_leave() {
+    if !enabled() {
+        return;
+    }
+    GUEST_DEPTH.with(|d| {
+        let n = d.get();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            flush_guest_pure();
+        }
+        d.set(n - 1);
+    });
+}
+
+fn flush_guest_pure() {
+    if let Some(started) = GUEST_PURE.take() {
+        if GUEST_HOST_DEPTH.get() == 0 {
+            TOTAL.add(Metric::Guest, nanos(started.elapsed()));
+        }
+    }
+}
+
+fn guest_host_enter() {
+    if GUEST_DEPTH.get() == 0 {
+        return;
+    }
+    GUEST_HOST_DEPTH.with(|h| {
+        let n = h.get().saturating_add(1);
+        h.set(n);
+        if n == 1 {
+            flush_guest_pure();
+        }
+    });
+}
+
+fn guest_host_leave(hold_ns: u64) {
+    GUEST_HOST_DEPTH.with(|h| {
+        let n = h.get();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            TOTAL.add(Metric::GuestHost, hold_ns);
+            if GUEST_DEPTH.get() > 0 {
+                GUEST_PURE.set(Some(Instant::now()));
+            }
+        }
+        h.set(n - 1);
+    });
+}
+
+type LockSiteKey = (&'static str, u32);
+type LockSiteStats = [u64; 4]; // takes, wait_ns, hold_ns, wait_max_ns
+
+fn lock_sites() -> &'static Mutex<std::collections::HashMap<LockSiteKey, LockSiteStats>> {
+    static SITES: OnceLock<Mutex<std::collections::HashMap<LockSiteKey, LockSiteStats>>> =
+        OnceLock::new();
+    SITES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// One TITLE acquire at `file:line` (wait before the lock, hold after). Caller gates on [`enabled`].
+pub fn note_lock_site(file: &'static str, line: u32, wait: Duration, hold: Duration) {
+    let wait_ns = nanos(wait);
+    let hold_ns = nanos(hold);
+    let mut sites = lock_sites().lock().unwrap_or_else(|e| e.into_inner());
+    let s = sites.entry((file, line)).or_insert([0; 4]);
+    s[0] = s[0].saturating_add(1);
+    s[1] = s[1].saturating_add(wait_ns);
+    s[2] = s[2].saturating_add(hold_ns);
+    s[3] = s[3].max(wait_ns);
+}
+
+fn take_lock_wait_line() -> Option<String> {
+    let mut sites = lock_sites().lock().unwrap_or_else(|e| e.into_inner());
+    if sites.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<_> = sites.drain().collect();
+    rows.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
+    let top: Vec<String> = rows
+        .into_iter()
+        .take(8)
+        .map(|((file, line), s)| {
+            let file = file.rsplit('/').next().unwrap_or(file);
+            format!(
+                "{file}:{line} n={} wait={:.1}ms hold={:.1}ms max_wait={:.1}ms",
+                s[0],
+                s[1] as f64 / 1e6,
+                s[2] as f64 / 1e6,
+                s[3] as f64 / 1e6
+            )
+        })
+        .collect();
+    Some(top.join("; "))
 }
 
 /// Only called by an enabled completion handler. Metal timestamps are seconds in one
@@ -333,7 +458,27 @@ pub fn report() {
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
     let snapshot = TOTAL.snapshot();
-    tracing::warn!("frame time: wall={:.1}{snapshot}", wall.as_secs_f64() * 1e3);
+    let wall_ms = wall.as_secs_f64() * 1e3;
+    tracing::warn!("frame time: wall={wall_ms:.1}{snapshot}");
+    if let Some(waits) = take_lock_wait_line() {
+        tracing::warn!("frame lock waits: {waits}");
+    }
+    let guest = snapshot.values[Metric::Guest as usize] as f64 / 1e6;
+    let guest_host = snapshot.values[Metric::GuestHost as usize] as f64 / 1e6;
+    let lock_held = snapshot.values[Metric::LockHeld as usize] as f64 / 1e6;
+    let lock_wait = snapshot.values[Metric::LockWait as usize] as f64 / 1e6;
+    let fence_wait = snapshot.values[Metric::FenceWait as usize] as f64 / 1e6;
+    let present = snapshot.values[Metric::Present as usize] as f64 / 1e6;
+    let drawable = snapshot.values[Metric::Drawable as usize] as f64 / 1e6;
+    let gpu = snapshot.values[Metric::Gpu as usize] as f64 / 1e6;
+    // guest is TITLE-excluded lifted CPU; guest_host overlaps lock_held. lock_wait is summed over threads.
+    let cpu = guest + lock_held;
+    let residual = wall_ms - cpu;
+    tracing::warn!(
+        "frame account: guest={guest:.1} guest_host={guest_host:.1} lock_held={lock_held:.1} lock_wait={lock_wait:.1} \
+         fence_wait={fence_wait:.1} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
+         cpu_guest_plus_held={cpu:.1} residual_wall_minus_cpu={residual:.1}"
+    );
 }
 
 #[cfg(test)]
@@ -360,11 +505,23 @@ mod tests {
         let line = snapshot.to_string();
         assert!(line.contains(" lock_held=3.5"));
         assert!(line.contains(" submits=3 "));
+        assert!(line.contains(" guest="));
         assert!(line.ends_with(" gpu_span=3.0"));
         let empty = counters.snapshot();
         assert_eq!(empty.values, [0; N]);
         assert_eq!(empty.gpu_span, 0);
         counters.gpu_range(20_000_000, 21_000_000);
         assert_eq!(counters.snapshot().gpu_span, 1_000_000);
+    }
+
+    #[test]
+    fn lock_site_wait_ranks_by_wait_time() {
+        note_lock_site("a.rs", 1, Duration::from_millis(1), Duration::from_millis(2));
+        note_lock_site("b.rs", 2, Duration::from_millis(5), Duration::from_millis(1));
+        note_lock_site("a.rs", 1, Duration::from_millis(1), Duration::from_millis(1));
+        let line = take_lock_wait_line().expect("sites");
+        assert!(line.starts_with("b.rs:2 "), "{line}");
+        assert!(line.contains("a.rs:1 "), "{line}");
+        assert!(take_lock_wait_line().is_none());
     }
 }
