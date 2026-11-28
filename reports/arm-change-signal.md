@@ -92,9 +92,8 @@ did not overflow:**
 
 1. Bound descriptor records on pages with no write fault since the last arm **and** a current
    stamp against current deps — do not load or compare those bytes.
-2. On arm64 (`fault_tracking()` true): textures that were armed, already uploaded, and have
-   **no** dirty page overlapping their staging — do not enter `prepare` (no read / hash /
-   detile).
+2. On aarch64: textures that were armed, already uploaded, and have **no** dirty page
+   overlapping their staging — do not enter `prepare` (no read / hash / detile).
 
 **Not claimed this ship:** page-granular read inside a dirty texture (only dirty pages of a
 large staging range). A single dirty page still causes a whole-texture `Job::read`. The offline
@@ -110,15 +109,17 @@ must prove the same.
 
 ## Arm-specific path vs Rosetta
 
-| | Rosetta (`fault_tracking()` false) | Arm64 native + lift (`fault_tracking()` true) |
+| | Rosetta (x86_64 host) | Arm64 native + lift (`cfg(target_arch = "aarch64")`) |
 |---|---|---|
 | Descriptor dirty skip | Yes, flag-gated (plain-store dominant; residual straddle documented in change-proportional.md) | Yes |
 | Texture ranges armed | **No** — same hang class as issue #1 | **Yes** when the flag is on |
 | `VICTORY_CHANGE_PROPORTIONAL` | Heaps only | Heaps + textures |
 | Page size in model | 4 KiB | 16 KiB |
 
-Gate for texture arming and skip: `change_proportional::enabled() && fault_tracking()`.
-Rosetta builds keep today's descriptor-only behaviour.
+Gate for texture arming and skip: `change_proportional::enabled() && cfg!(target_arch = "aarch64")`.
+(`victory_gpu::fault_tracking` is the Windows/Wine block tracker; the native macOS host has no
+that module — aarch64 is the portable stand-in for “faults resume”.) Rosetta x86_64 builds keep
+today's descriptor-only behaviour.
 
 ## Fallback (fail toward full read)
 
@@ -129,20 +130,19 @@ Rosetta builds keep today's descriptor-only behaviour.
 | Dirty table overflow (`dirty_overflowed`) | No skips this interval |
 | Heap / texture past the 64 range slots | That heap/texture treated as fully dirty (full check / full read) |
 | Texture not in the armed-key set | Full read (even if some other texture's page dirtied) |
-| `fault_tracking()` false | Textures not armed; descriptor path unchanged |
+| Not aarch64 (Rosetta x86_64 host) | Textures not armed; descriptor path unchanged |
 
 Never: “unwatched ⇒ assume clean.”
 
 ## Prototype shape (this branch)
 
 1. **Design** — this file.
-2. **`change_proportional`**: `textures_ok()`; `skip_clean_texture(key, base, size)`; remember
+2. **`change_proportional`**: `textures_ok()` (= flag ∧ aarch64); `skip_clean_texture`; remember
    which texture keys were armed; pure helpers + **arm64 16 KiB** offline measurement tests.
 3. **`glue` submit**: when the flag is on, `watch(heaps ++ texture_ranges)` (heaps first);
    record armed texture keys. When only sites is on, heaps alone as today.
 4. **`textures` sync**: when `textures_ok` and armed, drop already-uploaded keys whose staging
-   has no dirty page from the job set (merge with scanner/probe dirty: a probe-dirty key still
-   syncs).
+   has no dirty page from the job set.
 5. **Docs** — `VICTORY_CHANGE_PROPORTIONAL` blurb in `docs/native-host.md` updated for arm64
    textures.
 

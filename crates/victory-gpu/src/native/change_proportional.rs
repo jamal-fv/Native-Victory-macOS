@@ -4,8 +4,8 @@
 //!
 //! Descriptor heaps: under the flag the platform write watch records dirty pages; remirror skips
 //! clean pages that already have a stamp. Texture staging ranges are armed only when
-//! [`textures_ok`] (flag on and `fault_tracking()` true — arm64 / non-Rosetta); unwatched or
-//! overflow fails toward a full read. [`texture_bytes`] measures the page-level ceiling.
+//! [`textures_ok`] (flag on and aarch64 — Rosetta x86_64 keeps issue #1); unwatched or overflow
+//! fails toward a full read. [`texture_bytes`] measures the page-level ceiling.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -17,10 +17,10 @@ pub(crate) fn enabled() -> bool {
 
 /// Whether texture staging may be write-watched and skipped when clean.
 ///
-/// Requires the flag and [`crate::watch::fault_tracking`]: under Rosetta masked-store straddles
-/// hang (issue #1); on arm64 native + lift, faults resume and textures are safe to arm.
+/// Requires the flag and aarch64: under Rosetta (x86_64 host) masked-store straddles hang
+/// (issue #1); on arm64 native + lift, faults resume and textures are safe to arm.
 pub(crate) fn textures_ok() -> bool {
-    enabled() && crate::watch::fault_tracking()
+    enabled() && cfg!(target_arch = "aarch64")
 }
 
 /// Texture keys whose staging ranges were included in the last [`arm`] call (heaps may have
