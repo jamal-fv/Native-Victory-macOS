@@ -63,6 +63,8 @@ mod rootser;
 mod sampler;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod shader_cache;
+#[cfg(target_os = "macos")]
+mod prewarm;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
@@ -83,6 +85,13 @@ mod watch;
 pub use copystat::CountingAlloc;
 #[cfg(windows)]
 pub use host::on_failure;
+/// Wakes and drains the GPU's queued work before the process exits (`victory_metal::gfx::stop_gpu`).
+#[cfg(target_os = "macos")]
+pub use victory_metal::gfx::stop_gpu;
+
+/// The window's visibility, for its presents (`victory_metal::present::set_window_hidden`).
+#[cfg(target_os = "macos")]
+pub use victory_metal::present::set_window_hidden;
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, title_memory_aliased, title_memory_remapped,

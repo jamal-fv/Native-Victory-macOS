@@ -527,14 +527,14 @@ pub(crate) fn freeing(case: &'static str, region: &Held) {
 /// A title mapping of `slice` at `[base, base + len)` outside every region `VirtualAlloc` or
 /// `XMemVirtualAlloc` made: logs it and the nearest region below.
 fn check_region(base: usize, len: usize, slice: &Slice) {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     if tracing_owners()
         && let Err(near) = crate::host_posix::region_of(base, len)
     {
         let view = Held::view(Some(Owner::now()), base, len, slice);
         conflict("a mapping outside every region", &view, &near);
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    #[cfg(not(target_os = "macos"))]
     let _ = (base, len, slice);
 }
 
@@ -543,7 +543,7 @@ fn check_region(base: usize, len: usize, slice: &Slice) {
 /// macOS maps with `VM_FLAGS_OVERWRITE`, so anything else there (the host's heap, a library, a
 /// thread's stack) would be replaced without a word; such a mapping is refused, logged once.
 fn may_map(physical: &Physical, base: usize, len: usize) -> bool {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     {
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if crate::host_posix::region_of(base, len).is_ok() {
@@ -565,7 +565,7 @@ fn may_map(physical: &Physical, base: usize, len: usize) -> bool {
         }
         false
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    #[cfg(not(target_os = "macos"))]
     {
         // Windows maps only into a placeholder, and fails anywhere else.
         let _ = (physical, base, len);
@@ -724,6 +724,33 @@ pub(super) fn back_uncovered_with_pools(base: usize, len: usize) -> bool {
 #[cfg(not(windows))]
 pub(super) fn release_pool_backing(base: usize, len: usize) {
     unmap(&mut physical(), base, len);
+}
+
+/// Sub-ranges of `[base, end)` (both multiples of `PAGE`) where no physical-page
+/// view is mapped yet.
+#[cfg(not(windows))]
+pub(super) fn unbacked_ranges(base: usize, end: usize) -> Vec<(usize, usize)> {
+    let physical = physical();
+    let mut gaps = Vec::new();
+    let mut cur = base;
+    let first = physical
+        .views
+        .range(..base)
+        .next_back()
+        .filter(|(at, (size, _))| *at + size > base);
+    for (&at, &(size, _)) in first.into_iter().chain(physical.views.range(base..end)) {
+        if cur < at {
+            gaps.push((cur, at.min(end)));
+        }
+        cur = cur.max(at + size);
+        if cur >= end {
+            return gaps;
+        }
+    }
+    if cur < end {
+        gaps.push((cur, end));
+    }
+    gaps
 }
 
 /// `VirtualFree(MEM_DECOMMIT)` of `[base, base + len)`: the physical-page views there stay, so the

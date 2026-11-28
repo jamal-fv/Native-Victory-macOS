@@ -1,7 +1,7 @@
 //! Descriptor heaps, textures, samplers and render passes: the second slice of the seam (`backend`
 //! has queues, fences and compute). Platform neutral, no Metal types.
 
-use crate::backend::{ComputeBackend, Dispatch, Heaps, RootArgs, RootLayout};
+use crate::backend::{ComputeBackend, Dispatch, HeapAccess, Heaps, RootArgs, RootLayout};
 
 /// Which descriptor heap type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,6 +68,12 @@ pub enum Format {
     Abgr4Unorm,
     /// BC6H of signed half floats (DXGI `BC6H_SF16`).
     Bc6hSigned,
+    Rgba16Uint,
+    Rgba8Snorm,
+    Rg16Snorm,
+    R16Snorm,
+    R8Snorm,
+    Rgb10a2Uint,
 }
 
 impl Format {
@@ -77,13 +83,13 @@ impl Format {
         match self {
             Rgba8Unorm | Rgba8UnormSrgb | Bgra8Unorm | Bgra8UnormSrgb | R32Float | D32Float => (1, 4),
             Rgb10a2Unorm | Rg11b10Float | Rgba8Uint | Rg16Float | Rg16Unorm | R32Uint | Rgb9e5Float => (1, 4),
-            Rg16Uint => (1, 4),
+            Rg16Uint | Rgba8Snorm | Rg16Snorm | Rgb10a2Uint => (1, 4),
             D32FloatS8 => (1, 8),
-            Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint => (1, 8),
+            Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint | Rgba16Uint => (1, 8),
             Bc1 | Bc1Srgb | Bc4 => (4, 8),
             Bc2 | Bc3 | Bc3Srgb | Bc5 | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
-            R8Unorm | A8Unorm | R8Uint => (1, 1),
-            R16Unorm | R16Float | R16Uint | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Snorm | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
+            R8Unorm | A8Unorm | R8Uint | R8Snorm => (1, 1),
+            R16Unorm | R16Float | R16Uint | R16Snorm | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Snorm | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
             Rgba32Float | Rgba32Uint => (1, 16),
         }
     }
@@ -91,9 +97,22 @@ impl Format {
     /// An integer format: its render targets cannot blend.
     pub fn is_integer(self) -> bool {
         use Format::*;
-        matches!(self, Rgba8Uint | R32Uint | R8Uint | Rgba32Uint | Rg32Uint | Rg16Uint | Rg8Uint | R16Uint)
+        matches!(
+            self,
+            Rgba8Uint
+                | R32Uint
+                | R8Uint
+                | Rgba32Uint
+                | Rg32Uint
+                | Rg16Uint
+                | Rg8Uint
+                | R16Uint
+                | Rgba16Uint
+                | Rgb10a2Uint
+        )
     }
 
+    /// A depth or depth-stencil format.
     pub fn is_depth(self) -> bool {
         use Format::*;
         matches!(self, D32Float | D32FloatS8 | D16Unorm)
@@ -144,7 +163,7 @@ impl TextureDesc {
 }
 
 /// A view of part of a texture, possibly in another (size-compatible) format.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewDesc {
     pub format: Format,
     /// First mip, count.
@@ -164,13 +183,23 @@ pub enum Address {
     Wrap,
     Mirror,
     Clamp,
+    Border,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorderColor {
+    TransparentBlack,
+    OpaqueBlack,
+    OpaqueWhite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplerDesc {
-    pub min_mag: Filter,
+    pub min: Filter,
+    pub mag: Filter,
     pub mip: Filter,
     pub address: [Address; 3],
+    pub border_color: BorderColor,
     pub max_anisotropy: usize,
 }
 
@@ -184,6 +213,16 @@ pub enum Compare {
     NotEqual,
     GreaterEqual,
     Always,
+}
+
+/// An allocation a heap keeps resident ([`ResourceBackend::heap_allocations`]): its identity (for
+/// counting it once over several heaps), bytes, latest use of an entry naming it, and kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapAllocation {
+    pub id: usize,
+    pub bytes: u64,
+    pub latest: u32,
+    pub texture: bool,
 }
 
 /// Descriptor heaps, textures and samplers. Heap entries are the converter's 24-byte
@@ -207,12 +246,41 @@ pub trait ResourceBackend: ComputeBackend {
         title: *const u8,
         size: u32,
     );
+    /// A buffer SRV or UAV that also carries a typed `texture_buffer` view (`format`) when the
+    /// backend supports one, so both raw/structured accesses (`gpuVA`) and typed `bufferLoad` /
+    /// `bufferStore` (`textureViewID`) work through the same heap entry. Returns whether a typed
+    /// `texture_buffer` view now lives in `index` (`false` when falling back to `write_buffer`).
+    #[allow(clippy::too_many_arguments)]
+    fn write_typed_buffer(
+        &self,
+        heap: &Self::Heap,
+        index: usize,
+        buffer: &Self::Buffer,
+        title: *const u8,
+        size: u32,
+        format: Format,
+        writable: bool,
+    ) -> bool {
+        let _ = (format, writable);
+        self.write_buffer(heap, index, buffer, title, size);
+        false
+    }
     /// A texture SRV or UAV.
     fn write_texture(&self, heap: &Self::Heap, index: usize, tex: &Self::Texture, min_lod: f32);
     fn write_sampler(&self, heap: &Self::Heap, index: usize, s: &Self::Sampler, lod_bias: f32);
     /// Entry `index` names nothing any more: it reads as one never written, and what it kept
     /// alive and resident is let go.
     fn clear_entry(&self, heap: &Self::Heap, index: usize);
+    /// Entries in `heap` that currently hold a live `texture_buffer` view.
+    fn heap_typed_views(&self, _heap: &Self::Heap) -> usize {
+        0
+    }
+    /// Diagnostics: the distinct allocations `heap` keeps resident, each with its bytes, the latest
+    /// use of the entries naming it (`last_used[index]`, a frame number; 0: never) and whether it
+    /// is a texture. `None` where the backend keeps nothing resident for its heaps.
+    fn heap_allocations(&self, _heap: &Self::Heap, _last_used: &[u32]) -> Option<Vec<HeapAllocation>> {
+        None
+    }
 
     fn create_texture(&self, desc: &TextureDesc) -> Result<Self::Texture, String>;
     fn create_texture_view(
@@ -384,6 +452,17 @@ pub struct Blend {
     pub op_alpha: BlendOp,
 }
 
+impl Blend {
+    /// Whether a factor reads the pixel shader's second output (`SRC1_*`): dual-source blending,
+    /// where one target takes two shader outputs and the second is a blend input only.
+    pub fn second_source(&self) -> bool {
+        use BlendFactor::*;
+        [self.src, self.dst, self.src_alpha, self.dst_alpha]
+            .into_iter()
+            .any(|f| matches!(f, Src1Color | InvSrc1Color | Src1Alpha | InvSrc1Alpha))
+    }
+}
+
 /// One colour target's output state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ColorState {
@@ -476,6 +555,10 @@ pub struct RenderPipelineDesc<'a> {
     pub cull: Cull,
     /// Blend and write mask per colour target; targets past the end are opaque, all channels.
     pub color_state: &'a [ColorState],
+    /// The pixel shader writes a second output for target 0, used only as a blend input
+    /// (dual-source blending). Metal wants that declared when the shader is converted, or the
+    /// pipeline is refused for not writing `color(0), index(1)`.
+    pub dual_source: bool,
     pub stencil: Option<StencilState>,
     pub raster: Raster,
 }
@@ -512,6 +595,10 @@ pub enum DrawCall {
     },
     /// `DispatchMesh` of a mesh pipeline: thread groups in x, y, z.
     Mesh { groups: [u32; 3] },
+    /// `ExecuteIndirect` of a rectangle list (indirect only): the record (`D3D12_DRAW_ARGUMENTS`)
+    /// counts the vertices of three-corner rectangles, and is drawn as a direct rectangle list is,
+    /// one four-vertex strip instance a rectangle (`victory_shader::emit::Options::rect_list`).
+    Rects,
 }
 
 /// A viewport as `RSSetViewports` takes it: top left, size, depth range.
@@ -543,9 +630,10 @@ pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
     /// The pixel stage's own argument block, if it has one (else it reads `root`).
     pub fragment_root: Option<RootArgs>,
     pub heaps: Heaps<'a, B>,
+    pub heap_access: HeapAccess<'a>,
     pub resources: Vec<&'a B::Buffer>,
-    /// `(buffer, title address)` per vertex stream, in `streams` order.
-    pub vertex_buffers: Vec<(&'a B::Buffer, *const u8)>,
+    /// `(input slot, buffer, title address)` for each bound vertex stream.
+    pub vertex_buffers: Vec<(usize, &'a B::Buffer, *const u8)>,
     pub index_buffer: Option<(&'a B::Buffer, *const u8)>,
     pub call: DrawCall,
     /// `ExecuteIndirect`: the call's counts are read on the GPU from this title address (the
@@ -562,7 +650,17 @@ pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
     pub draws: Vec<Draw<'a, B>>,
 }
 
-/// A GPU-side buffer operation on title memory (`CopyBufferRegion`, a fill), ordered with the passes around it.
+/// Signed view-relative bounds, with exclusive right and bottom edges.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ClearRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// A GPU-side copy or fill operation, ordered with the passes around it.
 pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
     Copy {
         src: (&'a B::Buffer, *const u8),
@@ -573,6 +671,17 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         dst: (&'a B::Buffer, *const u8),
         len: usize,
         value: u8,
+    },
+    CopyTexture {
+        src: &'a B::Texture,
+        src_mip: usize,
+        src_slice: usize,
+        src_origin: [usize; 3],
+        size: [usize; 3],
+        dst: &'a B::Texture,
+        dst_mip: usize,
+        dst_slice: usize,
+        dst_origin: [usize; 3],
     },
     CopyBufferToTexture {
         src: (&'a B::Buffer, *const u8),
@@ -602,6 +711,11 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
+    ClearColorRects {
+        target: &'a B::Texture,
+        color: [f32; 4],
+        rects: &'a [ClearRect],
+    },
 }
 
 /// Like `Submission`, with render passes among the dispatches, run in order.
@@ -611,6 +725,44 @@ pub struct PassSubmission<'a, B: GraphicsBackend + ?Sized> {
     pub signals: &'a [(&'a B::Fence, u64)],
 }
 
+/// Why a submission was not made as submitted, and what of it did not run: the caller pays for
+/// the lost work (a dropped pass's value writes never happen, and a queue waiting on one has no
+/// other way to go on).
+#[derive(Debug)]
+pub struct SubmitFailure {
+    /// The command buffer committed without the passes in `refused`. `false` when nothing was
+    /// committed at all, so every pass of the submission was lost.
+    pub committed: bool,
+    /// Indices into `PassSubmission::passes` dropped from a committed command buffer (a pass the
+    /// backend could not encode).
+    pub refused: Vec<usize>,
+    /// What failed: the first refusal's message, or why nothing was committed.
+    pub error: String,
+}
+
+impl SubmitFailure {
+    /// Nothing was committed: every pass of the submission was lost.
+    pub fn uncommitted(error: impl Into<String>) -> Self {
+        Self {
+            committed: false,
+            refused: Vec::new(),
+            error: error.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SubmitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.committed {
+            write!(f, "passes {:?} were refused: {}", self.refused, self.error)
+        } else {
+            write!(f, "nothing was committed: {}", self.error)
+        }
+    }
+}
+
+impl std::error::Error for SubmitFailure {}
+
 pub trait GraphicsBackend: ResourceBackend {
     type RenderPipeline;
 
@@ -619,11 +771,22 @@ pub trait GraphicsBackend: ResourceBackend {
         &self,
         desc: &RenderPipelineDesc<'_>,
     ) -> Result<Self::RenderPipeline, String>;
+    /// As `ComputeBackend::create_compute_pipeline_within`: `None` while the pipeline is still
+    /// being made after `wait`. The default makes it at once, however long.
+    fn create_render_pipeline_within(
+        &self,
+        desc: &RenderPipelineDesc<'_>,
+        _wait: std::time::Duration,
+    ) -> Result<Option<Self::RenderPipeline>, String> {
+        self.create_render_pipeline(desc).map(Some)
+    }
     fn submit_passes(
         &self,
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
-    ) -> Result<(), String>;
+    ) -> Result<(), SubmitFailure>;
+    /// Names a render pipeline for diagnostics (`VICTORY_TRACE_GPU_FAILS`); the default does nothing.
+    fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}
 }
 
 /// Showing a texture of the title in a window.
@@ -636,16 +799,17 @@ pub trait PresentBackend: GraphicsBackend {
     fn create_surface(&self, layer: *mut std::ffi::c_void) -> Result<Self::Surface, String>;
     /// Attempts presentation without blocking drawable acquisition. False keeps the FIFO head
     /// pending; callers must retry before submitting later work on this queue.
-    fn try_present(&self, queue: &Self::Queue, surface: &Self::Surface, source: &Self::Texture) -> Result<bool, String> {
-        self.present(queue, surface, source).map(|()| true)
+    fn try_present(&self, queue: &Self::Queue, surface: &Self::Surface, sources: &[&Self::Texture]) -> Result<bool, String> {
+        self.present(queue, surface, sources).map(|()| true)
     }
 
-    /// Draws `source` over the surface's next drawable (scaled to it, whatever the formats) and
-    /// presents it after the work already submitted to `queue`. Never waits for the GPU.
+    /// Draws `sources` over the surface's next drawable (each scaled to it, whatever the formats)
+    /// and presents it after the work already submitted to `queue`: the first as it is, each
+    /// later one blended over by its alpha (straight). Never waits for the GPU.
     fn present(
         &self,
         queue: &Self::Queue,
         surface: &Self::Surface,
-        source: &Self::Texture,
+        sources: &[&Self::Texture],
     ) -> Result<(), String>;
 }

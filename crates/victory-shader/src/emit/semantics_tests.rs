@@ -895,6 +895,17 @@ fn mad_legacy(a: u32, b: u32, c: u32) -> u32 {
     add(mul_legacy(a, b), c)
 }
 
+/// `v_fma_legacy_f32` and `v_fmac_legacy_f32` (RDNA2; GFX10.1's `v_mad_legacy_f32` and
+/// `v_mac_legacy_f32` at the same encodings): `fma` with DX9's zero rule (#321).
+fn fma_legacy(a: u32, b: u32, c: u32) -> u32 {
+    let (a, b) = (ftz(a), ftz(b));
+    if a & 0x7FFF_FFFF == 0 || b & 0x7FFF_FFFF == 0 {
+        fma(0, 0, c)
+    } else {
+        fma(a, b, c)
+    }
+}
+
 /// Minimum or maximum: one NaN operand gives the other, two give the
 /// first; -0 orders below +0 (measured on RDNA2, RX 6800, by the Leonida
 /// project with the AnyPS5 hardware oracle).
@@ -1193,13 +1204,13 @@ fn arithmetic_probes() -> Vec<Probe> {
         probe([vop2(0x05, 5, v(1), 2)], ab, F32, |i| {
             vec![add(i[1], i[0] ^ 0x8000_0000)]
         }),
-        // v_fmac_f32, v_mac_f32 and v_mac_legacy_f32 accumulate into v5 = c.
+        // v_fmac_f32, v_mac_f32 and v_fmac_legacy_f32 accumulate into v5 = c.
         accumulate(0x2B, fma, mad),
         accumulate(0x1F, mad, mad),
-        accumulate(0x06, mad_legacy, mad_legacy),
+        accumulate(0x06, fma_legacy, mad_legacy),
         vop3_f3(0x14B, NONE, fma, mad, abc.clone(), fused),
         vop3_f3(0x141, NONE, mad, mad, abc.clone(), fused),
-        vop3_f3(0x140, NONE, mad_legacy, mad_legacy, abc, fused),
+        vop3_f3(0x140, NONE, fma_legacy, mad_legacy, abc, fused),
     ];
     let small = pairs(F32_EDGES, &F32_EDGES[..16]);
     let abc_small = triples(&F32_EDGES[..16], &F32_EDGES[..16], F32_THIRD);
@@ -1257,7 +1268,7 @@ fn arithmetic_probes() -> Vec<Probe> {
         p.push(vop3_f3(
             0x140,
             m,
-            mad_legacy,
+            fma_legacy,
             mad_legacy,
             abc_small.clone(),
             tolerant(1, m),
@@ -2818,6 +2829,34 @@ fn scalar_probes() -> Vec<Probe> {
 }
 
 #[test]
+fn signed_flbit_i64_counts_from_the_msb_and_preserves_scc() {
+    let cases = [
+        (0u64, u32::MAX),
+        (u64::MAX, u32::MAX),
+        (0x8000_0000_0000_0000, 1),
+        (0x0000_0000_0000_0001, 63),
+        (0xFFFF_FFFF_FFFF_FFFE, 63),
+        (0x0000_0001_0000_0000, 31),
+        (0xFFFF_FFFF_7FFF_FFFF, 32),
+    ];
+    let inputs = cases
+        .into_iter()
+        .flat_map(|(src, want)| [0, 1].map(|seed| [src as u32, (src >> 32) as u32, want, seed]))
+        .collect();
+    let probe = scalar(
+        [
+            sopc(0x06, s(19), int(0)), // s_cmp_eq_u32: seed SCC
+            sop1(0x18, 20, s(16)),     // s_flbit_i32_i64 s20, s[16:17]
+            vop1(0x01, 5, s(20)),
+            vop1(0x01, 6, SRC_SCC),
+        ],
+        inputs,
+        |i| vec![i[2], u32::from(i[3] == 0)],
+    );
+    assert_clean(check(&[probe]));
+}
+
+#[test]
 fn scalar_alu_matches_the_hardware() {
     assert_clean(check(&passing(scalar_probes())));
 }
@@ -3191,6 +3230,38 @@ fn else_lanes_keep_their_registers() {
         let on = i[0] > i[1];
         vec![if on { 1 } else { OLD }, if on { OLD } else { 2 }]
     })]));
+}
+
+/// Swap lanes 0 and 1 in each quad, with only lane 1 disabled. Each
+/// destination starts at 99 and lane 1's source VGPR still holds 7.
+#[test]
+fn dpp_fetch_inactive_and_bounds_choose_the_value_written() {
+    let body = [
+        sop1(0x03, 20, EXEC_LO),
+        vopc(0xD5, int(1), 1), // v_cmpx_ne_u32 exec_lo, 1, v1
+        vop1(1, 5, 0xE9), 0xDE_54_C1_02, // DPP8 [1,0,3,2,5,4,7,6], fi:0
+        vop1(1, 6, 0xEA), 0xDE_54_C1_02, // DPP8, fi:1
+        vop1(1, 7, 0xFA), 0xFF00_B102, // quad_perm [1,0,3,2], BC clear
+        vop1(1, 8, 0xFA), 0xFF08_B102, // quad_perm [1,0,3,2], BC set
+        sop1(0x03, 126, s(20)),
+    ];
+    let shader = lower_program(&program(&body, false)).expect("lower DPP probe");
+    let inputs: Vec<_> = (0..64).map(|lane| [lane % 4, lane + 6, 0, 99]).collect();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no hardware adapter for a wave of 32; skipped");
+        return;
+    };
+    let out = run(&host, &shader, &inputs, false).expect("dispatch DPP probe");
+    for (lane, result) in out.into_iter().enumerate() {
+        let neighbour = (lane as u32 ^ 1) + 6;
+        let want = match lane % 4 {
+            0 => [0, neighbour, 99, 0],
+            1 => [99; 4],
+            _ => [neighbour; 4],
+        };
+        assert_eq!(result, want, "lane {lane}");
+    }
 }
 
 /// DS `op` at `addr + offset`: data from `data`, result to `vdst`.

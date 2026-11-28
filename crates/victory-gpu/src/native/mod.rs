@@ -21,16 +21,24 @@ macro_rules! env_set {
     }};
 }
 
+/// Whether the pass trace's window is open (`VICTORY_TRACE_PASSES`, see `glue::pass_present`):
+/// false unless that variable is set, so every pass-trace line costs one relaxed load otherwise.
+static PASS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn pass_on() -> bool {
+    PASS_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub mod addr;
 pub mod console_state;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
+pub mod freed;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
 pub mod host;
 pub mod list;
 pub mod memory;
-pub mod perf;
 pub mod shaders;
 pub mod state;
 pub mod textures;
@@ -82,3 +90,6 @@ pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
+
+#[cfg(test)]
+mod vertex_tests;

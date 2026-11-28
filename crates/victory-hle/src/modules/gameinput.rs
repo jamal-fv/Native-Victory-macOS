@@ -537,8 +537,11 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let keyboard = fallback(&keys);
-            Value::Pad(mouse.map_or(keyboard, |m| merge_pad(keyboard, m)))
+            let mut pad = stand_in_pad(&keys);
+            if let Some(m) = mouse {
+                pad = merge_pad(pad, m);
+            }
+            Value::Pad(pad)
         });
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);

@@ -34,13 +34,47 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, options())
 }
 
+/// Whether [`translate`]'s translation is in the disk cache already.
+pub fn cached(container: &[u8]) -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    return crate::shader_cache::native_present(container, &format!("{:?}", options()));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = container;
+        false
+    }
+}
+
+/// Keeps `container`, as the run is about to translate it, for later warm-ups
+/// (`crate::prewarm::keep`); nothing with the shader cache off.
+#[cfg(target_os = "macos")]
+pub fn keep(container: &[u8]) {
+    if let Some(dir) = crate::prewarm::kept_dir() {
+        crate::prewarm::keep(&dir, &blake3::hash(container).to_hex()[..16], container);
+    }
+}
+
+/// The files of the containers earlier runs kept ([`keep`]).
+#[cfg(target_os = "macos")]
+pub fn kept() -> Vec<std::path::PathBuf> {
+    crate::prewarm::kept_dir().map(|dir| crate::prewarm::kept(&dir)).unwrap_or_default()
+}
+
+/// The container in one of [`kept`]'s files; `None` if it is damaged.
+#[cfg(target_os = "macos")]
+pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
+    crate::prewarm::read_kept(file)
+}
+
 /// [`victory_shader::emit::translate_with`] through the on-disk cache (`shader_cache::native_shader`):
 /// `o` is part of the key.
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
-    crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
-        let _perf = super::perf::translate();
+    #[cfg(any(windows, target_os = "macos"))]
+    return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
         victory_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
-    })
+    });
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return victory_shader::emit::translate_with(container, o).map_err(|e| e.to_string());
 }
 
 /// A compute shader's container translated for dispatches of thread counts
@@ -60,6 +94,40 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
     translate_cached(container, Options { rect_list: rect, extra_params: extra, copy_params, ..options() })
 }
 
+/// Whether [`translate_extra`]'s translation is in the disk cache already.
+pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> bool {
+    let o = Options { rect_list: rect, extra_params: extra, copy_params, ..options() };
+    #[cfg(any(windows, target_os = "macos"))]
+    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (container, rect, extra, copy_params, o);
+        false
+    }
+}
+
+/// A pixel shader's container translated for colour targets of integer formats (bit n: target n).
+pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, String> {
+    translate_cached(container, Options { integer_targets: integer, ..options() })
+}
+
+/// Whether [`translate_targets`]'s translation is in the disk cache already.
+pub fn targets_cached(container: &[u8], integer: u8) -> bool {
+    let o = Options { integer_targets: integer, ..options() };
+    #[cfg(any(windows, target_os = "macos"))]
+    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (container, o);
+        false
+    }
+}
+
+/// Bit n set: colour target n has an integer format.
+pub fn integer_targets(color: &[Format]) -> u8 {
+    color.iter().enumerate().filter(|(n, f)| *n < 8 && f.is_integer()).fold(0, |m, (n, _)| m | 1 << n)
+}
+
 /// What the host cannot give a translated shader (the reason is the refusal's); `memory`: it can
 /// give the page table (compute and guessed graphics shaders). A shader that indexes the resource
 /// heap itself is not refused here: the bound heaps are at the converter's heap slots for every
@@ -71,8 +139,8 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
     if shader.memory && !memory {
         return Some("reads title memory through the page table in a graphics pipeline");
     }
-    if shader.view_addresses || shader.view_marks {
-        return Some("needs view addresses or write marks");
+    if shader.view_marks {
+        return Some("needs write marks");
     }
     None
 }
@@ -108,6 +176,9 @@ pub struct ShaderStats {
     pub pipelines: u64,
     /// Pipelines served from the library cache.
     pub cached: u64,
+    /// Times a pipeline was not compiled within `Title::compile_wait`: its work is dropped that
+    /// time and nothing is cached, so a later use picks the pipeline up.
+    pub put_off: u64,
     /// Refusals, by reason, with how often.
     pub refused: Vec<(String, u64)>,
 }
@@ -162,8 +233,11 @@ impl<B: PresentBackend> Title<B> {
             self.shaders.cached += 1;
             return p.clone();
         }
+        let put_off = self.shaders.put_off;
         let made = self.make_compute(shader, name);
-        self.libraries.compute.insert(key, made.clone());
+        if self.shaders.put_off == put_off {
+            self.libraries.compute.insert(key, made.clone());
+        }
         made
     }
 
@@ -174,13 +248,11 @@ impl<B: PresentBackend> Title<B> {
         };
         // Translator output carries no root signature: the argument buffer is laid out by the
         // binding the host fills it by.
-        let binding = Binding::of(shader);
-        let made = match binding.layout() {
-            Some(l) => self.host.backend.create_compute_pipeline_with(&shader.dxil, &l),
-            None => self.host.backend.create_compute_pipeline(&shader.dxil),
-        };
+        let binding = Binding { name: name.into(), ..Binding::of(shader) };
+        let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
         match made {
-            Ok(pso) => {
+            Ok(None) => self.put_off(),
+            Ok(Some(pso)) => {
                 self.shaders.pipelines += 1;
                 self.host.backend.name_pipeline(&pso, name);
                 Pipe::Compute(Rc::new(ComputePso {
@@ -190,6 +262,8 @@ impl<B: PresentBackend> Title<B> {
                 }))
             }
             Err(e) => {
+                #[cfg(target_os = "macos")]
+                self.compile_failed(name, &e);
                 self.shaders.refuse(name, format!("conversion: {e}"));
                 Pipe::Refused
             }
@@ -219,9 +293,21 @@ impl<B: PresentBackend> Title<B> {
             self.shaders.cached += 1;
             return p.clone();
         }
+        let put_off = self.shaders.put_off;
         let made = self.make_render(vs, ps, graphics, name);
-        self.libraries.render.insert(key, made.clone());
+        if self.shaders.put_off == put_off {
+            self.libraries.render.insert(key, made.clone());
+        }
         made
+    }
+
+    /// A pipeline Metal is still compiling: no pipeline this time, and the caller caches nothing.
+    fn put_off(&mut self) -> Pipe<B> {
+        self.shaders.put_off += 1;
+        if self.shaders.put_off.is_power_of_two() {
+            tracing::info!(put_off = self.shaders.put_off, "pipelines put off for their compiles so far");
+        }
+        Pipe::Refused
     }
 
     fn make_render(
@@ -247,27 +333,46 @@ impl<B: PresentBackend> Title<B> {
                 attributes.insert(at, next);
             }
         }
-        let (Some(color), Ok(depth)) = (g.color_formats(), g.depth_format()) else {
-            self.shaders.refuse(name, "a target format the host does not know".into());
-            return Pipe::Refused;
+        // Resolve colour and depth formats, reporting unknown formats as refusals.
+        let (color, depth) = match (g.color_formats(), g.depth_format()) {
+            (Ok(c), Ok(d)) => (c, d),
+            (Err(dxgi), _) => {
+                self.shaders
+                    .refuse(name, format!("unknown target format {}", dxgi));
+                return Pipe::Refused;
+            }
+            (_, Err(dxgi)) => {
+                self.shaders
+                    .refuse(name, format!("unknown depth format {}", dxgi));
+                return Pipe::Refused;
+            }
         };
         if g.samples > 1 {
             self.shaders.refuse(name, "multisampled targets".into());
             return Pipe::Refused;
         }
         let color_state = g.color_state();
+        // A pixel shader with one output more than there are targets feeds target 0's second
+        // blend source; the converter must be told, or Metal refuses the pipeline.
+        let targets = ps.map_or_else(Vec::new, |p| state::pixel_targets(&p.dxil));
+        let dual_source = state::dual_source(color.len(), &targets, &color_state);
         if env_set!("VICTORY_TRACE_PIPES") {
             tracing::info!(name, stencil = ?g.stencil(), depth = ?g.depth_test(), ?color_state, "guessed pipeline state");
         }
-        let vs_binding = Binding::of(vs);
-        let ps_binding = ps
-            .map(Binding::of)
-            .filter(|b| b.memory || b.dwords > 0 || !b.views.is_empty());
+        let ps_full = ps.map(|ps| Binding { name: name.into(), ..Binding::of(ps) });
+        let mut vs_binding = Binding { name: name.into(), ..Binding::of(vs) };
+        if let Some(p) = &ps_full {
+            vs_binding.typed_buffers |= p.typed_buffers;
+            vs_binding.heap_typed_buffers |= p.heap_typed_buffers;
+            vs_binding.ps_heap_access = Some(p.heap_access.clone());
+        }
         // As for compute: without the host's layout the converter makes the user-data block a
         // root CBV (a pointer), while the host writes its dwords inline, so the shader reads its
         // user data (descriptor table offsets, root constants) from address 0.
         let vs_layout = vs_binding.layout();
-        let ps_layout = ps.map(Binding::of).and_then(|b| b.layout());
+        let ps_layout = ps_full.as_ref().and_then(Binding::layout);
+        let ps_binding = ps_full
+            .filter(|b| b.memory || b.view_addresses || b.dwords > 0 || !b.views.is_empty());
         let desc = RenderPipelineDesc {
             vs: &vs.dxil,
             ps: ps.map(|p| &p.dxil[..]),
@@ -280,18 +385,23 @@ impl<B: PresentBackend> Title<B> {
             depth_test: depth.and(g.depth_test()),
             cull: g.cull(),
             color_state: &color_state,
+            dual_source,
             stencil: depth.and(g.stencil()),
             raster: g.raster(),
         };
-        match self.host.render_pipeline(&desc) {
-            Ok(p) => {
+        match self.host.backend.create_render_pipeline_within(&desc, self.compile_wait) {
+            Ok(None) => self.put_off(),
+            Ok(Some(p)) => {
                 self.shaders.pipelines += 1;
-                Pipe::Render(p, Some(Rc::new(Binding {
+                self.host.backend.name_render_pipeline(&p, name);
+                Pipe::Render(Rc::new(p), Some(Rc::new(Binding {
                     ps: ps_binding.map(Rc::new),
                     ..vs_binding
                 })))
             }
             Err(e) => {
+                #[cfg(target_os = "macos")]
+                self.compile_failed(name, &e);
                 self.shaders.refuse(name, format!("conversion: {e}"));
                 Pipe::Refused
             }
@@ -302,54 +412,13 @@ impl<B: PresentBackend> Title<B> {
     pub fn refused_translation(&mut self, name: &str, reason: String) {
         self.shaders.refuse(name, format!("translation: {reason}"));
     }
-}
 
-/// Translate pipelines on background threads as the title creates them (compute also MSC-converted).
-/// Avoids the ~30s first-frame watchdog stall. `VICTORY_PREFETCH=0` off; `=<n>` thread count.
-pub(crate) fn prefetch(shaders: &[std::sync::Arc<crate::pipeline::Shader>]) {
-    use std::sync::{Arc, Mutex, OnceLock, mpsc};
-    type Job = Arc<crate::pipeline::Shader>;
-    static QUEUE: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
-    let queue = QUEUE.get_or_init(|| {
-        let threads = match std::env::var("VICTORY_PREFETCH").ok().and_then(|v| v.parse::<usize>().ok()) {
-            Some(0) => return None,
-            Some(n) => n.min(32),
-            None => std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(6).clamp(2, 8)),
-        };
-        let (tx, rx) = mpsc::channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..threads {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("victory shader prefetch {i}"))
-                .stack_size(64 << 20)
-                .spawn(move || {
-                    loop {
-                        let job = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
-                        let Ok(shader) = job else { return };
-                        static DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                        let n = DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        if n.is_multiple_of(1000) {
-                            tracing::info!(n, "shaders translated ahead");
-                        }
-                        let Ok(host) = shader.native() else { continue };
-                        if shader.stage == "compute" && unsupported(host, true).is_none() {
-                            let msc = victory_metal::msc::shared();
-                            match Binding::of(host).layout() {
-                                Some(l) => msc.prefetch(&host.dxil, None, Some(&l)),
-                                None => msc.prefetch(&host.dxil, None, None),
-                            }
-                        }
-                    }
-                });
-        }
-        tracing::info!(threads, "shaders are translated ahead on threads of their own");
-        Some(Mutex::new(tx))
-    });
-    if let Some(tx) = queue {
-        let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
-        for s in shaders {
-            let _ = tx.send(s.clone());
-        }
+    /// A pipeline compile that ended in `error`: if Metal's compiler died on it rather than
+    /// refusing a shader the host cannot run, the frame spends the rest of its pipeline budget
+    /// (`glue::compile_failed`), so the frame's other new pipelines are put off instead of each
+    /// waiting about a second for a compiler that crashes (issue #181).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn compile_failed(&mut self, name: &str, error: &str) {
+        super::glue::compile_failed(name, error);
     }
 }

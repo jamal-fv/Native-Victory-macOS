@@ -119,6 +119,15 @@ pub mod arm64 {
     /// # Safety
     /// `f` is a lifted function taking `args.len()` integer or pointer arguments.
     pub unsafe fn call_win64(f: usize, args: &[u64]) -> u64 {
+        // Host function pointers (unit-test callbacks, or anything outside the lifted image)
+        // use the system ABI directly. Title code goes through the runtime.
+        if !victory_rt::is_loaded() || !is_title_code(f) {
+            type Host = unsafe extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64;
+            // SAFETY: caller passes a host `extern "system"` entry and matching args.
+            let host: Host = unsafe { std::mem::transmute(f) };
+            let a = |i: usize| args.get(i).copied().unwrap_or(0);
+            return unsafe { host(a(0), a(1), a(2), a(3), a(4), a(5)) };
+        }
         attach_thread();
         victory_rt::call_guest(f as u64, args, 0).0
     }

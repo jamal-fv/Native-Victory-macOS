@@ -116,26 +116,41 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// Translate `shader` ahead on a host worker, so the title's thread finds it done when it first
 /// binds it: ~1,300 first binds at the first world frame would otherwise translate inline, tens
 /// of seconds in all, past the title's own watchdog. `native()` is a `OnceLock`, so whoever gets
-/// there first does the work. `VICTORY_NO_SHADER_PREWARM=1` turns this off.
+/// there first does the work. Shaders earlier runs bound go first ([`crate::prewarm`]); the
+/// workers are all cores but two, below the title's threads. `VICTORY_NO_SHADER_PREWARM=1` turns
+/// this off.
+#[cfg(target_os = "macos")]
+static QUEUE: crate::prewarm::Queue<Arc<Shader>> = crate::prewarm::Queue::new();
+
+/// Puts `shader` at the front of the prewarm pool's work (a pipeline that was put off waits for it).
+#[cfg(target_os = "macos")]
+pub(crate) fn prewarm_next(shader: &Arc<Shader>) {
+    QUEUE.push(shader.clone(), true);
+}
+
 #[cfg(target_os = "macos")]
 fn prewarm(shader: &Arc<Shader>) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    static POOL: OnceLock<Option<std::sync::mpsc::Sender<Arc<Shader>>>> = OnceLock::new();
+    static POOL: OnceLock<bool> = OnceLock::new();
     static QUEUED: AtomicUsize = AtomicUsize::new(0);
     static DONE: AtomicUsize = AtomicUsize::new(0);
     static DXIL: AtomicUsize = AtomicUsize::new(0);
-    let pool = POOL.get_or_init(|| {
+    let on = *POOL.get_or_init(|| {
         if std::env::var_os("VICTORY_NO_SHADER_PREWARM").is_some_and(|v| !v.is_empty() && v != "0") {
-            return None;
+            return false;
         }
-        let (tx, rx) = std::sync::mpsc::channel::<Arc<Shader>>();
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..6 {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new().name(format!("shader-prewarm-{i}")).spawn(move || {
+        let cores = std::thread::available_parallelism().map_or(8, usize::from);
+        // `VICTORY_PREWARM_WORKERS=<n>`: the pool's size instead of all cores but two.
+        let n = std::env::var("VICTORY_PREWARM_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| crate::prewarm::pool_size(cores));
+        for i in 0..n {
+            let _ = std::thread::Builder::new().name(format!("shader-prewarm-{i}")).spawn(|| {
+                crate::prewarm::lower_priority();
                 loop {
-                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok(s) = next else { break };
+                    let s = QUEUE.pop();
                     let held = s.native().map_or(0, |h| h.dxil.len());
                     let dxil_mb = (DXIL.fetch_add(held, Relaxed) + held) >> 20;
                     let n = DONE.fetch_add(1, Relaxed) + 1;
@@ -145,13 +160,25 @@ fn prewarm(shader: &Arc<Shader>) {
                 }
             });
         }
-        tracing::info!("shader prewarm pool started (6 threads)");
-        Some(tx)
+        let first = with_first_binds(|l| l.len());
+        tracing::info!(threads = n, first_binds = first, "shader prewarm pool started");
+        true
     });
-    if let Some(tx) = pool {
+    if on {
         QUEUED.fetch_add(1, Relaxed);
-        let _ = tx.send(shader.clone());
+        QUEUE.push(shader.clone(), with_first_binds(|l| l.contains(&shader.hash)));
     }
+}
+
+/// The list of first binds ([`crate::prewarm::FirstBinds`]), read from the cache folder on first use.
+#[cfg(target_os = "macos")]
+fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> R {
+    static LIST: Mutex<Option<crate::prewarm::FirstBinds>> = Mutex::new(None);
+    let mut list = LIST.lock().unwrap_or_else(|e| e.into_inner());
+    f(list.get_or_insert_with(|| {
+        let text = crate::shader_cache::first_binds_file().and_then(|p| std::fs::read_to_string(p).ok());
+        crate::prewarm::FirstBinds::parse(text.as_deref().unwrap_or(""))
+    }))
 }
 
 impl Shader {
@@ -181,14 +208,17 @@ impl Shader {
         self.native
             .get_or_init(|| {
                 let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+                // For `victory translate --cache`, once the translator has changed.
+                crate::native::shaders::keep(&container);
                 let made = crate::native::shaders::translate(&container).map(Arc::new);
                 if (made.is_err() || std::env::var_os("VICTORY_DUMP_ALL_SHADERS").is_some())
                     && let Some(dir) = std::env::var_os("VICTORY_DUMP_REFUSED")
                 {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &*container);
                 }
-                // A vertex shader keeps its container: a rectangle-list draw translates it again.
-                if self.stage != "vertex" {
+                // A vertex shader keeps its container (a rectangle-list draw translates it again),
+                // and a pixel shader its (integer colour targets do: the title may have freed it).
+                if self.stage != "vertex" && self.stage != "pixel" {
                     *container = Vec::new();
                 }
                 made
@@ -200,6 +230,69 @@ impl Shader {
 
 #[cfg(target_os = "macos")]
 impl Shader {
+    /// Whether the translation for the native host is made (or refused) already.
+    pub(crate) fn native_ready(&self) -> bool {
+        self.native.get().is_some()
+    }
+
+    /// Whether the rectangle-list translation is made (or refused) already.
+    pub(crate) fn rect_ready(&self) -> bool {
+        self.rect.get().is_some()
+    }
+
+    /// Whether the thread-count dispatch translation is made (or refused) already.
+    pub(crate) fn threads_ready(&self) -> bool {
+        self.threads.get().is_some()
+    }
+
+    /// The translation for dispatches of thread counts (`Options::thread_counts`), made on first use.
+    pub(crate) fn native_threads_shader(&self) -> Result<Arc<victory_shader::emit::HostShader>, String> {
+        self.threads
+            .get_or_init(|| {
+                self.native()?;
+                crate::native::shaders::translate_threads(&self.container_again()?).map(Arc::new)
+            })
+            .clone()
+    }
+
+    /// The container: kept (vertex and pixel shaders), or read again from where the title held
+    /// it (a compute shader's is let go once translated).
+    fn container_again(&self) -> Result<Vec<u8>, String> {
+        let kept = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        if !kept.is_empty() {
+            return Ok(kept.clone());
+        }
+        drop(kept);
+        let mut container = vec![0; self.size];
+        let at = self.at.load(std::sync::atomic::Ordering::Relaxed);
+        if at == 0 || !crate::queue::read_bytes(at, &mut container) {
+            return Err("its container is no longer in title memory".into());
+        }
+        if blake3::hash(&container).to_hex()[..16] != *self.hash {
+            return Err("its container changed since the pipeline was made".into());
+        }
+        Ok(container)
+    }
+
+    /// A pixel shader's translation for integer colour targets (`Options::integer_targets`);
+    /// not kept here (the disk cache and the pipeline caches keep it). Made from the kept
+    /// container, so it does not need the title to hold the container still (pixel containers
+    /// cost ~110 MB of host memory).
+    pub(crate) fn translate_targets(&self, integer: u8) -> Result<Arc<victory_shader::emit::HostShader>, String> {
+        crate::native::shaders::translate_targets(&self.container_again()?, integer).map(Arc::new)
+    }
+
+    /// Whether [`Self::translate_targets`] would find its translation on disk.
+    pub(crate) fn targets_cached(&self, integer: u8) -> bool {
+        self.container_again().is_ok_and(|c| crate::native::shaders::targets_cached(&c, integer))
+    }
+
+    /// Whether [`Self::translate_extra`] would find its translation on disk.
+    pub(crate) fn extra_cached(&self, rect: bool, extra: u32, copy: [u8; 32]) -> bool {
+        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        crate::native::shaders::extra_cached(&container, rect, extra, copy)
+    }
+
     /// A translation that also writes the `TEXCOORD` parameters in `extra` (not cached).
     pub(crate) fn translate_extra(&self, rect: bool, extra: u32, copy: [u8; 32]) -> Result<Arc<victory_shader::emit::HostShader>, String> {
         let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
@@ -391,6 +484,19 @@ pub(crate) fn bound(this: This) {
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.size, hash = %shader.hash, "first bind");
     }
+    // For the next run's prewarm: these first.
+    #[cfg(target_os = "macos")]
+    if let Some(path) = crate::shader_cache::first_binds_file() {
+        let due = with_first_binds(|l| {
+            for shader in &p.shaders {
+                l.add(&shader.hash);
+            }
+            l.due()
+        });
+        if let Some(text) = due {
+            crate::prewarm::write(path, &text);
+        }
+    }
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -416,8 +522,10 @@ pub(crate) fn making() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn parse_skip_hashes(value: &str) -> Vec<String> {
+/// The `VICTORY_SKIP_PIPELINES` list: lower-case 16-digit shader hashes, others warned about and
+/// left out (the D3D12 path and the native host read it alike).
+#[cfg(any(target_os = "macos", all(windows, feature = "diagnostics")))]
+pub(crate) fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
@@ -513,6 +621,18 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     Some(shader)
 }
 
+/// The compute stage's shared [`Shader`] on title compute pipeline `this`, if any.
+#[cfg(target_os = "macos")]
+pub(crate) fn compute_shader(this: This) -> Option<Arc<Shader>> {
+    if this.is_null() {
+        return None;
+    }
+    let [shader] = &pipeline(this).shaders[..] else {
+        return None;
+    };
+    Some(shader.clone())
+}
+
 /// Compute pipeline `this`'s shader hash (as logged) and its translation for dispatches of thread
 /// counts (`Options::thread_counts`), made at the first one. The first translation let the
 /// container go, so it is read again where the title held it, and used only if it still hashes
@@ -524,22 +644,11 @@ pub(crate) fn native_threads(this: This) -> (String, Result<Arc<victory_shader::
     if this.is_null() {
         return (String::new(), Err("no pipeline".into()));
     }
-    let [shader] = &pipeline(this).shaders[..] else {
+    let Some(shader) = compute_shader(this) else {
         return (String::new(), Err("not a compute pipeline".into()));
     };
-    let made = shader.threads.get_or_init(|| {
-        shader.native()?;
-        let mut container = vec![0; shader.size];
-        let at = shader.at.load(std::sync::atomic::Ordering::Relaxed);
-        if at == 0 || !crate::queue::read_bytes(at, &mut container) {
-            return Err("its container is no longer in title memory".into());
-        }
-        if blake3::hash(&container).to_hex()[..16] != *shader.hash {
-            return Err("its container changed since the pipeline was made".into());
-        }
-        crate::native::shaders::translate_threads(&container).map(Arc::new)
-    });
-    (shader.hash.clone(), made.clone())
+    let made = shader.native_threads_shader();
+    (shader.hash.clone(), made)
 }
 
 /// The bytes a stage's bytecode names, if any.
@@ -560,8 +669,6 @@ fn hand_out(
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     make::early(&host);
-    #[cfg(target_os = "macos")]
-    crate::native::shaders::prefetch(&shaders);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -639,16 +746,6 @@ pub(crate) extern "system" fn create_compute(
     )
 }
 
-/// Whether the console pipeline methods (0x1b8, 0x1c8, 0x218) are answered. They take hardware
-/// code without stage descriptions, so the native host has to guess graphics stages (a mesh
-/// producer is read as a vertex shader and refused). `VICTORY_CONSOLE_PIPELINES=0` answers
-/// `E_NOTIMPL` instead, as the D3D12 host does: the title then falls back to stream pipelines
-/// (0x2b0), whose containers describe every stage.
-pub(crate) fn console_pipelines() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CONSOLE_PIPELINES").is_none_or(|v| v != "0"))
-}
-
 /// Device methods 0x1c8 and 0x218: a pipeline state from a console description whose layout is
 /// not known yet (`(desc, iid, out)`, the pipeline state's IID; title+0x2477578 and +0x24800d5).
 /// With graphics inference enabled on macOS, read the shader pieces of the first slot.
@@ -659,9 +756,6 @@ pub(crate) extern "system" fn create_unread_1c8(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    if !console_pipelines() {
-        return object::E_NOTIMPL;
-    }
     // `VICTORY_GUESS_GRAPHICS=1`: a pipeline from the pieces of the first slot, with the
     // inferred state of `victory_shader::emit::graphics` and `native::state::Graphics::guessed`.
     #[cfg(target_os = "macos")]
@@ -729,7 +823,10 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
                 .then(|| std::slice::from_raw_parts(ptr as *const u8, size))
         }
     };
-    let make = |stage, name, code, meta| match victory_shader::emit::graphics::container(stage, code, meta) {
+    // The pixel program's input enables and user SGPR count, from the register image (pair 0).
+    let ps_input = piece(0).and_then(victory_shader::emit::graphics::ps_input_ena);
+    let ps_user_sgprs = piece(0).and_then(victory_shader::emit::graphics::ps_user_sgprs);
+    let make = |stage, name, code, meta| match victory_shader::emit::graphics::container_with_inputs(stage, code, meta, ps_input, ps_user_sgprs) {
         Ok(c) => Ok(shader(name, &c)),
         Err(e) => {
             tracing::warn!(stage = name, error = %e, "a guessed graphics piece is no program");
@@ -769,9 +866,6 @@ pub(crate) extern "system" fn create_compute_pieces(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    if !console_pipelines() {
-        return object::E_NOTIMPL;
-    }
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -1066,22 +1160,6 @@ fn read_stream(
     (shaders, graphics)
 }
 
-/// A described stream for native draw-path tests, with the same creation and shader ownership
-/// as a title stream. `stream` includes its subobject headers and live bytecode pointers.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn test_stream(stream: &[u8]) -> This {
-    let desc = StreamDesc {
-        size: stream.len(),
-        stream: stream.as_ptr(),
-    };
-    let mut out = std::ptr::null();
-    assert_eq!(
-        create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out),
-        crate::object::S_OK
-    );
-    out
-}
-
 /// A compute pipeline whose shader is `code` (a container, or any bytes).
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn test_compute(code: &[u8]) -> This {
@@ -1306,7 +1384,7 @@ mod changed_descriptor_tests {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(any(target_os = "macos", all(windows, feature = "diagnostics")))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
@@ -1318,23 +1396,6 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
-    use std::ffi::OsStr;
-
-    /// `VICTORY_CONSOLE_PIPELINES` is on unless set to `0` (same rule as `console_pipelines`).
-    #[test]
-    fn console_pipelines_defaults_on_and_reads_zero() {
-        let on = |v: Option<&str>| v.map(OsStr::new).is_none_or(|v| v != "0");
-        assert!(on(None));
-        assert!(on(Some("1")));
-        assert!(on(Some("")));
-        assert!(on(Some("true")));
-        assert!(!on(Some("0")));
-        // The process switch matches that rule once cached.
-        assert_eq!(
-            console_pipelines(),
-            std::env::var_os("VICTORY_CONSOLE_PIPELINES").is_none_or(|v| v != "0")
-        );
-    }
 
     /// A registered shader is translated without anyone calling `native()`.
     #[cfg(target_os = "macos")]
@@ -1500,77 +1561,6 @@ mod tests {
         }
     }
 
-    /// A stream whose stages are described containers reaches a host render pipeline: the parser
-    /// keeps the shaders and graphics state, translation succeeds, and the native host makes the pipe.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_described_streams_stages_reach_a_host_pipeline() {
-        use crate::native::memory::PoolTable;
-        use crate::native::title::{Pipe, Title};
-        use victory_metal::metal::Metal;
-        use victory_shader::native::HwStage;
-
-        if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
-            && std::env::var_os("VICTORY_MSC_DYLIB").is_none()
-        {
-            eprintln!("skipped: Metal Shader Converter not installed");
-            return;
-        }
-        let Ok(metal) = Metal::new() else {
-            eprintln!("skipped: no Metal device");
-            return;
-        };
-
-        let code = |words: &[u32]| -> Vec<u8> {
-            words.iter().flat_map(|w| w.to_le_bytes()).collect()
-        };
-        let meta = [0u8; 0x10];
-        let vs_code = code(&[
-            0x7E00_02F2, // v_mov_b32 v0, 1.0
-            0xF800_08CF,
-            0, // exp pos0 v0, v0, v0, v0 done
-            0xBF81_0000, // s_endpgm
-        ]);
-        let ps_code = code(&[
-            0x7E00_02F2, // v_mov_b32 v0, 1.0
-            0x7E02_02F0, // v_mov_b32 v1, 0.5
-            0xF800_180F,
-            0x0001_0100, // exp mrt0 v0, v1, v1, v0 done vm
-            0xBF81_0000, // s_endpgm
-        ]);
-        let vs = victory_shader::emit::graphics::container(HwStage::Vs, &vs_code, &meta).unwrap();
-        let ps = victory_shader::emit::graphics::container(HwStage::Ps, &ps_code, &meta).unwrap();
-
-        // Vertex, pixel, one RGBA8 render target (kind 15): the pieces a described stream needs.
-        let mut stream = vec![0u8; 24 * 2 + 40];
-        for (at, kind, bytes) in [(0, 1u32, &vs), (24, 2, &ps)] {
-            stream[at..at + 4].copy_from_slice(&kind.to_le_bytes());
-            stream[at + 8..at + 16].copy_from_slice(&(bytes.as_ptr() as u64).to_le_bytes());
-            stream[at + 16..at + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
-        }
-        stream[48..52].copy_from_slice(&15u32.to_le_bytes());
-        stream[52..56].copy_from_slice(&28u32.to_le_bytes());
-        stream[84..88].copy_from_slice(&1u32.to_le_bytes());
-
-        let pipeline = test_stream(&stream);
-        let (stages, graphics) = native_stages(pipeline).expect("a stream pipeline");
-        let graphics = graphics.expect("stream graphics state");
-        assert!(graphics.names_targets());
-        assert_eq!(
-            stages.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
-            ["vertex", "pixel"]
-        );
-        let vs = stages[0].1.native().expect("vertex translates");
-        let ps = stages[1].1.native().expect("pixel translates");
-
-        let mut t = Title::new(metal, Arc::new(PoolTable::default()));
-        assert!(
-            matches!(t.render_pipe(vs, Some(ps), &graphics, "stream"), Pipe::Render(..)),
-            "{:?}",
-            t.shaders
-        );
-    }
-
     /// The pre-build reads a stream as the title's creation does: the same
     /// shaders and state, so the same key and the same host pipeline name.
     #[cfg(windows)]
@@ -1631,9 +1621,16 @@ mod tests {
 /// with `user_sgprs` user SGPRs and `records` (32-byte `0x41` records), as the title passes them.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn test_compute_container(code: &[u32], records: &[[u8; 32]], user_sgprs: u32) -> Vec<u8> {
+    test_compute_container_of(code, records, user_sgprs, 32, false)
+}
+
+/// [`test_compute_container`] of `threads` x 1 x 1 in a group, in 64-lane waves if `wave64`.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_compute_container_of(code: &[u32], records: &[[u8; 32]], user_sgprs: u32, threads: u32, wave64: bool) -> Vec<u8> {
     let words = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-    // Thread-group size 32, 1, 1; wave32; 16 VGPRs.
-    let registers = words(&[0, 0, 0, 32 | 1 << 16, 1 | 1 << 4 << 16, 1, user_sgprs << 1]);
+    // Thread-group size `threads`, 1, 1; the wave size; 16 VGPRs (granules of 8, or 4 in wave64).
+    let (flags, granules) = if wave64 { (0, 3) } else { (1 << 4 << 16, 1) };
+    let registers = words(&[0, 0, 0, threads | 1 << 16, 1 | flags, granules, user_sgprs << 1]);
     let code = words(code);
     let mut metadata = words(&[0x403, 0, code.len() as u32 / 4, 0, 0]);
     metadata.extend([0x40, 4, records.len() as u8, 0]);
@@ -1817,5 +1814,23 @@ mod pieces_tests {
         pipeline(p).shaders[0].at.store(0x10, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(native_threads(p).1.err().as_deref(), Some("its container is no longer in title memory"));
         release(p);
+    }
+
+    /// A pixel shader keeps its container once translated: its integer-target translation is
+    /// made when the title holds the container nowhere any more (`at` 0).
+    #[test]
+    fn a_pixel_shader_translates_for_integer_targets_after_the_title_freed_its_container() {
+        // `exp mrt0 v0, v1, v1, v0 vm; exp mrt1 v2, off, off, off done vm; s_endpgm`.
+        let code: Vec<u8> = [0xF800_100Fu32, 0x0001_0100, 0xF800_1811, 0x0000_0002, 0xBF81_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let mut meta = [0; 0x10];
+        meta[12] = 0x40;
+        let c = victory_shader::emit::graphics::container(victory_shader::native::HwStage::Ps, &code, &meta).unwrap();
+        let s = shader("pixel", &c);
+        assert_eq!(s.at.load(std::sync::atomic::Ordering::Relaxed), 0, "not in title memory");
+        s.native().expect("translates");
+        s.translate_targets(0b10).expect("translated for an integer mrt1");
     }
 }

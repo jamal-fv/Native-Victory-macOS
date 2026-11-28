@@ -742,8 +742,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::buffer_bytes(src),
     ) {
         crate::native::glue::copy_memory(this, to as u64, from as u64, a.min(b));
-    } else {
-        #[cfg(target_os = "macos")]
+    } else if !crate::native::glue::copy_texture_resource(this, dst, src) {
         crate::native::glue::dropped_op("CopyResource", dst, src);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -759,9 +758,9 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct CopyLocation {
-    resource: This,
-    kind: u32,
-    footprint: crate::resource::PlacedFootprint,
+    pub(crate) resource: This,
+    pub(crate) kind: u32,
+    pub(crate) footprint: crate::resource::PlacedFootprint,
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -777,9 +776,12 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     #[cfg(target_os = "macos")]
-    // SAFETY: the title passes both locations (null is tolerated).
-    if let (Some(d), Some(s)) = unsafe { (dst.as_ref(), src.as_ref()) } {
-        crate::native::glue::dropped_op("CopyTextureRegion", d.resource, s.resource);
+    // SAFETY: the title passes both locations and an optional box (null is tolerated).
+    if let (Some(&d), Some(&s)) = unsafe { (dst.as_ref(), src.as_ref()) } {
+        let b = unsafe { source_box.as_ref().copied() };
+        if !crate::native::glue::copy_texture_region(this, d, [x, y, z], s, b) {
+            crate::native::glue::dropped_op("CopyTextureRegion", d.resource, s.resource);
+        }
     }
     #[cfg(windows)]
     {
@@ -890,6 +892,15 @@ impl CopyLocation {
     /// Subresource 0 of `resource` (tests).
     pub(crate) fn whole(resource: This) -> Self {
         Self { resource, kind: 0, footprint: crate::resource::PlacedFootprint::new(0, 0, 0, 0, 0) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CopyLocation {
+    /// Subresource `index` of `resource` (the index shares the footprint's first dword).
+    pub(crate) fn sub(resource: This, index: u32) -> Self {
+        let footprint = crate::resource::PlacedFootprint { offset: index.into(), format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 };
+        Self { resource, kind: 0, footprint }
     }
 }
 
@@ -1077,18 +1088,14 @@ extern "system" fn resolve(
         }
     }
     #[cfg(target_os = "macos")]
-    crate::native::glue::dropped_op("ResolveSubresource", dst, src);
+    if !crate::native::glue::resolve(this, dst, dst_sub, src, src_sub) {
+        crate::native::glue::dropped_op("ResolveSubresource", dst, src);
+    }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
 }
 
-#[repr(C)]
-pub(crate) struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
+pub(crate) use victory_backend::resources::ClearRect as Rect;
 
 extern "system" fn clear_rtv(
     this: This,
@@ -1134,10 +1141,15 @@ extern "system" fn clear_rtv(
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (count, rects);
         // SAFETY: the title passes four floats (null is tolerated).
         if let Some(&color) = unsafe { color.as_ref() } {
-            crate::native::glue::clear_rtv(this, handle, color);
+            let rects = if count == 0 || rects.is_null() {
+                &[]
+            } else {
+                // SAFETY: the title passes an array of `count` D3D12_RECTs.
+                unsafe { std::slice::from_raw_parts(rects, count as usize) }
+            };
+            crate::native::glue::clear_rtv(this, handle, color, rects);
         }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -1183,6 +1195,7 @@ pub(crate) fn win64_methods() -> Vec<usize> {
     Vec::new()
 }
 
+/// Float-by-value method signatures for the arm64 host (`i`/`f`/`>` notation).
 pub(crate) fn method_sigs() -> Vec<(usize, &'static str)> {
     // clear_dsv(this, handle, flags, depth, stencil, count, rects)
     vec![(clear_dsv as *const () as usize, "iiifiii>v")]
@@ -1285,7 +1298,7 @@ const DISPATCH_WAVE32: u32 = 0x8000;
 
 /// `VICTORY_TRACE_DISPATCH_FLAGS=1`: the flags of dispatches are logged,
 /// each value once, so one the host does not honour shows.
-fn trace_dispatch_flags() -> bool {
+pub(crate) fn trace_dispatch_flags() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("VICTORY_TRACE_DISPATCH_FLAGS").is_some())
 }
@@ -1742,9 +1755,10 @@ mod state {
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
-    /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
-    /// shortcut: dispatches whose group count is in GPU memory (indirect)
-    /// are dropped; make them ExecuteIndirect when the title uses them.
+    /// `DispatchMeshX(x, flags, indirect arguments, payload)`. With `indirect`, the group counts
+    /// are the record at that GPU (title) address, run as a one-record `ExecuteIndirect`.
+    /// Guess (`docs/native-host.md`): the record is `D3D12_DISPATCH_MESH_ARGUMENTS` and `x` is
+    /// then unused; flags and payload are ignored.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
@@ -1754,8 +1768,15 @@ mod state {
     ) {
         super::count_draw();
         if indirect != 0 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+            const MESH: u32 = 10;
+            let mut ran = false;
+            with_state(this, |list, s| {
+                ran = s.execute_indirect(list, (MESH, 12, 1), indirect, None);
+            });
+            if !ran {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+            }
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
@@ -1790,8 +1811,11 @@ mod state {
         unsafe { std::slice::from_raw_parts(items, count as usize) }
     }
 
-    pub(super) use super::draw as dispatch_mesh;
-    pub(super) use super::draw as dispatch_mesh_x;
+    /// `DispatchMesh(x, y, z)`: the bound mesh pipeline runs those groups (#353).
+    pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        super::count_draw();
+        glue::dispatch_mesh(this, x, y, z);
+    }
     pub(super) use super::ignored_state as clear_unordered_float;
     pub(super) use super::ignored_state as clear_unordered_uint;
 
@@ -1852,23 +1876,42 @@ mod state {
     /// `D3D12_INDEX_BUFFER_VIEW`: address, size, format (DXGI `R32_UINT` is 42).
     pub(super) extern "system" fn index_buffer(this: This, view: *const (u64, u32, u32)) {
         // SAFETY: the title passes a view or null.
-        glue::index_buffer(this, unsafe { view.as_ref() }.map(|v| (v.0, v.2 == 42)));
+        glue::index_buffer(
+            this,
+            unsafe { view.as_ref() }
+                .filter(|v| v.0 != 0 && v.1 != 0)
+                .map(|v| (v.0, v.1, v.2 == 42)),
+        );
     }
     /// `D3D12_VERTEX_BUFFER_VIEW`: address, size, stride.
     pub(super) extern "system" fn vertex_buffers(
         this: This,
         start: u32,
         count: u32,
-        views: *const (u64, u32, u32),
+        views: *const glue::VertexBufferView,
     ) {
-        let addresses: Vec<u64> = items(views, count).iter().map(|v| v.0).collect();
-        let strides: Vec<u32> = items(views, count).iter().map(|v| v.2).collect();
-        glue::vertex_buffers(this, start, &addresses, &strides);
+        // D3D12 has 32 input slots. A null views pointer unbinds the requested range.
+        let count = count.min(32u32.saturating_sub(start));
+        glue::vertex_buffers(this, start, count, items(views, count));
     }
 
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
         glue::dispatch(this, x, y, z);
+    }
+    /// `DispatchMeshX`: with `indirect`, a Metal indirect mesh draw of the record at that title
+    /// address; without, `x` groups of the bound mesh pipeline (#353). Both are the D3D12 host's
+    /// guess in `dispatch_mesh_x` (`docs/native-host.md`): flags and payload are ignored.
+    pub(super) extern "system" fn dispatch_mesh_x(this: This, x: u32, flags: u64, indirect: u64, payload: u64) {
+        if indirect == 0 {
+            dispatch_mesh(this, x, 1, 1);
+            return;
+        }
+        if glue::execute_indirect(this, crate::signature::Command::DispatchMesh, 12, 1, indirect, None) {
+            super::count_draw();
+            return;
+        }
+        super::dropped_mesh_x(this, x, flags, indirect, payload);
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         glue::set_heaps(this, items(heaps, count));
@@ -1914,11 +1957,12 @@ mod state {
 /// Without a host GPU every draw state call is ignored.
 #[cfg(not(any(windows, target_os = "macos")))]
 mod state {
+    use super::This;
     pub(super) use super::dispatch;
     pub(super) use super::draw;
     pub(super) use super::draw as draw_indexed;
-    pub(super) use super::dropped_mesh as dispatch_mesh;
-    pub(super) use super::dropped_mesh_x as dispatch_mesh_x;
+    pub(super) extern "system" fn dispatch_mesh(_: This, _: u32, _: u32, _: u32) {}
+    pub(super) extern "system" fn dispatch_mesh_x(_: This, _: u32, _: u64, _: u64, _: u64) {}
     pub(super) use super::ignored_state as blend_factor;
     pub(super) use super::ignored_state as clear_unordered_float;
     pub(super) use super::ignored_state as clear_unordered_uint;
@@ -1978,15 +2022,10 @@ fn drop_kind(kind: usize) {
     crate::native::glue::trace_reason(what);
 }
 
+/// An indirect mesh dispatch the host could not run.
 #[cfg(target_os = "macos")]
-extern "system" fn dropped_mesh(this: This, _x: u32, _y: u32, _z: u32) {
-    drop_kind(0);
-    draw(this);
-}
-
-#[cfg(target_os = "macos")]
-extern "system" fn dropped_mesh_x(this: This, _x: u32, _flags: u64, indirect: u64, _payload: u64) {
-    drop_kind(if indirect != 0 { 1 } else { 0 });
+extern "system" fn dropped_mesh_x(this: This, _x: u32, _flags: u64, _indirect: u64, _payload: u64) {
+    drop_kind(1);
     draw(this);
 }
 

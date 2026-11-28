@@ -62,13 +62,36 @@ const RECORDS: usize = 0x10;
 /// A container with the part of `stage`'s `code` and `meta`, and the signatures inferred from the
 /// code.
 pub fn container(stage: HwStage, code: &[u8], meta: &[u8]) -> Result<Vec<u8>, ShaderError> {
-    let (program, sigs) = infer(stage, code, meta)?;
+    container_with_inputs(stage, code, meta, None, None)
+}
+
+/// [`container`], with a pixel program's input enables (`SPI_PS_INPUT_ENA`, [`ps_input_ena`])
+/// and user SGPR count ([`ps_user_sgprs`]) when the description's register image gives them:
+/// they say which input VGPRs the program gets, instead of the guess from the VGPRs it reads,
+/// and how far its last root constants reach. The part carries them after the metadata: the
+/// enables (0 for none), then the count when there is one.
+pub fn container_with_inputs(
+    stage: HwStage,
+    code: &[u8],
+    meta: &[u8],
+    ps_input: Option<u32>,
+    user_sgprs: Option<u8>,
+) -> Result<Vec<u8>, ShaderError> {
+    let ps_input = ps_input.filter(|_| stage == HwStage::Ps);
+    let user_sgprs = user_sgprs.filter(|_| stage == HwStage::Ps);
+    let (program, sigs) = infer_with(stage, code, meta, ps_input, user_sgprs)?;
     let mut part = MAGIC.to_vec();
     for w in [u32::from(program.stage == HwStage::Ps), code.len() as u32, meta.len() as u32] {
         part.extend(w.to_le_bytes());
     }
     part.extend(code);
     part.extend(meta);
+    if ps_input.is_some() || user_sgprs.is_some() {
+        part.extend(ps_input.unwrap_or(0).to_le_bytes());
+    }
+    if let Some(n) = user_sgprs {
+        part.extend(u32::from(n).to_le_bytes());
+    }
     let mut parts: Vec<(FourCC, Vec<u8>)> = vec![(FourCC::ACCC, part)];
     parts.push((FourCC::ISG1, signature(&sigs.0, true)));
     parts.push((FourCC::OSG1, signature(&sigs.1, false)));
@@ -85,7 +108,47 @@ pub fn program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         .get(16 + code_len..16 + code_len + meta_len)
         .ok_or(Malformed("FSPG metadata out of bounds"))?;
     let stage = if stage == 0 { HwStage::Vs } else { HwStage::Ps };
-    Ok(infer(stage, code, meta)?.0)
+    // The input enables and the user SGPR count, when the part carries them (words after the
+    // metadata).
+    let ps_input = u32_at(part, 16 + code_len + meta_len).ok().filter(|&w| stage == HwStage::Ps && w != 0);
+    let user_sgprs = u32_at(part, 20 + code_len + meta_len)
+        .ok()
+        .filter(|&n| stage == HwStage::Ps && (1..=32).contains(&n))
+        .map(|n| n as u8);
+    Ok(infer_with(stage, code, meta, ps_input, user_sgprs)?.0)
+}
+
+/// A pixel program's input enables in a 0x1c8 description slot's register image (pair 0):
+/// `SPI_PS_INPUT_ENA`, by the image's kind (word 1, as the host's blend registers are found). `None`
+/// for an image of another kind, or one with no pixel inputs (0: no pixel stage).
+/// Guess (docs/native-host.md, "Pixel input enables"): found by its values across 23,022
+/// images (a word of 16 bits a pixel program's input VGPRs agree with, beside the word with the
+/// interpolant count), not from a console document; the image holds one such word, taken as
+/// both `SPI_PS_INPUT_ENA` and `SPI_PS_INPUT_ADDR` (which lays the VGPRs out).
+pub fn ps_input_ena(image: &[u8]) -> Option<u32> {
+    let at = match u32_at(image, 4).ok()? {
+        4 => 0x58,
+        6 => 0xac,
+        _ => return None,
+    };
+    u32_at(image, at).ok().filter(|&w| w != 0 && w >> 16 == 0)
+}
+
+/// A pixel program's user SGPR count in a 0x1c8 description slot's register image (pair 0): the
+/// `USER_SGPR` field (bits 1-5) of `SPI_SHADER_PGM_RSRC2_PS`, the word at 0x3c when the image's
+/// word 1 is 4 and at 0x50 when it is 6. `None` for an image of another kind or a count of 0.
+/// Guess (docs/native-host.md, "Pixel user SGPRs"): found by its values across 19,342 images, not
+/// from a console document. In every image whose pixel program moves its primitive mask to M0 for
+/// interpolation, the field is that mask's SGPR, the one after the user SGPRs, also in the 952
+/// where it sits above the last root parameter the metadata names.
+pub fn ps_user_sgprs(image: &[u8]) -> Option<u8> {
+    let at = match u32_at(image, 4).ok()? {
+        4 => 0x3c,
+        6 => 0x50,
+        _ => return None,
+    };
+    let n = (u32_at(image, at).ok()? >> 1 & 0x1F) as u8;
+    (n != 0).then_some(n)
 }
 
 type Signatures = (Vec<SigElement>, Vec<SigElement>);
@@ -107,10 +170,17 @@ fn element(name: &str, index: u32, kind: u8, row: u32, mask: u8) -> SigElement {
     }
 }
 
-fn infer(
+#[cfg(test)]
+fn infer(stage: HwStage, code: &[u8], meta: &[u8]) -> Result<(NativeProgram, Signatures), ShaderError> {
+    infer_with(stage, code, meta, None, None)
+}
+
+fn infer_with(
     stage: HwStage,
     code: &[u8],
     meta: &[u8],
+    ps_input: Option<u32>,
+    user_sgprs: Option<u8>,
 ) -> Result<(NativeProgram, Signatures), ShaderError> {
     if !matches!(stage, HwStage::Vs | HwStage::Ps) {
         return Err(ShaderError::Unsupported {
@@ -198,6 +268,39 @@ fn infer(
         {
             layout[i].sgprs = u32::from(next - start);
         }
+    }
+    // Root constants that are a pixel program's last user data take the SGPRs after them (the
+    // metadata names only their first), as compute's reach its user SGPR count
+    // (`constants_to_the_end`): up to the user SGPR count of the register image when the
+    // description gives one ([`ps_user_sgprs`]). Guess without it: up to the primitive mask,
+    // which follows the user SGPRs and only reaches M0, when the program reads one (observed:
+    // b500 in s10 to s14, the mask in s15, s13 read on entry); else as far as it reads them on
+    // entry (the upscale program's b500 in s9 to s12, with no interpolation). A program that
+    // leaves one of them unread stops that guess short: the Series X upscale program reads s9,
+    // s10 and s12 of b500, and its image gives 13 user SGPRs.
+    if stage == HwStage::Ps
+        && let Some(last) = layout.iter_mut().max_by_key(|r| r.user_data)
+        && last.root == RootType::Constants
+    {
+        let start = u32::from(last.user_data) + last.sgprs;
+        let end = match user_sgprs {
+            Some(n) => u32::from(n).max(start),
+            None => {
+                let uses = crate::io::PrimMaskUses::new(&p);
+                let live = |s: u32| {
+                    p.inputs
+                        .iter()
+                        .find(|i| i.0 == Reg::S(s as u8))
+                        .map(|i| i.1)
+                };
+                let mask = |s: u32| live(s).is_some_and(|v| uses.is_prim_mask_only(v, true));
+                match (start..32).find(|&s| mask(s)) {
+                    Some(m) => m,
+                    None => (start..32).find(|&s| live(s).is_none()).unwrap_or(32),
+                }
+            }
+        };
+        last.sgprs = end - u32::from(last.user_data);
     }
     // A vertex shader's own vertex fetch: usually s0/s1 address the table of vertex buffer
     // descriptors it loads from (observed: `s_load_dwordx4 sN, s[0:1]` before its `buffer_load`),
@@ -457,7 +560,12 @@ fn infer(
                 left -= 1;
             }
         }
-        if addr & (0xF << 8) != 0 {
+        // The register image's enables, when the description gives them, over the guess.
+        if let Some(ena) = ps_input {
+            addr = ena;
+        }
+        // The fixed-point position is made from the float one.
+        if addr & (0xF << 8 | 1 << 15) != 0 {
             ins.push(SigElement {
                 name: "SV_Position".into(),
                 index: 0,
@@ -574,6 +682,20 @@ fn packed_params(p: &Program) -> std::collections::HashMap<u8, Packing> {
             }
             let Some(i) = insts.get(&v) else { continue };
             let name = i.name();
+            // A write to part of the dword (`sdwa.dst_sel`) that preserves the other bits leaves
+            // what the parameter held there, and that old value is as much a source of this one.
+            // A half packed into a dword is written one word at a time, and the last write before
+            // an export is often a zero to the half the lane does not export (`v_cvt_f16_f32 v3,
+            // v9`, then `v_mov_b32 v3, 0 dst_sel:WORD_1`), which would otherwise hide the half.
+            if let Fields::Valu(f) = &i.fields
+                && let Some(sd) = f.sdwa
+                && sd.dst_sel < 6
+                && sd.dst_unused == 2
+                && let Some(Operand::Vector { reg, .. }) = f.dst
+                && let Some(old) = i.read(Reg::V(reg))
+            {
+                todo.push(old);
+            }
             let srcs = match (&i.fields, name) {
                 (Fields::Valu(f), "v_mov_b32") => &f.src[..f.src.len().min(1)],
                 (Fields::Valu(f), "v_cndmask_b32") => &f.src[..f.src.len().min(2)],
@@ -729,8 +851,13 @@ fn infer_wave64(list: &[Instruction]) -> bool {
             let is_32 = name.ends_with("_b32") || name.ends_with("_u32") || name.ends_with("_i32");
             for op in dst.iter().chain(src) {
                 if let Operand::Scalar { code, .. } = *op {
-                    if is_64 && matches!(code, 106 | 126) {
+                    if is_64 && code == 126 {
                         strong_w64 = true;
+                    }
+                    // A wave32 program may use the VCC pair as a spare 64-bit SGPR pair
+                    // (`s_mov_b64 vcc, s[82:83]` beside `s_and_saveexec_b32`), so only weak.
+                    if is_64 && code == 106 {
+                        weak_w64 = true;
                     }
                     if is_32 && code == 126 {
                         weak_w32 = true;
@@ -1026,6 +1153,45 @@ mod tests {
         r
     }
 
+    /// A pixel program exporting a float colour to mrt0 and, in mrt1.x, the bits of a float it
+    /// made (pi): with mrt1 an integer target (`Options::integer_targets` bit 1), output row 1
+    /// is uint, row 0 stays float (the store is `export_tests::an_integer_target_stores_the_bits`).
+    #[test]
+    fn integer_targets_declare_uint_outputs_and_store_the_bits() {
+        let code = words(&[
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0x7E02_02F0, // v_mov_b32 v1, 0.5
+            0x7E06_02FF, 0x4049_0FDB, // v_mov_b32 v3, pi
+            0x0604_0680, // v_add_f32 v2, 0, v3
+            0xF800_100F, 0x0001_0100, // exp mrt0 v0, v1, v1, v0 vm
+            0xF800_1811, 0x0000_0002, // exp mrt1 v2, off, off, off done vm
+            ENDPGM,
+        ]);
+        let c = container(HwStage::Ps, &code, &[0; 0x10]).unwrap();
+        let rows = |o: super::super::Options| {
+            let dxil = super::super::translate_with(&c, o).unwrap().dxil;
+            let part = crate::Container::parse(&dxil).unwrap().part(FourCC::OSG1).unwrap().data.to_vec();
+            // Each 32-byte element: register (row) at 20, component type at 16.
+            let base = crate::dxbc::u32_at(&part, 4).unwrap() as usize;
+            let n = crate::dxbc::u32_at(&part, 0).unwrap() as usize;
+            let mut rows: Vec<_> = (0..n)
+                .map(|i| (crate::dxbc::u32_at(&part, base + 32 * i + 20).unwrap(), crate::dxbc::u32_at(&part, base + 32 * i + 16).unwrap()))
+                .collect();
+            rows.sort();
+            (rows, dxil)
+        };
+        let int = super::super::Options { integer_targets: 0b10, ..Default::default() };
+        // D3D component types: 1 uint, 3 float.
+        let (r, made) = rows(int);
+        assert_eq!(r, vec![(0, 3), (1, 1)]);
+        let (r, plain) = rows(Default::default());
+        assert_eq!(r, vec![(0, 3), (1, 3)]);
+        assert_ne!(made, plain);
+        // A mask naming targets the program does not export changes nothing, byte for byte.
+        let other = super::super::Options { integer_targets: 0b1100, ..Default::default() };
+        assert_eq!(rows(other).1, plain);
+    }
+
     /// `v_interp_p1_f32 v2, v0, attr0.x`, `v_interp_p2_f32 v2, v1, attr0.x`, then `exp mrt0` of
     /// v2 in x and `s_endpgm`: a pixel shader of one attribute and one colour.
     fn pixel_code() -> Vec<u8> {
@@ -1085,6 +1251,13 @@ mod tests {
         // Wave32 saveexec_b32 with vcc_hi used as a scratch SGPR: strong wave32 wins.
         let w32_with_vcc_hi = words(&[0xBE80_3C01, 0xBEEB_0302, ENDPGM]);
         assert!(!infer(HwStage::Ps, &w32_with_vcc_hi, &meta).unwrap().0.wave64);
+
+        // s_mov_b64 vcc, s[2:3] alone: wave64 (the default holds).
+        let vcc_pair = words(&[0xBEEA_0402, ENDPGM]);
+        assert!(infer(HwStage::Ps, &vcc_pair, &meta).unwrap().0.wave64);
+        // Beside s_and_saveexec_b32 the VCC pair is a spare SGPR pair: wave32.
+        let w32_vcc_pair = words(&[0xBE80_3C01, 0xBEEA_0402, ENDPGM]);
+        assert!(!infer(HwStage::Ps, &w32_vcc_pair, &meta).unwrap().0.wave64);
     }
 
     #[test]
@@ -1148,6 +1321,121 @@ mod tests {
         };
         assert_eq!(input_addr, (1 << 1) | (1 << 8));
         assert!(ins.iter().any(|e| e.kind == 3 && e.name == "SV_Position"));
+    }
+
+    #[test]
+    fn the_pixel_input_enables_are_read_from_the_register_image_by_its_kind() {
+        let image = |kind: u32, at: usize, w: u32| {
+            let mut b = vec![0u8; 0x180];
+            b[4..8].copy_from_slice(&kind.to_le_bytes());
+            b[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            b
+        };
+        assert_eq!(ps_input_ena(&image(4, 0x58, 0x8080)), Some(0x8080));
+        assert_eq!(ps_input_ena(&image(6, 0xac, 0x8c02)), Some(0x8c02));
+        assert_eq!(ps_input_ena(&image(4, 0xac, 0x8080)), None, "kind 4 keeps it at 0x58");
+        assert_eq!(ps_input_ena(&image(5, 0x58, 0x8080)), None, "another kind");
+        assert_eq!(ps_input_ena(&image(4, 0x58, 0)), None, "no pixel inputs");
+        assert_eq!(ps_input_ena(&image(4, 0x58, 0x1_0002)), None, "not a 16-bit enable");
+        assert_eq!(ps_input_ena(&[4, 0, 0, 0, 4, 0, 0, 0]), None, "short image");
+    }
+
+    #[test]
+    fn the_pixel_user_sgprs_are_read_from_the_register_image_by_its_kind() {
+        let image = |kind: u32, at: usize, w: u32| {
+            let mut b = vec![0u8; 0x180];
+            b[4..8].copy_from_slice(&kind.to_le_bytes());
+            b[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            b
+        };
+        assert_eq!(ps_user_sgprs(&image(4, 0x3c, 13 << 1)), Some(13));
+        assert_eq!(
+            ps_user_sgprs(&image(6, 0x50, 0x2C00_0000 | 17 << 1 | 1)),
+            Some(17),
+            "other fields"
+        );
+        assert_eq!(
+            ps_user_sgprs(&image(4, 0x50, 13 << 1)),
+            None,
+            "kind 4 keeps it at 0x3c"
+        );
+        assert_eq!(
+            ps_user_sgprs(&image(5, 0x3c, 13 << 1)),
+            None,
+            "another kind"
+        );
+        assert_eq!(ps_user_sgprs(&image(4, 0x3c, 1)), None, "no user SGPRs");
+        assert_eq!(
+            ps_user_sgprs(&[4, 0, 0, 0, 4, 0, 0, 0]),
+            None,
+            "short image"
+        );
+    }
+
+    /// The Series X upscale program reads its b500 root constants as s9, s10 and s12, not s11,
+    /// from a metadata record that names only s9 (and interpolates nothing). Reading as far as
+    /// the program reads on entry stops at s11, and s12 was refused as a hardware SGPR input. The
+    /// register image's user SGPR count (13) takes the constants to s12.
+    #[test]
+    fn a_pixel_programs_last_root_constants_reach_its_register_images_user_sgprs() {
+        let code = words(&[
+            0x7E00_0209, // v_mov_b32 v0, s9
+            0x7E02_020A, // v_mov_b32 v1, s10
+            0x7E04_020C, // v_mov_b32 v2, s12
+            0xF800_080F,
+            0x0202_0100, // exp mrt0 v0, v1, v2, v2 done
+            ENDPGM,
+        ]);
+        let meta = meta_with(&[rec(0, 3, 8, 0), rec(2, 0, 9, 1)]);
+        let constants = |p: &NativeProgram| {
+            p.layout
+                .iter()
+                .find(|r| r.root == RootType::Constants)
+                .map(|r| (r.user_data, r.sgprs))
+        };
+        let (p, _) = infer(HwStage::Ps, &code, &meta).unwrap();
+        assert_eq!(constants(&p), Some((9, 2)));
+        let c = container(HwStage::Ps, &code, &meta).unwrap();
+        let refused =
+            super::super::translate_with(&c, super::super::Options::default()).unwrap_err();
+        assert!(
+            refused.to_string().contains("a hardware SGPR input"),
+            "{refused}"
+        );
+
+        let c = container_with_inputs(HwStage::Ps, &code, &meta, None, Some(13)).unwrap();
+        let at = c.windows(4).position(|w| w == MAGIC).unwrap();
+        assert_eq!(constants(&program(&c[at..]).unwrap()), Some((9, 4)));
+        super::super::translate_with(&c, super::super::Options::default()).unwrap();
+        // With the input enables too, both ride in the part.
+        let c = container_with_inputs(HwStage::Ps, &code, &meta, Some(0x8080), Some(13)).unwrap();
+        let at = c.windows(4).position(|w| w == MAGIC).unwrap();
+        let p = program(&c[at..]).unwrap();
+        assert_eq!(constants(&p), Some((9, 4)));
+        let StageIo::Ps { input_addr, .. } = p.io else {
+            panic!("not PS");
+        };
+        assert_eq!(input_addr, 0x8080);
+    }
+
+    #[test]
+    fn decoded_pixel_input_enables_replace_the_guess_and_declare_the_position() {
+        // Reads v1 only: the guess takes it as the second barycentric VGPR.
+        let code = words(&[0xF800_180F, 0x0101_0101, ENDPGM]); // exp mrt0 v1, v1, v1, v1 done vm
+        let meta = [0u8; 0x10];
+        let (p, (ins, _)) = infer_with(HwStage::Ps, &code, &meta, Some(0x8080), None).unwrap();
+        let StageIo::Ps { input_addr, .. } = p.io else {
+            panic!("not PS");
+        };
+        assert_eq!(input_addr, 0x8080);
+        assert!(ins.iter().any(|e| e.kind == 3 && e.name == "SV_Position"), "{ins:?}");
+        // The enables ride in the container's FSPG part, after the metadata.
+        let c = container_with_inputs(HwStage::Ps, &code, &meta, Some(0x8080), None).unwrap();
+        let at = c.windows(4).position(|w| w == MAGIC).unwrap();
+        let StageIo::Ps { input_addr, .. } = program(&c[at..]).unwrap().io else {
+            panic!("not PS");
+        };
+        assert_eq!(input_addr, 0x8080);
     }
 
     #[test]
@@ -1259,6 +1547,74 @@ mod tests {
         assert_eq!(h.stage, HwStage::Ms);
     }
 
+    /// The vertex buffer table (s0/s1) is no root argument: where root views are title memory
+    /// (a vertex program with `zero_copy_memory`), its address is not read from user data, which
+    /// no host could fill (the fetch then read from address 0, and nothing was drawn).
+    #[test]
+    fn the_vertex_table_is_not_read_from_user_data_where_root_views_are_title_memory() {
+        let code = words(&[
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0xBE83_0301, // s_mov_b32 s3, s1
+            0xF408_0201,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[2:3], 0x0
+            0xEA52_2000,
+            0x8002_0100, // tbuffer_load_format_xyz v[1:3], v0, s[8:11], 0 format:32_32_32_FLOAT idxen
+            0xF800_08CF,
+            0x0303_0201, // exp pos0 v1, v2, v3, v3 done
+            ENDPGM,
+        ]);
+        let (p, _) = infer(HwStage::Vs, &code, &meta_with(&[])).unwrap();
+        assert!(p.layout.iter().any(|r| r.slot == VERTEX_TABLE && r.user_data == 0));
+        let c = container(HwStage::Vs, &code, &meta_with(&[])).unwrap();
+        for zero_copy_memory in [false, true] {
+            let options = super::super::Options { wave32_host: true, zero_copy_memory, ..Default::default() };
+            let h = super::super::translate_with(&c, options).unwrap();
+            assert!(h.user_data.iter().all(|u| u.slot != VERTEX_TABLE), "{zero_copy_memory}: {:?}", h.user_data);
+            assert!(!h.memory);
+        }
+    }
+
+    /// The vertex buffer table's address is only an address: a program that uses s0 as a number
+    /// (exports it, as it is, copied, or with an offset added) is refused, with and without
+    /// `zero_copy_memory`. No host has a value for it.
+    #[test]
+    fn the_vertex_tables_address_used_as_a_number_is_refused() {
+        let exported = [
+            0x7E02_0200, // v_mov_b32 v1, s0
+            0xF800_08CF,
+            0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            ENDPGM,
+        ];
+        let copied = [
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0x7E02_0202, // v_mov_b32 v1, s2
+            0xF800_08CF,
+            0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            ENDPGM,
+        ];
+        let offset = [
+            0x8002_9000, // s_add_u32 s2, s0, 16
+            0x7E02_0202, // v_mov_b32 v1, s2
+            0xF800_08CF,
+            0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            ENDPGM,
+        ];
+        for (name, code) in [("exported", &exported[..]), ("copied", &copied[..]), ("offset", &offset[..])] {
+            let code = words(code);
+            let (p, _) = infer(HwStage::Vs, &code, &meta_with(&[])).unwrap();
+            assert!(p.layout.iter().any(|r| r.slot == VERTEX_TABLE && r.user_data == 0), "{name}");
+            let c = container(HwStage::Vs, &code, &meta_with(&[])).unwrap();
+            for zero_copy_memory in [false, true] {
+                let options = super::super::Options { wave32_host: true, zero_copy_memory, ..Default::default() };
+                let e = super::super::translate_with(&c, options).err().map(|e| e.to_string());
+                assert!(
+                    e.as_deref().is_some_and(|e| e.contains("a root descriptor")),
+                    "{name}, zero_copy_memory {zero_copy_memory}: {e:?}"
+                );
+            }
+        }
+    }
+
     /// Only parameters that may hold two f16 halves get `HALF` outputs, those that can hold
     /// nothing else first and their `TEXCOORD` last: param0 is a 32-bit float product (plain),
     /// param1 a literal of two f16s (either), param2 a `v_cvt_pkrtz_f16_f32` or 0 (halves).
@@ -1285,12 +1641,120 @@ mod tests {
         assert_eq!((k[&0], k[&1], k[&2]), (Packing::Plain, Packing::Unknown, Packing::Halves));
     }
 
+    /// A parameter whose last write zeroes one half of its dword and keeps the other (`v_mov_b32
+    /// v2, 0 dst_sel:WORD_1` after `v_cvt_f16_f32 v2, v1`) still holds halves: the bits the write
+    /// keeps are the half. Judged by the write alone the parameter is plain 0 and the vertex
+    /// program exports no `HALF` rows, so the pixel program's `user(half10)` links to nothing (the
+    /// world's particle pass, refused by the converter).
+    #[test]
+    fn a_half_kept_below_a_zeroed_word_still_counts() {
+        let code = [
+            0x7E02_02F2, // v_mov_b32 v1, 1.0
+            0x7E04_1501, // v_cvt_f16_f32 v2, v1
+            0x7E04_02F9, 0x0086_1580, // v_mov_b32 v2, 0 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE
+            0xF800_0201, 0x0000_0002, // exp param0 v2
+            0xF800_08CF, 0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            ENDPGM,
+        ];
+        let k = packed_params(&crate::ir::build(&words(&code), true, 256).unwrap());
+        assert_eq!(k[&0], Packing::Halves);
+        let (_, (_, outs)) = infer(HwStage::Vs, &words(&code), &meta_with(&[])).unwrap();
+        let named = |name: &str| -> Vec<u32> { outs.iter().filter(|o| o.name == name).map(|o| o.index).collect() };
+        assert_eq!(named(HALF), [0, 1], "{outs:?}");
+    }
+
+    /// A parameter its pixel shader reads and the vertex program does not write is written too
+    /// (`Options::extra_params`), even when a `HALF` element of another parameter has its index:
+    /// the converter refused the pipeline (`user(texcoord8)` not written by the vertex shader).
+    #[test]
+    fn an_extra_parameter_is_written_beside_a_half_of_its_index() {
+        let code = [
+            0x7E02_02F2, // v_mov_b32 v1, 1.0
+            0x7E06_02FF, 0x3C00_3800, // v_mov_b32 v3, 0x3c003800
+            0xF800_0201, 0x0000_0001, // exp param0 v1
+            0xF800_0211, 0x0000_0003, // exp param1 v3 (HALF2, HALF3)
+            0xF800_08CF, 0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            ENDPGM,
+        ];
+        let c = container(HwStage::Vs, &words(&code), &meta_with(&[])).unwrap();
+        let options = super::super::Options { extra_params: 1 << 2, ..Default::default() };
+        let h = super::super::translate_with(&c, options).unwrap();
+        let c = crate::Container::parse(&h.dxil).unwrap();
+        let outs = super::super::signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        let named = |name: &str| -> Vec<u32> { outs.iter().filter(|o| o.name == name).map(|o| o.index).collect() };
+        assert_eq!(named(HALF), [2, 3], "{outs:?}");
+        assert_eq!(named("TEXCOORD"), [0, 1, 2], "{outs:?}");
+    }
+
     /// Translates `code` as a guessed vertex program with root constants in user data 0 (s8 of a
     /// mesh program).
     fn mesh(code: &[u32]) -> Result<super::super::HostShader, ShaderError> {
         let c = container(HwStage::Vs, &words(code), &meta_with(&[rec(2, 0, 0, 0)])).unwrap();
         let options = super::super::Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
         super::super::translate_with(&c, options)
+    }
+
+    #[test]
+    fn a_mesh_mask_join_reads_each_lanes_bit_of_the_scalar_pair() {
+        let code = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5 (128 mesh threads)
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xD765_0000, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0x8014_8108, // s_add_u32 s20, s8, 1
+            0x8095_8108, // s_sub_u32 s21, s8, 1
+            0xBF06_8008, // s_cmp_eq_u32 s8, 0
+            0xBF85_0002, // s_cbranch_scc1 join
+            0xD4C4_0014, 0x0002_0089, // v_cmp_gt_u32 s[20:21], 9, v0
+            0xD501_0001, 0x0051_0280, // join: v_cndmask_b32 v1, 0, 1, s[20:21]
+            0xF800_08CF, 0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let shader = mesh(&code).unwrap();
+        assert_eq!(shader.stage, HwStage::Ms);
+
+        let mut missing_high = code;
+        missing_high[6] = 0xBF80_0000; // s_nop 0: s21 is an unknown hardware input
+        let err = mesh(&missing_high).unwrap_err();
+        assert!(err.to_string().contains("high dword is not known"), "{err}");
+
+        // Wave32 needs only s20, even when s21 has no value on the data edge.
+        let mut wave32 = missing_high;
+        wave32[0] = 0xBEFE_0381; // s_mov_b32 exec_lo, 1
+        wave32[2] = 0xBEFE_03C1; // s_mov_b32 exec_lo, -1
+        mesh(&wave32).unwrap();
+
+        // Each 32-lane host wave can read a different first lane of v0.
+        let mut split = code.to_vec();
+        split.splice(7..8, [
+            0x7E14_0500, // v_readfirstlane_b32 s10, v0
+            0xBF06_800A, // s_cmp_eq_u32 s10, 0
+        ]);
+        let err = mesh(&split).unwrap_err();
+        assert!(err.to_string().contains("lane-mask join"), "{err}");
+        let mut split_high = code;
+        split_high[6] = 0x7E2A_0500; // v_readfirstlane_b32 s21, v0
+        let err = mesh(&split_high).unwrap_err();
+        assert!(err.to_string().contains("lane-mask join"), "{err}");
+
+        // Both arms jump to the join, but different lanes enter them. The
+        // compare before the fork can include lanes that take the data arm.
+        let divergent = [
+            &code[..5],
+            &[
+                0xD4C4_000A, 0x0002_0089, // v_cmp_gt_u32 s[10:11], 9, v0
+                0x7DA8_0084, // v_cmpx_gt_u32 4, v0
+                0xBF88_0003, // s_cbranch_execz mask
+                code[5], code[6], // data arm
+                0xBF82_0001, // s_branch join
+                0xBE94_040A, // mask: s_mov_b64 s[20:21], s[10:11]
+                0xBEFE_04C1, // join: s_mov_b64 exec, -1
+            ],
+            &code[11..],
+        ].concat();
+        let err = mesh(&divergent).unwrap_err();
+        assert!(err.to_string().contains("lane-mask join"), "{err}");
     }
 
     /// The title's mesh programs read root constants of two dwords (b500, user data 13 and 14 in
@@ -1317,6 +1781,53 @@ mod tests {
         assert!(p.layout.iter().any(|r| r.root == RootType::ResourceHeap && r.user_data == 2), "{:?}", p.layout);
         assert!(p.layout.iter().any(|r| r.root == RootType::Constants && r.user_data == 0 && r.sgprs == 2), "{:?}", p.layout);
         mesh(&code).unwrap();
+    }
+
+    /// The title's upscale pixel program reads its b500 root constants as four dwords, s9 to s12,
+    /// from a metadata record that names only s9 (and interpolates nothing). The constants take
+    /// the SGPRs after them that the program reads on entry, so s10 to s12 are user data, not
+    /// hardware SGPR inputs.
+    #[test]
+    fn a_pixel_programs_last_root_constants_take_the_sgprs_it_reads_after_them() {
+        let code = [
+            0x7E00_0209, // v_mov_b32 v0, s9
+            0x7E02_020A, // v_mov_b32 v1, s10
+            0x7E04_020B, // v_mov_b32 v2, s11
+            0x7E06_020C, // v_mov_b32 v3, s12
+            0xF800_080F, 0x0302_0100, // exp mrt0 v0, v1, v2, v3 done
+            ENDPGM,
+        ];
+        let meta = meta_with(&[rec(0, 3, 8, 0), rec(2, 0, 9, 1)]);
+        let (p, _) = infer(HwStage::Ps, &words(&code), &meta).unwrap();
+        assert!(p.layout.iter().any(|r| r.root == RootType::Constants && r.user_data == 9 && r.sgprs == 4), "{:?}", p.layout);
+        let c = container(HwStage::Ps, &words(&code), &meta).unwrap();
+        super::super::translate_with(&c, super::super::Options::default()).unwrap();
+        // An interpolating program's primitive mask, which follows its user SGPRs and only
+        // reaches M0, is not taken.
+        let interp = [
+            0x7E00_0209, // v_mov_b32 v0, s9
+            0xBEFC_030A, // s_mov_b32 m0, s10
+            0xC808_0000, 0xC809_0001, // v_interp_p1_f32 v2, v0, attr0.x; v_interp_p2_f32 v2, v1, attr0.x
+            0xF800_0803, 0x0000_0200, // exp mrt0 v0, v2 done
+            ENDPGM,
+        ];
+        let (p, _) = infer(HwStage::Ps, &words(&interp), &meta).unwrap();
+        assert!(p.layout.iter().any(|r| r.root == RootType::Constants && r.user_data == 9 && r.sgprs == 1), "{:?}", p.layout);
+        // Constants the program reads past SGPRs it writes first (s10, s11) reach up to its
+        // primitive mask (s13): s12 is theirs (two of the title's G-buffer pixel programs).
+        let gap = [
+            0xBE8A_0380, // s_mov_b32 s10, 0
+            0xBE8B_0380, // s_mov_b32 s11, 0
+            0x7E06_020C, // v_mov_b32 v3, s12
+            0xBEFC_030D, // s_mov_b32 m0, s13
+            0xC808_0000, 0xC809_0001, // v_interp_p1_f32 v2, v0, attr0.x; v_interp_p2_f32 v2, v1, attr0.x
+            0xF800_0803, 0x0000_0203, // exp mrt0 v3, v2 done
+            ENDPGM,
+        ];
+        let (p, _) = infer(HwStage::Ps, &words(&gap), &meta).unwrap();
+        assert!(p.layout.iter().any(|r| r.root == RootType::Constants && r.user_data == 9 && r.sgprs == 4), "{:?}", p.layout);
+        let c = container(HwStage::Ps, &words(&gap), &meta).unwrap();
+        super::super::translate_with(&c, super::super::Options::default()).unwrap();
     }
 
     /// `s_sext_i32_i16` and `s_sext_i32_i8` (some of the title's mesh programs) translate.
@@ -1351,6 +1862,59 @@ mod tests {
         let c = container(HwStage::Ps, &words(&code), &meta_with(&[])).unwrap();
         let options = super::super::Options { wave32_host: true, ..Default::default() };
         super::super::translate_with(&c, options).unwrap();
+    }
+
+    #[test]
+    fn pixel_compares_with_16bit_dpp_and_64bit_or_partial_mask_refusals() {
+        let options = super::super::Options { wave32_host: true, ..Default::default() };
+        let run = |cmp: [u32; 2], restore_exec: bool| {
+            let mut code = vec![
+                0x7E04_02FF,
+                0x0000_3C00, // v_mov_b32 v2, 0x3c00 (1.0f16)
+                0x7E06_02FF,
+                0x0000_0204, // v_mov_b32 v3, 0x204 (+inf | -inf class mask)
+            ];
+            if restore_exec {
+                code.extend([
+                    0x7E06_0280, // v_mov_b32 v3, 0
+                    0xBE84_037E, // s_mov_b32 s4, exec_lo
+                    cmp[0],
+                    cmp[1],
+                    0x7E06_02F2, // v_mov_b32 v3, 1.0
+                    0xBEFE_0304, // s_mov_b32 exec_lo, s4
+                    0xF800_180F,
+                    0x0303_0303, // exp mrt0 v3, v3, v3, v3 done vm
+                    ENDPGM,
+                ]);
+            } else {
+                code.extend([
+                    cmp[0],
+                    cmp[1],
+                    0xD501_0003,
+                    0x01A9_E480, // v_cndmask_b32 v3, 0, 1.0, vcc
+                    0xF800_180F,
+                    0x0303_0303, // exp mrt0 v3, v3, v3, v3 done vm
+                    ENDPGM,
+                ]);
+            }
+            let c = container(HwStage::Ps, &words(&code), &meta_with(&[])).unwrap();
+            super::super::translate_with(&c, options)
+        };
+        // Full-mask 16-bit DPP compares (`v_cmp_gt_f16`, `v_cmp_lt_i16`, `v_cmp_class_f16`,
+        // `v_cmpx_eq_u16`) lower through `Lower::half_src`.
+        run([0x7D98_04FA, 0xFF4C_4E02], false).expect("v_cmp_gt_f16 dpp");
+        run([0x7D12_04FA, 0xFF08_1102], false).expect("v_cmp_lt_i16 row_shr:1 bound_ctrl:1");
+        run([0x7D1E_06FA, 0xFF0C_1B02], false).expect("v_cmp_class_f16 dpp");
+        run([0x7D74_04FA, 0xFF0C_B102], true).expect("v_cmpx_eq_u16 dpp");
+
+        // 64-bit compare with DPP and partial `row_mask`/`bank_mask` compares stay refused.
+        let err64 = run([0x7DC4_04FA, 0xFF0C_B102], false).unwrap_err();
+        assert!(err64.to_string().contains("a 64-bit compare with DPP"), "{err64}");
+        let err_mask = run([0x7D98_04FA, 0x530C_4E02], false).unwrap_err();
+        assert!(
+            err_mask.to_string().contains("a compare with DPP row masks or bounds"),
+            "{err_mask}"
+        );
     }
 
     /// The title's G-buffer mesh programs test a uniform value as a lane mask: in the lanes of
@@ -1395,5 +1959,84 @@ mod tests {
             let e = mesh(&program(exec, [0xD406_006A, 0x0001_0100])).unwrap_err(); // src0 v0
             assert!(e.to_string().contains("lane mask"), "{e}");
         }
+    }
+
+    /// The NGG vertex programs ahead of the G-buffer test EXEC without such a mask: the compare
+    /// ANDed with an `s_cselect` of -1 and 0 by SCC, then `s_andn2_b64 sN, exec, mask`, its SCC
+    /// kept and branched on (was refused: "a lane mask read as data"). On EXEC the mask is a
+    /// function of uniform atoms, so SCC (some lane of EXEC outside it) is its complement.
+    #[test]
+    fn a_mesh_program_keeps_the_scc_of_exec_without_a_uniform_lane_mask() {
+        let program = |cmp: [u32; 2]| {
+            [
+                0xBEFE_0481, // s_mov_b64 exec, 1
+                0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0x7DA8_0008, // v_cmpx_gt_u32 s8, v0
+                0xBF88_000A, // s_cbranch_execz 10
+                cmp[0], cmp[1], // v_cmp_ge_f32 vcc, <src0>, 0
+                0xBF0D_8008, // s_bitcmp1_b32 s8, 0
+                0x8598_80C1, // s_cselect_b64 s[24:25], -1, 0
+                0x8798_186A, // s_and_b64 s[24:25], vcc, s[24:25]
+                0x8A96_187E, // s_andn2_b64 s[22:23], exec, s[24:25]
+                0xBE94_03FD, // s_mov_b32 s20, src_scc
+                0xBF01_8014, // s_cmp_lg_i32 s20, 0
+                0xBF84_0001, // s_cbranch_scc0 1
+                0x7E00_02F2, // v_mov_b32 v0, 1.0
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+                0xF800_0941, 0x0000_0001, // exp prim v1 done
+                ENDPGM,
+            ]
+        };
+        mesh(&program([0xD406_006A, 0x0001_0008])).unwrap(); // src0 s8: uniform
+        let e = mesh(&program([0xD406_006A, 0x0001_0100])).unwrap_err(); // src0 v0
+        assert!(e.to_string().contains("lane mask"), "{e}");
+    }
+
+    /// The NGG vertex programs ahead of the G-buffer spill SGPRs to VGPR lanes on two paths
+    /// into a join and read the lane back after it (was refused: "a cross-lane operation in a
+    /// mesh shader"): the read is a phi of the SGPRs written.
+    #[test]
+    fn a_mesh_program_reads_back_an_sgpr_spilled_on_two_paths() {
+        mesh(&[
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE94_03F2, // s_mov_b32 s20, 1.0
+            0xBE95_0380, // s_mov_b32 s21, 0
+            0xBF0D_9F08, // s_bitcmp1_b32 s8, 31
+            0xBF85_0003, // s_cbranch_scc1 3
+            0xD761_000E, 0x0001_0614, // v_writelane_b32 v14, s20, 3
+            0xBF82_0002, // s_branch 2
+            0xD761_000E, 0x0001_0615, // v_writelane_b32 v14, s21, 3
+            0xD760_0016, 0x0001_070E, // v_readlane_b32 s22, v14, 3
+            0x7E00_0216, // v_mov_b32 v0, s22
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ])
+        .unwrap();
+    }
+
+    /// They also swap a mask and data between two SGPRs by three XORs (was refused: "a lane
+    /// mask read as data"): the last XOR gives back the data.
+    #[test]
+    fn a_mesh_program_swaps_a_mask_and_data_by_three_xors() {
+        mesh(&[
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xBE96_0308, // s_mov_b32 s22, s8
+            0xBE98_047E, // s_mov_b64 s[24:25], exec
+            0x8918_1618, // s_xor_b32 s24, s24, s22
+            0x8916_1618, // s_xor_b32 s22, s24, s22
+            0x8918_1618, // s_xor_b32 s24, s24, s22
+            0x7E00_0218, // v_mov_b32 v0, s24
+            0xF800_08CF, 0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ])
+        .unwrap();
     }
 }

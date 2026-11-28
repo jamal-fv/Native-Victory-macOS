@@ -138,7 +138,8 @@
 //!   page with no copy an access reached, or for an address whose 256 MiB
 //!   region has no block, bit `level-1 index` (block 0's bits). Reads there
 //!   give 0, writes are dropped. In such a program (and one with root
-//!   parameters past its user SGPRs) root SRVs and UAVs are title memory
+//!   parameters past its user SGPRs, and a vertex or pixel program with
+//!   [`Options::zero_copy_memory`]) root SRVs and UAVs are title memory
 //!   too: no root views; the shader reads their addresses as user data
 //!   (root type [`RootType::Descriptor`] in [`HostShader::user_data`],
 //!   dword 0 the address's low dword, 1 the high), and the host must have
@@ -155,7 +156,8 @@
 //!   0), a texture view's width and height - 1 (dword 1 bits 30-31, dword 2
 //!   bits 0-13 and 14-29), first and last level (dword 3 bits 12-15, 16-19)
 //!   and type (bits 28-31) with an identity swizzle; zeros for anything
-//!   else.
+//!   else. A program that can see a bit of a field the table gives as 0
+//!   is refused (`Lower::seen_bits`).
 //! * **Write marks** ([`HostShader::view_marks`], with
 //!   [`Options::view_marks`]; added 2026-11-25): every store or atomic
 //!   through an unordered buffer view from the heap (tables, the heap
@@ -214,6 +216,8 @@ mod bitcode;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 mod container;
+#[cfg(test)]
+mod container_tests;
 pub mod graphics;
 #[cfg(all(test, windows))]
 mod diff_tests;
@@ -221,9 +225,14 @@ mod diff_tests;
 mod flow_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+mod lockstep;
+#[cfg(test)]
+mod lockstep_tests;
 mod lower;
 mod rect;
 pub use rect::{rectangle_gs, right_angle};
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod gfx_refusal_tests;
 #[cfg(test)]
@@ -258,7 +267,7 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
     ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
+    VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
     VIEW_WRITES_BYTES,
 };
 
@@ -284,6 +293,37 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+/// The environment switches the translator reads while it translates, besides
+/// [`loop_limit`]'s: each one changes what a translation is, so a cache of
+/// translations must key on them too (`victory-gpu`'s does). Without that, a
+/// warm cache serves translations made without the switch, so a debug switch
+/// does nothing, and a translation made with one is served to later runs
+/// without it.
+pub const TRANSLATION_SWITCHES: &[&str] = &[
+    "VICTORY_DEBUG_PS",
+    "VICTORY_DEBUG_PS_RED",
+    "VICTORY_DEBUG_VS_PARAM",
+    "VICTORY_DEBUG_VS_POS",
+    "VICTORY_DEBUG_VS_TRI",
+    "VICTORY_NO_LOCKSTEP",
+];
+
+/// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
+/// list's order; empty when none is. Read once per process.
+pub fn translation_switches() -> &'static str {
+    static SET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SET.get_or_init(|| switches_from(|name| std::env::var_os(name)))
+}
+
+/// [`translation_switches`] from `get` instead of the environment. Pure, for
+/// testing.
+fn switches_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> String {
+    TRANSLATION_SWITCHES
+        .iter()
+        .filter_map(|name| get(name).map(|v| format!("{name}={}\n", v.to_string_lossy())))
+        .collect()
 }
 
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -435,8 +475,10 @@ pub struct Options {
     pub zero_copy_memory: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a
-    /// rectangle) and the vertex id 0 to 3 picks a corner, the fourth being the sum of two corners
-    /// less the right-angle one, found from the first two-channel float fetch (the position).
+    /// rectangle), or when the program reads `SV_VertexID` directly its body runs for console
+    /// vertex ids `3 * instance + 0..2`, and the strip vertex id 0 to 3 picks a corner, the fourth
+    /// being the sum of two corners less the right-angle one (`SV_Position.xy` or the first
+    /// two-channel float fetch).
     pub rect_list: bool,
     /// A guessed graphics vertex shader that must also write these parameters (bit n: `TEXCOORD`
     /// n, undefined values) because its pixel shader reads them.
@@ -451,6 +493,10 @@ pub struct Options {
     /// it stores nothing and a count of EXEC leaves it out.
     /// Guess: that is what the console's lanes past the count do (`docs/native-host.md`).
     pub thread_counts: bool,
+    /// A pixel program's colour targets of integer formats (bit n: `SV_Target` n): their outputs
+    /// are declared uint and store the exported dwords' bits as they are. D3D12 wants a target's
+    /// output type to match its format, and the console exports integer bits in float registers.
+    pub integer_targets: u8,
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -480,11 +526,12 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
         })?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
-    if options.thread_counts && native.stage == HwStage::Cs {
-        p.thread_counts = true;
-        st = structure::structure(&p);
-    }
+    let (p, st) = crate::range::build_with_thread_counts(
+        &native.patched_code(),
+        native.wave64,
+        native.vgprs,
+        options.thread_counts && native.stage == HwStage::Cs,
+    )?;
     let guessed = graphics::is_guessed(&c);
     let computed_buffers =
         (guessed || native.stage == HwStage::Cs) && options.zero_copy_memory;
@@ -508,8 +555,27 @@ pub fn emit(
     emit_with(c, native, p, st, io, res, Options::default())
 }
 
-/// [`emit`] made as `options` say.
+/// [`emit`] made as `options` say. A refused compute program of one console wave on a 32-lane
+/// host is tried again in lockstep (`lockstep.rs`); its refusal is then lockstep's.
 pub fn emit_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+) -> Result<HostShader, ShaderError> {
+    match emit_fast(c, native, p, st, io, res, options) {
+        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
+            lockstep::retry(c, native, p, io, res, options)
+        }
+        r => r,
+    }
+}
+
+/// [`emit_with`] without the lockstep fallback.
+fn emit_fast(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -527,10 +593,18 @@ pub fn emit_with(
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
+    if pixel {
+        for e in outputs.iter_mut().filter(|e| {
+            e.kind == 16 && e.comp == 9 && e.index < 8 && options.integer_targets >> e.index & 1 != 0
+        }) {
+            e.comp = 5;
+        }
+    }
     if !pixel && options.extra_params != 0 {
         let mut row = outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
         for n in (0..32u32).filter(|n| options.extra_params >> n & 1 != 0) {
-            if outputs.iter().any(|e| e.kind == 0 && e.index == n) {
+            // By name: a `HALF` element (`graphics::HALF`) of another parameter may have index n.
+            if outputs.iter().any(|e| e.kind == 0 && e.index == n && e.name == "TEXCOORD") {
                 continue;
             }
             outputs.push(container::SigElement {
@@ -626,7 +700,7 @@ pub fn emit_with(
             let Some(q) = ir::keep_lanes_to_end(p) else {
                 return Err(e);
             };
-            return emit_with(c, native, &q, &structure::structure(&q)?, io, res, options);
+            return emit_fast(c, native, &q, &structure::structure(&q)?, io, res, options);
         }
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
@@ -779,11 +853,185 @@ mod tests {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
     }
+
+    #[test]
+    fn the_translation_switches_list_only_those_set() {
+        use super::switches_from;
+        assert_eq!(switches_from(|_| None), "");
+        let set = |name: &str| match name {
+            "VICTORY_DEBUG_PS_RED" => Some("1".into()),
+            "VICTORY_NO_LOCKSTEP" => Some("".into()),
+            "VICTORY_DEBUG_ELSEWHERE" => Some("1".into()),
+            _ => None,
+        };
+        assert_eq!(
+            switches_from(set),
+            "VICTORY_DEBUG_PS_RED=1\nVICTORY_NO_LOCKSTEP=\n"
+        );
+    }
+
+    /// Every switch the translator reads from the environment is a translation
+    /// switch (part of the cache key), or one of those that are keyed another
+    /// way or change no translation. A new environment read of a `VICTORY_`
+    /// switch in `emit` fails here until it is put in one of the two lists.
+    #[test]
+    fn every_environment_switch_the_translator_reads_is_keyed() {
+        // Keyed by `loop_limit`; a D3D12 device choice; paths of tools and
+        // test programs.
+        const NOT_TRANSLATION: &[&str] = &[
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_WARP",
+            "VICTORY_PC_DXC",
+            "VICTORY_DXIL",
+        ];
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && !path.to_string_lossy().ends_with("_tests.rs")
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        files(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit"),
+            &mut paths,
+        );
+        let mut read = Vec::new();
+        for path in &paths {
+            for line in std::fs::read_to_string(path).unwrap().lines() {
+                let Some(at) = line.find("env::var") else {
+                    continue;
+                };
+                let rest = &line[at..];
+                if let Some(start) = rest.find("\"VICTORY_") {
+                    let name = &rest[start + 1..];
+                    read.push(name[..name.find('"').unwrap()].to_string());
+                }
+            }
+        }
+        assert!(
+            read.iter().any(|n| n == "VICTORY_DEBUG_PS_RED"),
+            "the scan finds the reads: {read:?}"
+        );
+        for name in &read {
+            assert!(
+                TRANSLATION_SWITCHES.contains(&name.as_str())
+                    || NOT_TRANSLATION.contains(&name.as_str()),
+                "{name} is read while translating but is in neither list"
+            );
+        }
+    }
     use super::container::SigElement;
     #[cfg(windows)]
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
+
+    // The original compute path built relative-move ranges with full entry EXEC,
+    // then structured the resulting program again for a thread-count dispatch.
+    fn translate_compute_before(
+        container: &[u8],
+        options: Options,
+    ) -> Result<HostShader, ShaderError> {
+        let c = Container::parse(container)?;
+        let native = crate::native_programs(c.part(FourCC::ACCC).unwrap().data)?.remove(0);
+        let (mut p, mut st) =
+            crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+        if options.thread_counts {
+            p.thread_counts = true;
+            st = structure::structure(&p);
+        }
+        let res =
+            resource::track_graphics(&p, &native.layout, native.stage, st.as_ref().ok(), false)?;
+        let io = io::raise_graphics(&p, &native, false)?;
+        emit_with(&c, &native, &p, &st?, &io, &res, options)
+    }
+
+    fn branching_compute(wave32: bool, tail: &[u32]) -> Vec<u8> {
+        use crate::native::tests::{fspx, fspx_resource};
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBF06_8002, // s_cmp_eq_u32 s2, 0 (root constant)
+            0xBF85_0002, // s_cbranch_scc1 to second add
+            0x4A00_0081, // v_add_nc_u32 v0, 1, v0
+            0xBF82_0001, // s_branch join
+            0x4A00_0082, // v_add_nc_u32 v0, 2, v0
+        ];
+        words.extend_from_slice(tail);
+        words.extend([
+            0xE070_0000,
+            0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let records = [
+            fspx_resource(2, 0, 0, 0, 2, 0),
+            fspx_resource(3, 3, 0, 0, 4, 1),
+        ];
+        let part = fspx(&code, 5 << 1, [64, 1, 1], wave32, &records);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    }
+
+    #[test]
+    fn thread_count_translation_matches_the_original_compute_path() {
+        let relative = [
+            0x7E02_0282, // v_mov_b32 v1, 2
+            0x3604_0081, // v_and_b32 v2, 1, v0
+            0x7E02_0502, // v_readfirstlane_b32 s1, v2
+            0xBEFC_0301, // s_mov_b32 m0, s1
+            0x7E00_8700, // v_movrels_b32 v0, v0 (index 0 or 1)
+        ];
+        for wave32 in [true, false] {
+            for tail in [&[][..], &relative[..]] {
+                let c = branching_compute(wave32, tail);
+                for thread_counts in [false, true] {
+                    let options = Options {
+                        thread_counts,
+                        ..Options::default()
+                    };
+                    let expected = translate_compute_before(&c, options).unwrap();
+                    let actual = translate_with(&c, options).unwrap();
+                    assert_eq!(actual, expected); // DXIL and all host binding metadata
+                    assert_eq!(
+                        actual.user_data.iter().any(|u| u.slot == DISPATCH_THREADS),
+                        thread_counts
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn thread_count_translation_preserves_compute_refusals() {
+        for wave32 in [true, false] {
+            let c = branching_compute(wave32, &[0x7E00_0208]); // v_mov_b32 v0, s8 (UAV address)
+            for thread_counts in [false, true] {
+                let options = Options {
+                    thread_counts,
+                    ..Options::default()
+                };
+                let expected = translate_compute_before(&c, options).unwrap_err();
+                assert!(
+                    matches!(
+                        expected,
+                        ShaderError::Unsupported {
+                            what: "a descriptor's address or format read as data: a buffer's base address (dword 0)",
+                            ..
+                        }
+                    ),
+                    "{expected}"
+                );
+                assert_eq!(translate_with(&c, options).unwrap_err(), expected);
+            }
+        }
+    }
 
     #[test]
     fn indexed_move_initializes_an_input_before_its_first_use() {
@@ -927,8 +1175,12 @@ mod tests {
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
             let io = io::raise(&p, &native).unwrap();
             let shader = emit(&c, &native, &p, &st, &io, &res);
+            // A raw barycentric read (the input not initialized first) is declared as
+            // `SV_Barycentrics`: the program then reads the input, not the value moved in.
+            let raw = |s: &super::HostShader| s.dxil.windows(15).any(|w| w == b"SV_Barycentrics");
             if matches!(case, Complete | NonzeroBase) {
                 let shader = shader.unwrap();
+                assert!(!raw(&shader), "{case:?}: reads the raw barycentric");
                 assert!(
                     Container::parse(&shader.dxil)
                         .unwrap()
@@ -946,14 +1198,15 @@ mod tests {
             } else {
                 eprintln!("synthetic {case:?} {:?}", shader.as_ref().err());
                 assert!(
-                    matches!(
-                        shader,
-                        Err(ShaderError::Unsupported {
-                            what: "barycentrics read directly",
-                            ..
-                        })
-                    ),
-                    "{case:?}"
+                    match &shader {
+                        Ok(s) => raw(s),
+                        Err(e) => matches!(
+                            e,
+                            ShaderError::Unsupported { what: "barycentrics read directly", .. }
+                        ),
+                    },
+                    "{case:?}: {:?}",
+                    shader.as_ref().err()
                 );
             }
         }

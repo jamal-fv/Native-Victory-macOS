@@ -175,13 +175,14 @@ fn offset_samples_at_a_level_read_the_offset_first() {
     // image_sample_lz_o v[10:13], v[1:3], s[8:15], s[16:19] dmask:0xf dim:2D
     let (name, args) = call(CS, [0xF0DC_0F08, 0x0082_0A01]);
     assert_eq!(name, "dx.op.sampleLevel.f32");
-    // Coordinates (v2, v3), offsets (-3, 5), level 0.
-    assert_eq!(args, [TWO, QUARTER, U, U, i(-3), i(5), U, k(0)]);
+    // Coordinates (v2, v3), offsets (-3, 5), level 0 raised to the view's
+    // minimum LOD clamp (from the view-stride table: not a constant).
+    assert_eq!(args, [TWO, QUARTER, U, U, i(-3), i(5), U, U]);
 
     // image_sample_l_o v[10:13], v[1:4]: the level (v4) after the coordinates.
     let (name, args) = call(CS, [0xF0D0_0F08, 0x0082_0A01]);
     assert_eq!(name, "dx.op.sampleLevel.f32");
-    assert_eq!(args, [TWO, QUARTER, U, U, i(-3), i(5), U, THREE_QUARTERS]);
+    assert_eq!(args, [TWO, QUARTER, U, U, i(-3), i(5), U, U]);
 }
 
 #[test]
@@ -238,6 +239,32 @@ fn offset_samples_with_gradients_read_them_before_the_coordinates() {
 }
 
 #[test]
+fn gradients_stay_32_bit_with_16_bit_coordinates() {
+    // image_sample_d v[10:13], v[2:6], s[8:15], s[16:19] dmask:0xf dim:2D a16: a16 packs the
+    // coordinates (v6), not the gradients: dx/dh v2, dy/dh v3, dx/dv v4, dy/dv v5, as LLVM sizes
+    // the address (#320). They used to be read as f16 halves of v2 and v3.
+    let (name, args) = call(CS, [0xF088_0F08, 0x4082_0A02]);
+    assert_eq!(name, "dx.op.sampleGrad.f32");
+    assert_eq!(args[7..13], [TWO, QUARTER, U, THREE_QUARTERS, HALF, U]);
+
+    // image_sample_d v[10:13], v[2:4], ... dim:1D a16: dx/dh v2, dx/dv v3, then the coordinate
+    // in v4's low half (was refused as "16-bit gradients of a 1D or 3D image").
+    let (name, args) = call(CS, [0xF088_0F00, 0x4082_0A02]);
+    assert_eq!(name, "dx.op.sampleGrad.f32");
+    assert_eq!(args[7..13], [TWO, U, U, QUARTER, U, U]);
+
+    // Arrays: `dim` 4 (1D array) is `kind` 6 with two coordinates and `dim` 5 (2D array) `kind`
+    // 7 with three; the slice is no spatial coordinate, so there are 2 and 4 gradients, as
+    // `image_addr_dwords` sizes them (one and two a direction): v[2:4] and v[2:7] with a16.
+    let (name, args) = call(CS, [0xF088_0F20, 0x4082_0A02]);
+    assert_eq!(name, "dx.op.sampleGrad.f32");
+    assert_eq!(args[7..13], [TWO, U, U, QUARTER, U, U]);
+    let (name, args) = call(CS, [0xF088_0F28, 0x4082_0A02]);
+    assert_eq!(name, "dx.op.sampleGrad.f32");
+    assert_eq!(args[7..13], [TWO, QUARTER, U, THREE_QUARTERS, HALF, U]);
+}
+
+#[test]
 fn comparison_gathers_at_level_0_compare_red() {
     // image_gather4_c_lz v[10:13], v[2:4], s[8:15], s[16:19] dmask:0x1 dim:2D
     let (name, args) = call(CS, [0xF13C_0108, 0x0082_0A02]);
@@ -251,6 +278,37 @@ fn comparison_gathers_at_level_0_compare_red() {
     assert_eq!(name, "dx.op.textureGatherCmp.f32");
     assert_eq!(args[..4], [QUARTER, THREE_QUARTERS, U, U]);
     assert_eq!(args[6..], [k(0), TWO]);
+}
+
+/// The culling shaders' sampler (black border, levels 0-12, linear filters) as an immediate in
+/// s[16:19], over the one the prefix loads: a gather at a level takes only an immediate one.
+const IMMEDIATE_SAMPLER: [u32; 6] = [
+    0xB010_01B6, // s_movk_i32 s16, 0x1b6
+    0xBE91_03FF,
+    0x00C0_0000, // s_mov_b32 s17, 0xc00000
+    0xBE92_03FF,
+    0x1850_0000, // s_mov_b32 s18, 0x18500000
+    0xBE93_0380, // s_mov_b32 s19, 0
+];
+
+#[test]
+fn gathers_at_a_level_whole_in_the_lanes_that_gather_translate() {
+    // image_gather4_l v[10:13], v[3:5], s[8:15], s[16:19] dmask:0x1 dim:2D: the level is v5,
+    // 0.5 from the prefix, made 2.0 by a write only lanes below 16 run, and only they gather
+    // (the G-buffer culling shaders' `v_cmpx` before their level, #182).
+    let gather = [0xF110_0108, 0x0082_0A03];
+    let mut before = IMMEDIATE_SAMPLER.to_vec();
+    before.extend([
+        0x7DA8_0090, // v_cmpx_gt_u32 exec_lo, 16, v0
+        0x7E0A_02F4, // v_mov_b32 v5, 2.0
+    ]);
+    if let Err(e) = lower(CS, &before, gather) {
+        panic!("a level whole in every lane that gathers was refused: {e}");
+    }
+    // Every lane gathers: those from 16 up at 0.5, so which level is not known.
+    before.push(0xBEFE_03C1); // s_mov_b32 exec_lo, -1
+    let refused = refusal(CS, &before, gather);
+    assert!(refused.contains("a gather at a level that may not be whole"), "{refused}");
 }
 
 #[test]

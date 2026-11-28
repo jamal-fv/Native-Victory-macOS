@@ -298,3 +298,121 @@ impl NativeImage {
         unsafe { mem::release(self.base as *mut u8, self.len) }.ok();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_pe(size_of_image: u32, reloc_rva: u32, reloc_size: u32, reloc_body: &[u8]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x400];
+        let put16 = |d: &mut [u8], at: usize, v: u16| d[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |d: &mut [u8], at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |d: &mut [u8], at: usize, v: u64| d[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        pe[0..2].copy_from_slice(b"MZ");
+        put32(&mut pe, 0x3C, 0x40);
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        put16(&mut pe, 0x44, victory_pe::MACHINE_AMD64);
+        put16(&mut pe, 0x46, 1);
+        put16(&mut pe, 0x54, 240);
+        put16(&mut pe, 0x56, 0x2022);
+        let opt = 0x58;
+        put16(&mut pe, opt, 0x20B);
+        put64(&mut pe, opt + 24, 0x1_8000_0000);
+        put32(&mut pe, opt + 32, 0x1000);
+        put32(&mut pe, opt + 36, 0x200);
+        put32(&mut pe, opt + 56, size_of_image);
+        put32(&mut pe, opt + 60, 0x200);
+        put32(&mut pe, opt + 108, 16);
+        put32(&mut pe, opt + 112 + dir::BASERELOC * 8, reloc_rva);
+        put32(&mut pe, opt + 112 + dir::BASERELOC * 8 + 4, reloc_size);
+        let sec = opt + 240;
+        pe[sec..sec + 6].copy_from_slice(b".reloc");
+        put32(&mut pe, sec + 8, 0x200);
+        put32(&mut pe, sec + 12, 0x1000);
+        put32(&mut pe, sec + 16, 0x200);
+        put32(&mut pe, sec + 20, 0x200);
+        put32(&mut pe, sec + 36, SCN_MEM_READ);
+        pe[0x200..0x200 + reloc_body.len()].copy_from_slice(reloc_body);
+        pe
+    }
+
+    #[test]
+    fn malformed_relocations_return_error_and_release_mapping() {
+        let len = 0x2000usize.next_multiple_of(mem::page_size());
+        // Pick a free address so we can check whether a failed map leaked it.
+        // Far above where the system places allocations made anywhere: a range
+        // freed there stays free while the other tests allocate, so step 3
+        // fails only if one of the failed maps below kept it (a range found
+        // with `alloc(None)` is the next one handed out, and other threads
+        // took it about 1 run in 3).
+        let forced = (0..64)
+            .map(|i| 0x5000_0000_0000 + i * 0x1_0000_0000)
+            .find(|&at| {
+                // SAFETY: a fresh allocation at a fixed address; it fails
+                // rather than replacing anything.
+                match unsafe { mem::alloc(Some(at), len, Protect::READ_WRITE) } {
+                    // SAFETY: just allocated.
+                    Ok(p) => unsafe { mem::release(p, len) }.is_ok(),
+                    Err(_) => false,
+                }
+            })
+            .expect("a free range far above the allocations");
+
+        // 1. Relocation block whose size runs past its directory.
+        let mut bad_block = Vec::new();
+        bad_block.extend_from_slice(&0x1000u32.to_le_bytes());
+        bad_block.extend_from_slice(&0x400u32.to_le_bytes());
+        let pe = synthetic_pe(0x2000, 0x1000, 16, &bad_block);
+        assert!(NativeImage::map(&pe, Some(forced)).is_err());
+
+        // 2. Relocation target pointing past the end of the image.
+        let mut bad_target = Vec::new();
+        bad_target.extend_from_slice(&0x20000u32.to_le_bytes());
+        bad_target.extend_from_slice(&10u32.to_le_bytes());
+        bad_target.extend_from_slice(&((REL_DIR64 << 12) | 0x10).to_le_bytes());
+        let pe = synthetic_pe(0x2000, 0x1000, 10, &bad_target);
+        assert!(NativeImage::map(&pe, Some(forced)).is_err());
+
+        // 3. The forced range must still be free (not leaked by either failure).
+        let mut valid_reloc = Vec::new();
+        valid_reloc.extend_from_slice(&0x1000u32.to_le_bytes());
+        valid_reloc.extend_from_slice(&8u32.to_le_bytes());
+        let pe = synthetic_pe(0x2000, 0x1000, 8, &valid_reloc);
+        let ok = NativeImage::map(&pe, Some(forced)).expect("failed maps must release their range");
+        assert_eq!(ok.base(), forced);
+        // SAFETY: no title code ran.
+        unsafe { ok.unmap() };
+
+        // 4. Zero SizeOfImage is rejected before allocation/finalize.
+        let zero = synthetic_pe(0, 0, 0, &[]);
+        assert!(NativeImage::map(&zero, None).is_err());
+    }
+
+    #[test]
+    fn tls_rejects_inverted_bounds_without_panicking() {
+        let mut body = vec![0u8; 40];
+        // start > end in IMAGE_TLS_DIRECTORY64.
+        body[0..8].copy_from_slice(&0x1_8000_2000u64.to_le_bytes());
+        body[8..16].copy_from_slice(&0x1_8000_1000u64.to_le_bytes());
+        body[16..24].copy_from_slice(&0x1_8000_1040u64.to_le_bytes());
+        let mut pe = synthetic_pe(0x2000, 0, 0, &body);
+        let opt = 0x58;
+        // Data directory 9 (TLS): RVA 0x1000, size 40.
+        pe[opt + 112 + 9 * 8..opt + 112 + 9 * 8 + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[opt + 112 + 9 * 8 + 4..opt + 112 + 9 * 8 + 8].copy_from_slice(&40u32.to_le_bytes());
+        // Add a valid empty reloc block so map can place the image anywhere.
+        let mut reloc = [0u8; 8];
+        reloc[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
+        reloc[4..8].copy_from_slice(&8u32.to_le_bytes());
+        pe[0x200 + 64..0x200 + 72].copy_from_slice(&reloc);
+        pe[opt + 112 + dir::BASERELOC * 8..opt + 112 + dir::BASERELOC * 8 + 4]
+            .copy_from_slice(&0x1040u32.to_le_bytes());
+        pe[opt + 112 + dir::BASERELOC * 8 + 4..opt + 112 + dir::BASERELOC * 8 + 8]
+            .copy_from_slice(&8u32.to_le_bytes());
+
+        let image = NativeImage::map(&pe, None).unwrap();
+        assert!(image.tls().is_none());
+        // SAFETY: no title code ran.
+        unsafe { image.unmap() };
+    }
+}

@@ -51,6 +51,45 @@ pub struct RootLayout {
     pub static_samplers: Vec<[u32; 10]>,
 }
 
+/// Stage bit in [`HeapAccess::all_stages`] for compute, vertex, or mesh shaders.
+pub const STAGE_FIRST: u8 = 1;
+/// Stage bit in [`HeapAccess::all_stages`] for fragment shaders.
+pub const STAGE_FRAGMENT: u8 = 2;
+
+/// A contiguous `[start, end)` range of entries in `Heaps::resource` that a translated shader stage
+/// may dereference (`writes`: through an unordered-access view; `fragment`: fragment stage on a
+/// render pass, ignored on compute).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapRange {
+    pub start: usize,
+    pub end: usize,
+    pub writes: bool,
+    pub fragment: bool,
+}
+
+/// Which entries of `Heaps::resource` a draw or dispatch may reach when residency sets are off.
+#[derive(Clone, Copy, Debug)]
+pub struct HeapAccess<'a> {
+    /// Stage mask (`STAGE_FIRST`, `STAGE_FRAGMENT`) of stages that index `Heaps::resource` without
+    /// a static bound (bindless `ResourceDescriptorHeap`, dynamic table offset, or untranslated
+    /// DXIL); `0` when every stage is bounded by `ranges`.
+    pub all_stages: u8,
+    /// Whether any stage in `all_stages` may write through an unbounded unordered-access view.
+    pub all_writes: bool,
+    /// Statically bounded entry ranges accessed by the command's stages.
+    pub ranges: &'a [HeapRange],
+}
+
+impl Default for HeapAccess<'_> {
+    fn default() -> Self {
+        HeapAccess {
+            all_stages: STAGE_FIRST | STAGE_FRAGMENT,
+            all_writes: true,
+            ranges: &[],
+        }
+    }
+}
+
 /// One `Dispatch` call: the pipeline, its root arguments, the memory it touches (for residency),
 /// and the group counts and sizes.
 pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
@@ -60,10 +99,12 @@ pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
     /// resident by the heaps themselves).
     pub resources: Vec<&'a B::Buffer>,
     pub heaps: Heaps<'a, B>,
+    pub heap_access: HeapAccess<'a>,
     pub groups: [usize; 3],
     pub threads_per_group: [usize; 3],
     /// `ExecuteIndirect`: the group counts are read on the GPU from this title address (three
-    /// words) instead of `groups`.
+    /// words) instead of `groups`. A record that asks for more than 2^22 groups in all
+    /// dispatches nothing.
     pub indirect: Option<(&'a B::Buffer, *const u8)>,
     /// `ExecuteIndirect` with a count buffer: the count's title address and this record's index.
     /// The record runs only if the index is below the count, which the GPU reads when it runs.
@@ -108,6 +149,11 @@ pub trait ComputeBackend {
     fn create_fence(&self, initial: u64) -> Result<Self::Fence, String>;
     /// Wrap `ptr..ptr+len` (page-aligned) without copying; it stays mapped while the buffer lives.
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String>;
+    /// The bytes of GPU memory the device holds for this process now, where the backend knows
+    /// (Metal's `currentAllocatedSize`), for memory measurements.
+    fn allocated_bytes(&self) -> u64 {
+        0
+    }
     /// A zeroed buffer of the host's own (`len` bytes) and where the CPU writes it. It lives
     /// while the caller or work submitted with it holds it: memory the GPU reads after the
     /// caller let go (a page table that was replaced) must not be the caller's to free.
@@ -130,6 +176,20 @@ pub trait ComputeBackend {
         dxil: &[u8],
         layout: &RootLayout,
     ) -> Result<Self::Pipeline, String>;
+    /// As the two above, waiting at most `wait` for the pipeline: `None` while it is still being
+    /// made, and the same call later picks it up. The default makes it at once, however long.
+    fn create_compute_pipeline_within(
+        &self,
+        dxil: &[u8],
+        layout: Option<&RootLayout>,
+        _wait: std::time::Duration,
+    ) -> Result<Option<Self::Pipeline>, String> {
+        match layout {
+            Some(l) => self.create_compute_pipeline_with(dxil, l),
+            None => self.create_compute_pipeline(dxil),
+        }
+        .map(Some)
+    }
     /// Names a pipeline for diagnostics (`VICTORY_TRACE_GPU_FAILS`); the default does nothing.
     fn name_pipeline(&self, _p: &Self::Pipeline, _name: &str) {}
     /// Queue the work and return; never waits for the GPU.

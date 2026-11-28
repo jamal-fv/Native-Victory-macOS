@@ -214,8 +214,11 @@ fn reserve_granular(at: Option<usize>, len: usize) -> std::io::Result<*mut u8> {
         // SAFETY: fresh address space; a fixed address fails if taken.
         return unsafe { mem::reserve(at, len) };
     }
+    let Some(padded) = len.checked_add(GRANULARITY) else {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    };
     // SAFETY: fresh address space.
-    let p = unsafe { mem::reserve(None, len + GRANULARITY) }? as usize;
+    let p = unsafe { mem::reserve(None, padded) }? as usize;
     let start = p.next_multiple_of(GRANULARITY);
     // SAFETY: the ends of the reservation just made.
     unsafe {
@@ -223,8 +226,8 @@ fn reserve_granular(at: Option<usize>, len: usize) -> std::io::Result<*mut u8> {
             mem::release(p as *mut u8, start - p)?;
         }
         let end = start + len;
-        if p + len + GRANULARITY > end {
-            mem::release(end as *mut u8, p + len + GRANULARITY - end)?;
+        if p + padded > end {
+            mem::release(end as *mut u8, p + padded - end)?;
         }
     }
     Ok(start as *mut u8)
@@ -242,11 +245,13 @@ pub extern "system" fn VirtualAlloc(
     };
     let _call = enter("VirtualAlloc");
     let page = mem::page_size();
-    let len = size.next_multiple_of(page);
     let at = address as usize;
     // A commit with no address reserves too, as on Windows.
     let result = if kind & MEM_RESERVE != 0 || at == 0 {
-        let len = size.next_multiple_of(GRANULARITY);
+        let Some(len) = size.checked_next_multiple_of(GRANULARITY) else {
+            set_error(ERROR_NOT_ENOUGH_MEMORY);
+            return std::ptr::null_mut();
+        };
         let at = (at != 0).then_some(at & !(GRANULARITY - 1));
         reserve_granular(at, len).and_then(|p| {
             if kind & MEM_COMMIT != 0 {
@@ -259,20 +264,21 @@ pub extern "system" fn VirtualAlloc(
             }
             lock(&REGIONS).insert(p as usize, len);
             region_made(p as usize);
-            // Where the title's own big reservations lie (memory the GPU cannot reach unless
-            // pools back it), for "not in a mapped pool" (the first few).
-            if len >= 1 << 20 {
-                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                    tracing::info!(at = format_args!("{:#x}", p as usize), len = format_args!("{len:#x}"), kind = format_args!("{kind:#x}"), protect = format_args!("{protect:#x}"), "VirtualAlloc: a reservation");
-                }
-            }
             Ok(p)
         })
     } else if kind & MEM_COMMIT != 0 && at != 0 {
         let start = at & !(page - 1);
-        // SAFETY: the title commits inside a reservation of its own.
-        unsafe { mem::commit(start as *mut u8, (at + len) - start, prot) }
+        let Some(end) = at
+            .checked_add(size)
+            .and_then(|e| e.checked_next_multiple_of(page))
+        else {
+            set_error(ERROR_NOT_ENOUGH_MEMORY);
+            return std::ptr::null_mut();
+        };
+        // SAFETY: the title commits inside a reservation of its own; if `XMemVirtualAlloc` made
+        // the reservation without `MEM_COMMIT`, back the touched 64 KiB granules with a pool now.
+        crate::modules::xmem::commit_if_reserved(start, end, prot)
+            .unwrap_or_else(|| unsafe { mem::commit(start as *mut u8, end - start, prot) })
             .map(|()| start as *mut u8)
     } else {
         set_error(ERROR_INVALID_PARAMETER);
@@ -354,13 +360,21 @@ pub extern "system" fn VirtualProtect(
     protect: u32,
     old: *mut u32,
 ) -> i32 {
-    let Some(prot) = protection(protect) else {
+    let (Some(prot), true) = (protection(protect), size > 0) else {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
     let page = mem::page_size();
-    let start = address as usize & !(page - 1);
-    let len = (address as usize + size).next_multiple_of(page) - start;
+    let at = address as usize;
+    let start = at & !(page - 1);
+    let Some(end) = at
+        .checked_add(size)
+        .and_then(|e| e.checked_next_multiple_of(page))
+    else {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let len = end - start;
     // SAFETY: the title protects its own memory.
     match unsafe { mem::protect(start as *mut u8, len, prot) } {
         Ok(previous) => {
@@ -548,6 +562,10 @@ pub extern "system" fn CreateSemaphoreW(
     max: i32,
     _name: *const u16,
 ) -> *mut c_void {
+    if initial < 0 || max <= 0 || initial > max {
+        set_error(ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
     match Semaphore::new(initial as u32, max as u32) {
         Ok(s) => {
             let h = new_handle(Object::Semaphore(Arc::new(s)));
@@ -578,6 +596,10 @@ pub extern "system" fn ReleaseSemaphore(
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    if count <= 0 {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     match s.release(count as u32) {
         Some(before) => {
             sync::signalled();
@@ -629,18 +651,22 @@ impl Waitable {
         self.wait(Some(Duration::ZERO))
     }
 
-    /// Undoes a take (a wait-all that could not take every object). A
-    /// manual-reset event was not changed by it, and setting it again is
-    /// a no-op.
-    fn give_back(&self) {
+    /// Undoes a take (a wait-all that could not take every object), returning
+    /// `true` when an object consumed by `try_take` became available to other
+    /// threads again. A manual-reset event was not consumed by `try_take`, so
+    /// leaving it untouched preserves any concurrent `ResetEvent`.
+    fn give_back(&self) -> bool {
         match self {
-            Waitable::Event(e) => e.set(),
-            Waitable::Semaphore(s) => {
-                s.release(1);
+            Waitable::Event(e) => {
+                if !e.is_manual() {
+                    e.set();
+                    true
+                } else {
+                    false
+                }
             }
-            Waitable::Mutex(m) => {
-                m.release();
-            }
+            Waitable::Semaphore(s) => s.release(1).is_some(),
+            Waitable::Mutex(m) => m.release() == Some(true),
         }
     }
 }
@@ -704,6 +730,15 @@ pub extern "system" fn WaitForMultipleObjects(
     }
     // SAFETY: the title passes `count` handles.
     let handles = unsafe { std::slice::from_raw_parts(handles, count as usize) };
+    if wait_all != 0
+        && handles
+            .iter()
+            .enumerate()
+            .any(|(i, h)| handles[i + 1..].contains(h))
+    {
+        set_error(ERROR_INVALID_PARAMETER);
+        return WAIT_FAILED;
+    }
     let objects: Option<Vec<Waitable>> = handles.iter().map(|&h| Waitable::of(h)).collect();
     let Some(objects) = objects else {
         set_error(ERROR_INVALID_HANDLE);
@@ -1001,6 +1036,8 @@ fn exceptions(name: &str) -> Option<usize> {
     Some(match name {
         "RtlCaptureContext" => raw_export(crate::title::arm64::capture_context),
         "RaiseException" => raw_export(crate::title::arm64::raise_exception),
+        // Lookup-only stub until arm64 has a RaiseException-based DebugBreak like x86_64.
+        "DebugBreak" => crate::fn_addr!(debug_break_stub),
         "RtlLookupFunctionEntry" => crate::fn_addr!(unwinding::rtl_lookup_function_entry),
         "RtlVirtualUnwind" => crate::fn_addr!(unwinding::rtl_virtual_unwind),
         "RtlAddFunctionTable" => crate::fn_addr!(unwinding::rtl_add_function_table),
@@ -1015,6 +1052,9 @@ fn exceptions(name: &str) -> Option<usize> {
         _ => return None,
     })
 }
+
+#[cfg(target_arch = "aarch64")]
+extern "system" fn debug_break_stub() {}
 
 #[cfg(target_arch = "x86_64")]
 fn exceptions(name: &str) -> Option<usize> {
@@ -1239,6 +1279,26 @@ mod memory_tests {
         assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
     }
 
+    #[test]
+    fn virtual_alloc_commit_inside_xmem_reservation_backs_with_pool() {
+        use crate::modules::xmem::{XMemVirtualAlloc, pool_shown_at, pools};
+        let p = XMemVirtualAlloc(std::ptr::null_mut(), 2 * GRANULARITY, MEM_RESERVE, 3, 0x01);
+        assert!(!p.is_null());
+        assert_eq!(pool_shown_at(p as usize), None);
+
+        let second = p.cast::<u8>().wrapping_add(GRANULARITY).cast();
+        assert_eq!(VirtualAlloc(second, GRANULARITY, MEM_COMMIT, 0x04), second);
+        let pool = pool_shown_at(second as usize).expect("VirtualAlloc commit backed with pool");
+        let gpu = pools().iter().find(|info| info.id == pool).expect("live").base as *const u8;
+        // SAFETY: committed read-write; the pool's base mirrors `second`.
+        unsafe {
+            second.cast::<u8>().write(0xA5);
+            assert_eq!(gpu.read(), 0xA5);
+        }
+        assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
+        assert!(!pools().iter().any(|info| info.id == pool));
+    }
+
     /// `VirtualFree(MEM_DECOMMIT)` keeps the bytes of a physical page another address still
     /// shows: `XMemMapPhysicalPages` pages mapped twice, and `XMemVirtualAlloc` memory the GPU's
     /// page mapping (`map_alias`) shows elsewhere too (issue #15).
@@ -1390,5 +1450,113 @@ mod memory_tests {
         unsafe { mem::release(host, 2 * GRANULARITY) }.expect("released");
         assert_eq!(VirtualFree(r, 0, MEM_RELEASE), 1);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn unaligned_commit_stays_within_reservation_and_overflow_does_not_panic() {
+        let base = VirtualAlloc(std::ptr::null_mut(), GRANULARITY, MEM_RESERVE, 0x01);
+        assert!(!base.is_null());
+        // Committing the final 256 bytes of a reservation must not spill past the reservation end.
+        let tail = base.cast::<u8>().wrapping_add(GRANULARITY - 256).cast();
+        let committed = VirtualAlloc(tail, 256, MEM_COMMIT, 0x04);
+        let page = mem::page_size();
+        assert_eq!(committed as usize, (tail as usize) & !(page - 1));
+        // SAFETY: the tail page was committed read-write.
+        unsafe {
+            tail.cast::<u8>().write(0x5A);
+            assert_eq!(tail.cast::<u8>().read(), 0x5A);
+        }
+
+        // Overflowing sizes fail cleanly without panicking; zero-size VirtualProtect fails.
+        assert!(VirtualAlloc(std::ptr::null_mut(), usize::MAX, MEM_RESERVE, 0x04).is_null());
+        assert_eq!(GetLastError(), ERROR_NOT_ENOUGH_MEMORY);
+        let mut old = 0u32;
+        assert_eq!(VirtualProtect(base, 0, 0x02, &mut old), 0);
+        assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+        assert_eq!(VirtualProtect(base, usize::MAX, 0x02, &mut old), 0);
+        assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+
+        assert_eq!(VirtualFree(base, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn semaphore_bounds_and_wait_all_duplicates_are_rejected() {
+        assert!(CreateSemaphoreW(std::ptr::null(), -1, -1, std::ptr::null()).is_null());
+        assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+        assert!(CreateSemaphoreW(std::ptr::null(), 0, -5, std::ptr::null()).is_null());
+        assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+
+        let sem = CreateSemaphoreW(std::ptr::null(), 0, 2, std::ptr::null());
+        assert!(!sem.is_null());
+        let mut prev = -1;
+        assert_eq!(ReleaseSemaphore(sem, 0, &mut prev), 0);
+        assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+        assert_eq!(ReleaseSemaphore(sem, -1, &mut prev), 0);
+        assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+        assert_eq!(ReleaseSemaphore(sem, 1, &mut prev), 1);
+        assert_eq!(prev, 0);
+        assert_eq!(CloseHandle(sem), 1);
+
+        let ev = CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
+        assert!(!ev.is_null());
+        let dup = [ev, ev];
+        assert_eq!(WaitForMultipleObjects(2, dup.as_ptr(), 1, 0), WAIT_FAILED);
+        assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+        assert_eq!(WaitForMultipleObjects(2, dup.as_ptr(), 0, 0), WAIT_OBJECT_0);
+        assert_eq!(CloseHandle(ev), 1);
+    }
+
+    #[test]
+    fn wait_all_rollback_wakes_wait_any_and_preserves_manual_reset() {
+        // Manual-reset events are not consumed by `try_take`: rolling back a failed wait-all must
+        // not re-set one that another thread concurrently `ResetEvent`ed.
+        let manual = CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
+        let w = Waitable::of(manual).unwrap();
+        assert!(w.try_take());
+        assert_eq!(ResetEvent(manual), 1);
+        assert!(!w.give_back());
+        assert_eq!(WaitForSingleObject(manual, 0), WAIT_TIMEOUT);
+        assert_eq!(CloseHandle(manual), 1);
+
+        // When a `wait_all = 1` attempt consumes and rolls back an auto-reset event while a
+        // concurrent `wait_all = 0` waiter is parked on `EPOCH`, the rollback must wake the
+        // `wait_all = 0` waiter without making `wait_all = 1` busy-spin.
+        let auto_ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+        let other_ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+        let never_ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+        let (auto_raw, other_raw) = (auto_ev as usize, other_ev as usize);
+
+        let before = sync::multi_waiters();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let pair = [auto_raw as *mut c_void, other_raw as *mut c_void];
+            let got = WaitForMultipleObjects(2, pair.as_ptr(), 0, 5000);
+            tx.send(got).unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while sync::multi_waiters() <= before && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+
+        // Arm `auto_ev`'s inner `Event` without bumping `EPOCH` (simulating `wait_any` having
+        // checked `auto_ev` while `wait_all` temporarily held it), then let `wait_all` take and
+        // roll it back.
+        event_of(auto_ev).unwrap().set();
+        let all_pair = [auto_ev, never_ev];
+        assert_eq!(
+            WaitForMultipleObjects(2, all_pair.as_ptr(), 1, 25),
+            WAIT_TIMEOUT
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("wait_all rollback did not wake wait_any"),
+            WAIT_OBJECT_0
+        );
+        waiter.join().unwrap();
+
+        assert_eq!(CloseHandle(auto_ev), 1);
+        assert_eq!(CloseHandle(other_ev), 1);
+        assert_eq!(CloseHandle(never_ev), 1);
     }
 }

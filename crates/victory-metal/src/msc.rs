@@ -21,9 +21,14 @@ type Payload = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type MakeSignature = unsafe extern "C" fn(*const Descriptor, *mut *mut c_void) -> *mut c_void;
 type SetSignature = unsafe extern "C" fn(*mut c_void, *const c_void);
 type SetFlags = unsafe extern "C" fn(*mut c_void, u32);
+type SetDualSource = unsafe extern "C" fn(*mut c_void, u32);
 type GetReflection = unsafe extern "C" fn(*const c_void, i32, *mut c_void) -> bool;
 type CopyMeshInfo = unsafe extern "C" fn(*const c_void, u32, *mut MeshInfo) -> bool;
 type ReleaseMeshInfo = unsafe extern "C" fn(*mut MeshInfo) -> bool;
+
+/// `IRDualSourceBlendingConfigurationForceEnabled`: one target's two sources are shader outputs
+/// 0 and 1, both `[[color(0)]]` (`index(0)` and `index(1)`).
+const DUAL_SOURCE_ON: u32 = 1;
 
 /// `IRShaderStageMesh`.
 pub const STAGE_MESH: i32 = 5;
@@ -67,6 +72,12 @@ struct Descriptor {
 const HEAPS_DIRECTLY_INDEXED: u32 = 0x400 | 0x800;
 /// `IRCompatibilityFlagBoundsCheck`.
 const BOUNDS_CHECK: u32 = 1;
+/// `IRCompatibilityFlagTextureMinLODClamp`: samples honour the minimum LOD clamp a texture entry
+/// carries (`IRDescriptorTableSetTexture`'s `minLODClamp`). Without it the converter ignores it.
+const TEXTURE_MIN_LOD_CLAMP: u32 = 1 << 2;
+/// `IRCompatibilityFlagSamplerLODBias`: samples add the LOD bias a sampler entry carries
+/// (`IRDescriptorTableSetSampler`'s `lodBias`). Without it the converter ignores it.
+const SAMPLER_LOD_BIAS: u32 = 1 << 3;
 
 impl Parameter {
     fn of(p: &RootParam) -> Parameter {
@@ -195,11 +206,74 @@ fn sym<T: Copy>(h: *mut c_void, name: &str) -> T {
 /// Where Apple's installer puts the converter (universal binary); `VICTORY_MSC_DYLIB` overrides.
 pub const DEFAULT_DYLIB: &str = "/usr/local/lib/libmetalirconverter.dylib";
 
+/// The converter to load, and whether `VICTORY_MSC_DYLIB` named it (an empty value counts as
+/// unset, as in `native-setup.sh`).
+fn dylib_path(var: Option<String>) -> (String, bool) {
+    match var.filter(|v| !v.is_empty()) {
+        Some(v) => (v, true),
+        None => (DEFAULT_DYLIB.into(), false),
+    }
+}
+
+/// The start-up line naming the loaded converter (`id`: its path, size and modification time),
+/// and a warning when it is not the installed default. The library exposes no version to log:
+/// its Mach-O current version is 0.0.0 and the C API has no version call.
+fn load_note(path: &str, from_var: bool, id: &str) -> (String, Option<String>) {
+    let source = if from_var { "VICTORY_MSC_DYLIB" } else { "the installed default" };
+    let note = format!("metal: shader converter {id} (from {source})");
+    let warn = (path != DEFAULT_DYLIB).then(|| {
+        format!(
+            "metal: the shader converter is not {DEFAULT_DYLIB}; a copy other than Apple's package \
+             may convert shaders differently (a non-Apple copy drew no loading-screen art, #295)"
+        )
+    });
+    (note, warn)
+}
+
+/// An export that Apple's converter has from 3.0 on (function constants), and no earlier release
+/// has: 1.0, 1.1 and 2.1 lack it, 3.0 and 4.0 beta 3 export it. The C API has no version call,
+/// so the generation is told by what the library exports.
+const FIRST_IN_3_0: &str = "IRCompilerSetFunctionConstantResourceSpace";
+
+/// Why the converter at `path` cannot be used, if it is older than 3.0 (`has`: whether the library
+/// exports a symbol). Converters before 3.0 take every 1D and 2D texture as an array type (their
+/// manual, "Texture arrays"), and 3.0 made plain types the default. The host binds a 2D texture
+/// as a plain 2D view, which is what 3.0 and later expect: through an older converter, a compute
+/// shader's writes to such a texture are dropped and the memory stays zero, with no error from
+/// Metal (`a_texture_compute_writes_is_copied_back_into_title_memory` fails on 1.1 and 2.1, and
+/// passes on them with the views made as 2D arrays, which in turn fails on 3.0). That is the
+/// missing loading art of #295, whose converter (Unreal Engine 5.6's, `D3DRendererMetal-30.2`) is
+/// older than Apple's 2.1 (`31.2`).
+fn too_old(path: &str, has: impl Fn(&str) -> bool) -> Option<String> {
+    (!has(FIRST_IN_3_0)).then(|| {
+        format!(
+            "{path} is a Metal Shader Converter older than 3.0 (it does not export {FIRST_IN_3_0}). \
+             Converters before 3.0 need every 1D and 2D texture bound as an array, and this host \
+             binds plain ones, so their shaders would read and write nothing (#295). Install \
+             Apple's 3.0 or newer from https://developer.apple.com/metal/shader-converter/"
+        )
+    })
+}
+
 impl Msc {
     /// Opens `VICTORY_MSC_DYLIB` if set, else the installed default.
+    /// Logs, once per run, which converter it loaded (#295: a non-Apple copy drew no loading art),
+    /// or why none was.
     pub fn try_open_default() -> Result<Msc, String> {
-        let path = std::env::var("VICTORY_MSC_DYLIB").unwrap_or_else(|_| DEFAULT_DYLIB.into());
-        Msc::open(&path).map_err(|e| format!("dlopen {path}: {e}"))
+        let (path, from_var) = dylib_path(std::env::var("VICTORY_MSC_DYLIB").ok());
+        let opened = Msc::open(&path);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| match &opened {
+            Ok(msc) => {
+                let (note, warn) = load_note(&path, from_var, &msc.id);
+                tracing::info!("{note}");
+                if let Some(w) = warn {
+                    tracing::warn!("{w}");
+                }
+            }
+            Err(e) => tracing::error!("metal: no shader converter: {e}"),
+        });
+        opened
     }
 
     /// Opens `VICTORY_MSC_DYLIB` if set, else the installed default, panicking on failure.
@@ -220,6 +294,16 @@ impl Msc {
                 // SAFETY: non-null NUL-terminated string from dlerror.
                 unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
             };
+            return Err(format!("dlopen {path}: {e}"));
+        }
+        let has = |name: &str| {
+            let n = CString::new(name).unwrap();
+            // SAFETY: h is a live dlopen handle.
+            !unsafe { libc::dlsym(h, n.as_ptr()) }.is_null()
+        };
+        if let Some(e) = too_old(path, has) {
+            // SAFETY: h came from dlopen above and nothing from it is kept.
+            unsafe { libc::dlclose(h) };
             return Err(e);
         }
         let id = std::fs::metadata(path)
@@ -230,7 +314,7 @@ impl Msc {
 
     /// DXIL (a DXBC-wrapped container) -> (shader stage, metallib bytes). Stage 8 is compute (`IRShaderStage`).
     pub fn convert(&self, dxil: &[u8], entry: Option<&str>) -> Result<(i32, Vec<u8>), ConvError> {
-        self.convert_with(dxil, entry, None)
+        self.convert_with(dxil, entry, None, false)
     }
 
     /// Where the converter lays out `l` in the top-level argument buffer: (resource type, space,
@@ -264,54 +348,46 @@ impl Msc {
 
     /// [`Self::convert`] with the top-level argument buffer laid out as `layout` says (for DXIL
     /// that carries no root signature), and out-of-range raw buffer accesses made safe if it asks.
+    /// `dual_source`: the pixel shader's second output is target 0's second blend source, which
+    /// the converter only emits as `[[color(0) index(1)]]` when told.
     pub fn convert_with(
         &self,
         dxil: &[u8],
         entry: Option<&str>,
         layout: Option<&RootLayout>,
+        dual_source: bool,
     ) -> Result<(i32, Vec<u8>), ConvError> {
-        let memo_k = memo_key(dxil, entry, layout);
-        if let Some(done) = memo().lock().unwrap_or_else(|e| e.into_inner()).get(&memo_k) {
-            return Ok(done.clone());
-        }
         let Some(dir) = crate::disk::dir() else {
-            let made = self.convert_uncached(dxil, entry, layout)?;
-            memo().lock().unwrap_or_else(|e| e.into_inner()).insert(memo_k, made.clone());
-            return Ok(made);
+            return self.convert_uncached(dxil, entry, layout, dual_source);
         };
         let started = std::time::Instant::now();
         let layout_text = format!("{layout:?}");
-        let key = crate::disk::key(&[dxil, entry.unwrap_or("").as_bytes(), layout_text.as_bytes(), self.id.as_bytes()]);
+        // A dual-source conversion is a different shader laid out for the same DXIL, so it gets
+        // an entry of its own. Conversions made before the min-LOD clamp flag
+        // and the LOD bias flag ([`TEXTURE_MIN_LOD_CLAMP`], [`SAMPLER_LOD_BIAS`]) ignore both:
+        // every key changed so none is read back.
+        let mut parts: Vec<&[u8]> = vec![b"min-lod-clamp lod-bias"];
+        if dual_source {
+            parts.push(b"dual-source");
+        }
+        parts.extend([
+            dxil,
+            entry.unwrap_or("").as_bytes(),
+            layout_text.as_bytes(),
+            self.id.as_bytes(),
+        ]);
+        let key = crate::disk::key(&parts);
         if let Some((stage, lib)) = crate::disk::read(dir, &key).and_then(|b| {
             let (stage, lib) = b.split_at_checked(4)?;
             Some((i32::from_le_bytes(stage.try_into().ok()?), lib.to_vec()))
         }) {
             note(started, dxil.len(), true);
-            memo().lock().unwrap_or_else(|e| e.into_inner()).insert(memo_k, (stage, lib.clone()));
             return Ok((stage, lib));
         }
-        let (stage, lib) = self.convert_uncached(dxil, entry, layout)?;
+        let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source)?;
         crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
         note(started, dxil.len(), false);
-        memo().lock().unwrap_or_else(|e| e.into_inner()).insert(memo_k, (stage, lib.clone()));
         Ok((stage, lib))
-    }
-
-    /// Convert ahead so the first bind finds the library. Cap kept ahead libs at 1 GiB.
-    pub fn prefetch(&self, dxil: &[u8], entry: Option<&str>, layout: Option<&RootLayout>) {
-        const AHEAD: usize = 1 << 30;
-        static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        if KEPT.load(std::sync::atomic::Ordering::Relaxed) > AHEAD {
-            return;
-        }
-        let key = memo_key(dxil, entry, layout);
-        if memo().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
-            return;
-        }
-        if let Ok(made) = self.convert_uncached(dxil, entry, layout) {
-            KEPT.fetch_add(made.1.len(), std::sync::atomic::Ordering::Relaxed);
-            memo().lock().unwrap_or_else(|e| e.into_inner()).insert(key, made);
-        }
     }
 
     /// The thread-group size of a mesh shader, from the converter's reflection of it (cached on
@@ -327,7 +403,7 @@ impl Msc {
             return Ok(t);
         }
         let h = self.h;
-        let threads = self.compiled(dxil, None, layout, |out| {
+        let threads = self.compiled(dxil, None, layout, false, |out| {
             // SAFETY: the converter's documented C API (`IRShaderReflection*`, `IRObjectGetReflection`,
             // `IRShaderReflectionCopyMeshInfo` with `IRReflectionVersion_1_0`); the reflection is
             // destroyed before returning.
@@ -358,9 +434,10 @@ impl Msc {
         dxil: &[u8],
         entry: Option<&str>,
         layout: Option<&RootLayout>,
+        dual_source: bool,
     ) -> Result<(i32, Vec<u8>), ConvError> {
         let h = self.h;
-        self.compiled(dxil, entry, layout, |out| {
+        self.compiled(dxil, entry, layout, dual_source, |out| {
             // SAFETY: the converter's documented C API; the binary is destroyed below.
             unsafe {
                 let stage = sym::<Stage>(h, "IRObjectGetMetalIRShaderStage")(out);
@@ -388,12 +465,22 @@ impl Msc {
         dxil: &[u8],
         entry: Option<&str>,
         layout: Option<&RootLayout>,
+        dual_source: bool,
         f: impl FnOnce(*mut c_void) -> Result<T, ConvError>,
     ) -> Result<T, ConvError> {
         let h = self.h;
         // SAFETY: the symbols are the converter's documented C API; every object is destroyed below.
         unsafe {
             let comp = sym::<Create>(h, "IRCompilerCreate")();
+            // Older converters have no dual-source switch; those keep refusing such pipelines.
+            // Every other conversion leaves the option alone, as before.
+            if dual_source {
+                let set = libc::dlsym(h, c"IRCompilerSetDualSourceBlendingConfiguration".as_ptr());
+                if !set.is_null() {
+                    let set: SetDualSource = std::mem::transmute_copy(&set);
+                    set(comp, DUAL_SOURCE_ON);
+                }
+            }
             let mut signature = std::ptr::null_mut();
             if let Some(l) = layout {
                 signature = match make_signature(h, l) {
@@ -407,10 +494,9 @@ impl Msc {
                     }
                 };
                 sym::<SetSignature>(h, "IRCompilerSetGlobalRootSignature")(comp, signature);
-                if l.bounds_checked {
-                    sym::<SetFlags>(h, "IRCompilerSetCompatibilityFlags")(comp, BOUNDS_CHECK);
-                }
             }
+            let bounds = if layout.is_some_and(|l| l.bounds_checked) { BOUNDS_CHECK } else { 0 };
+            sym::<SetFlags>(h, "IRCompilerSetCompatibilityFlags")(comp, bounds | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
             if let Some(e) = entry {
                 let e = CString::new(e).unwrap();
                 sym::<SetEntry>(h, "IRCompilerSetEntryPointName")(comp, e.as_ptr());
@@ -456,26 +542,39 @@ impl Msc {
     }
 }
 
-fn memo() -> &'static std::sync::Mutex<std::collections::HashMap<[u64; 3], (i32, Vec<u8>)>> {
-    static MEMO: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<[u64; 3], (i32, Vec<u8>)>>> =
-        std::sync::OnceLock::new();
-    MEMO.get_or_init(Default::default)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn memo_key(dxil: &[u8], entry: Option<&str>, layout: Option<&RootLayout>) -> [u64; 3] {
-    use std::hash::{Hash, Hasher};
-    let mut a = std::collections::hash_map::DefaultHasher::new();
-    let mut b = std::collections::hash_map::DefaultHasher::new();
-    0xA5u8.hash(&mut b);
-    for h in [&mut a, &mut b] {
-        dxil.hash(h);
-        entry.hash(h);
-        layout.hash(h);
+    #[test]
+    fn the_converter_path_is_the_override_if_set_else_the_default() {
+        assert_eq!(dylib_path(None), (DEFAULT_DYLIB.into(), false));
+        assert_eq!(dylib_path(Some(String::new())), (DEFAULT_DYLIB.into(), false));
+        assert_eq!(dylib_path(Some("/x/libmetalirconverter.dylib".into())), ("/x/libmetalirconverter.dylib".into(), true));
     }
-    [a.finish(), b.finish(), dxil.len() as u64]
-}
 
-pub fn shared() -> &'static Msc {
-    static SHARED: std::sync::OnceLock<Msc> = std::sync::OnceLock::new();
-    SHARED.get_or_init(Msc::open_default)
+    #[test]
+    fn the_load_note_names_its_source_and_warns_only_off_the_default_path() {
+        let (note, warn) = load_note(DEFAULT_DYLIB, false, "id");
+        assert!(note.contains("id (from the installed default)"), "{note}");
+        assert!(warn.is_none());
+        // The variable naming the default path itself is not warned about.
+        let (note, warn) = load_note(DEFAULT_DYLIB, true, "id");
+        assert!(note.contains("from VICTORY_MSC_DYLIB"), "{note}");
+        assert!(warn.is_none());
+        let (_, warn) = load_note("/ue/libmetalirconverter.dylib", true, "id");
+        assert!(warn.unwrap().contains(DEFAULT_DYLIB));
+    }
+
+    /// The exports of Apple's releases decide: 2.1 (and 1.x) lack the 3.0 export and are refused
+    /// with a reason that names the path and the fix; 3.0 and later are taken.
+    #[test]
+    fn a_converter_older_than_3_is_refused_by_its_exports() {
+        let before_3 = |name: &str| name == "IRCompilerAllocCompileAndLink";
+        let from_3 = |name: &str| matches!(name, "IRCompilerAllocCompileAndLink" | FIRST_IN_3_0);
+        let e = too_old("/ue/libmetalirconverter.dylib", before_3).expect("2.1 is refused");
+        assert!(e.contains("/ue/libmetalirconverter.dylib"), "{e}");
+        assert!(e.contains("older than 3.0") && e.contains("3.0 or newer"), "{e}");
+        assert_eq!(too_old(DEFAULT_DYLIB, from_3), None);
+    }
 }
