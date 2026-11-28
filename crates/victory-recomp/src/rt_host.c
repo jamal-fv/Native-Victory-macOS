@@ -409,6 +409,114 @@ static int is_unit_dylib(const void *base) {
 
 void rt_watch_install(RtWatchHook hook) { watch_hook = hook; }
 
+/* ---- store hook: watched ranges without mprotect (reports/arm-store-hook.md) ---- */
+enum { RT_STORE_RANGES = 64, RT_STORE_OPEN = 4096 };
+static RtDirtyFn store_dirty_fn;
+static volatile int store_hook_on;
+static u64 store_page, store_page_mask;
+static unsigned store_n;
+static u64 store_lo[RT_STORE_RANGES], store_hi[RT_STORE_RANGES];
+static u64 store_opened[RT_STORE_OPEN];
+static volatile int store_open_overflow;
+static volatile u32 store_gen;
+static __thread u32 tls_store_gen;
+static __thread u64 tls_last_page;
+static __thread int tls_last_hit;
+
+void rt_store_hook_install(RtDirtyFn dirty) { store_dirty_fn = dirty; }
+
+void rt_store_hook_clear(void) {
+  store_hook_on = 0;
+  store_n = 0;
+  store_open_overflow = 0;
+  memset(store_opened, 0, sizeof store_opened);
+  store_gen++;
+}
+
+int rt_store_hook_armed(void) { return store_hook_on; }
+int rt_store_hook_overflowed(void) { return store_open_overflow; }
+
+/* 1 ⇒ caller should mark dirty (first sight or open-table overflow). */
+static int store_open_add(u64 page) {
+  if (page == 0) return 0;
+  u64 start = (page * 0x9E3779B97F4A7C15ull >> 32) % RT_STORE_OPEN;
+  for (unsigned i = 0; i < RT_STORE_OPEN; i++) {
+    u64 *slot = &store_opened[(start + i) % RT_STORE_OPEN];
+    u64 cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (cur == page) return 0;
+    if (cur == 0) {
+      u64 expected = 0;
+      if (__atomic_compare_exchange_n(slot, &expected, page, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return 1;
+      if (expected == page) return 0;
+    }
+  }
+  store_open_overflow = 1;
+  return 1;
+}
+
+static int page_in_ranges(u64 page) {
+  u64 pend = page + store_page;
+  for (unsigned i = 0; i < store_n; i++) {
+    if (store_lo[i] < pend && store_hi[i] > page) return 1;
+  }
+  return 0;
+}
+
+int rt_store_hook_arm(const u64 *starts, const u64 *ends, unsigned n, u64 page) {
+  rt_store_hook_clear();
+  if (!page || (page & (page - 1)) || !store_dirty_fn) return 0;
+  if (n > RT_STORE_RANGES) return 0;
+  store_page = page;
+  store_page_mask = page - 1;
+  for (unsigned i = 0; i < n; i++) {
+    if (ends[i] <= starts[i]) continue;
+    store_lo[store_n] = starts[i];
+    store_hi[store_n] = ends[i];
+    store_n++;
+  }
+  /* Sort by start for stable TLS behaviour; lookup stays linear over ≤64. */
+  for (unsigned i = 1; i < store_n; i++) {
+    u64 lo = store_lo[i], hi = store_hi[i];
+    unsigned j = i;
+    while (j > 0 && store_lo[j - 1] > lo) {
+      store_lo[j] = store_lo[j - 1];
+      store_hi[j] = store_hi[j - 1];
+      j--;
+    }
+    store_lo[j] = lo;
+    store_hi[j] = hi;
+  }
+  store_hook_on = store_n > 0;
+  return store_hook_on;
+}
+
+void rt_note_store_n(u8 *p, u64 n) {
+  if (!store_hook_on) return;
+  if (tls_store_gen != store_gen) {
+    tls_store_gen = store_gen;
+    tls_last_page = ~(u64)0;
+    tls_last_hit = 0;
+  }
+  if (!n) n = 1;
+  u64 addr = (u64)(uintptr_t)p;
+  u64 end = addr + n;
+  u64 page = addr & ~store_page_mask;
+  u64 last = (end - 1) & ~store_page_mask;
+  for (;;) {
+    int hit;
+    if (page == tls_last_page) hit = tls_last_hit;
+    else {
+      hit = page_in_ranges(page);
+      tls_last_page = page;
+      tls_last_hit = hit;
+    }
+    if (hit && store_open_add(page) && store_dirty_fn) store_dirty_fn(page);
+    if (page == last) break;
+    page += store_page;
+  }
+}
+
 /* Runs on the faulting thread after the signal handler returned into it: the stack is the thread's own, below the
  * fault. The guest's rsp is what the last spill says; frames for callbacks go well below it. */
 static void fault_entry(void) {

@@ -122,6 +122,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Preparations reused so far ([`Self::prep_reused`]).
     prep_reused: Cell<u64>,
     clean_tables: table_clean::CleanTables,
+    persistent_tables: table_clean::PersistentTables,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
     mirror_cache_limit: usize,
@@ -547,6 +548,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
             prep_reused: Cell::new(0),
             clean_tables: Default::default(),
+            persistent_tables: Default::default(),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
             #[cfg(target_os = "macos")]
@@ -1792,6 +1794,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The title released the heap whose descriptors start at `start`.
     pub fn drop_heap(&self, start: u64) {
         self.clean_tables.invalidate(start, 0, usize::MAX);
+        self.persistent_tables.invalidate(start, 0, usize::MAX);
         // Lists recorded earlier may still bind it: its memory is the title's to free now.
         self.heaps.borrow_mut().retain(|h| {
             if h.start == start { h.records.set(super::list::Records::Released); }
@@ -2625,6 +2628,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         }
         let pool_gen = self.memory.generation();
+        // Sparse dirty-only visits stay on the serial remirror path.
+        if super::change_proportional::dirty_only_ok() {
+            let deps = table_clean::Dependencies {
+                memory: pool_gen,
+                resources: self.resources_epoch.get(),
+                spans: self.spans_made.get(),
+            };
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(h, at)) = r else { continue };
+                let end = Self::table_span(h, slot, *at, binding).end;
+                if self.persistent_tables.contains((h.start, *at, end), deps) {
+                    return false;
+                }
+            }
+        }
         struct Work<B: GraphicsBackend> {
             heap: Rc<NativeHeap<B>>,
             at: usize,
@@ -2833,6 +2851,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     })
             {
                 self.clean_tables.mark(work.table, work.dependencies);
+                self.persistent_tables.mark(work.table, work.dependencies);
             }
             super::descriptor_trace::record(h.start, checked, changed_n);
         }
@@ -2842,6 +2861,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(not(target_os = "macos"))]
     fn try_remirror_parallel(&self, _root: &[Option<Root<B>>], _binding: Option<&Binding>) -> bool {
         false
+    }
+
+    /// Dirty-page index ranges when `VICTORY_PERSISTENT_DESC` deps still match; else the full span.
+    fn remirror_visit_ranges(
+        &self,
+        table: (u64, usize, usize),
+        dependencies: table_clean::Dependencies,
+        heap_start: u64,
+        step: usize,
+    ) -> (Vec<(usize, usize)>, bool) {
+        let (at, end) = (table.1, table.2);
+        #[cfg(target_os = "macos")]
+        if super::change_proportional::dirty_only_ok()
+            && self.persistent_tables.contains(table, dependencies)
+        {
+            let page = victory_platform::mem::page_size();
+            let dirty = super::change_proportional::sorted_dirty_pages();
+            return (
+                super::change_proportional::dirty_index_ranges(
+                    at, end, heap_start, step, page, &dirty,
+                ),
+                true,
+            );
+        }
+        (vec![(at, end)], false)
     }
 
     /// Mirrors again entries whose record, mapping or resource identity changed since
@@ -2881,19 +2925,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 continue;
             }
+            let (visit, dirty_only) = self.remirror_visit_ranges(table, dependencies, h.start, step);
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
             let mut complete = true;
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
+            // Dirty-only skips the whole-span read (clean pages stay untouched).
             let loads = self.records_readable(h);
             let mut span = Vec::new();
-            let whole = loads || {
-                span.resize(end.saturating_sub(*at) * step, 0u8);
-                #[cfg(target_os = "macos")]
-                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-                super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span)
-            };
+            let whole = !dirty_only
+                && (loads || {
+                    span.resize(end.saturating_sub(*at) * step, 0u8);
+                    #[cfg(target_os = "macos")]
+                    let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                    super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span)
+                });
             #[cfg(target_os = "macos")]
             if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
             let record_of = |index: usize| -> [u8; 12] {
@@ -2942,15 +2989,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // Only mirror() records success. In particular a null view
                 // after an unmapped-buffer failure must be retried once mapped.
             };
-            // Every record of the table checked and, if changed, classified in one pass: the
-            // stamps, the pending retries and the resources borrowed once, and one lock of the
-            // view table, released before anything is written. Only the changed entries are
-            // kept, each with the bytes read: the bytes classified are the bytes mirrored and
-            // stamped. What the pass decided holds while the resource epoch is the one it was
-            // decided under (a UAV mirrored here can create a twin and invalidate later SRVs of
-            // the table): from the first entry after a change, the exact loop below takes over.
+            // Visit ranges: full span, or dirty pages only under VICTORY_PERSISTENT_DESC.
+            // Epoch bump mid-table fails the remainder toward a full exact loop.
             let mut exact_from = *at;
-            if whole && self.quick_mirrors(h) {
+            let mut epoch_broke = false;
+            if (whole || dirty_only) && self.quick_mirrors(h) {
                 let mut quick = self.quick.take();
                 quick.clear();
                 let classified = self.resources_epoch.get();
@@ -2960,33 +3003,35 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let resources = self.resources.borrow();
                     let mut views = None;
                     let mut stamps = mirrored.cursor();
-                    for index in *at..end {
-                        let handle = h.start + (index * step) as u64;
-                        // Clean page + known stamp: bytes unchanged; revalidate deps only.
-                        if super::change_proportional::skip_clean_record(handle, step)
-                            && let Some(stamp) = stamps.get(index)
-                        {
-                            if self.stamp_current(stamp, pool_gen, classified) {
+                    for &(va, ve) in &visit {
+                        for index in va..ve {
+                            let handle = h.start + (index * step) as u64;
+                            if !dirty_only
+                                && super::change_proportional::skip_clean_record(handle, step)
+                                && let Some(stamp) = stamps.get(index)
+                            {
+                                if self.stamp_current(stamp, pool_gen, classified) {
+                                    continue;
+                                }
+                                let views = views.get_or_insert_with(crate::descriptor::view_records);
+                                quick.push((
+                                    index,
+                                    stamp.record,
+                                    Self::classify(views.get(stamp.record), &resources),
+                                ));
+                                continue;
+                            }
+                            let record = record_of(index);
+                            let current = match stamps.get(index) {
+                                Some(stamp) => same_record(&stamp.record, &record) && self.stamp_current(stamp, pool_gen, classified),
+                                None => same_record(&record, &[0; 12]),
+                            };
+                            if current || pending.get(&index) == Some(&(record, pool_gen, classified)) {
                                 continue;
                             }
                             let views = views.get_or_insert_with(crate::descriptor::view_records);
-                            quick.push((
-                                index,
-                                stamp.record,
-                                Self::classify(views.get(stamp.record), &resources),
-                            ));
-                            continue;
+                            quick.push((index, record, Self::classify(views.get(record), &resources)));
                         }
-                        let record = record_of(index);
-                        let current = match stamps.get(index) {
-                            Some(stamp) => same_record(&stamp.record, &record) && self.stamp_current(stamp, pool_gen, classified),
-                            None => same_record(&record, &[0; 12]),
-                        };
-                        if current || pending.get(&index) == Some(&(record, pool_gen, classified)) {
-                            continue;
-                        }
-                        let views = views.get_or_insert_with(crate::descriptor::view_records);
-                        quick.push((index, record, Self::classify(views.get(record), &resources)));
                     }
                 }
                 exact_from = end;
@@ -2994,42 +3039,65 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     mirror_entry(index, record, kind, classified);
                     if self.resources_epoch.get() != classified {
                         exact_from = index + 1;
+                        epoch_broke = true;
                         break;
                     }
                 }
-                checked += (exact_from - *at) as u64;
+                if dirty_only {
+                    checked += visit.iter().map(|&(a, b)| b.saturating_sub(a) as u64).sum::<u64>();
+                } else {
+                    checked += (exact_from - *at) as u64;
+                }
                 self.quick.replace(quick);
             }
-            for index in exact_from..end {
-                let handle = h.start + (index * step) as u64;
-                if super::change_proportional::skip_clean_record(handle, step) {
-                    let res_gen = self.resources_epoch.get();
-                    if let Some(stamp) = h.mirrored.borrow().get(&index).cloned() {
-                        if self.stamp_current(&stamp, pool_gen, res_gen) {
+            let exact_end = end;
+            let exact_start = if epoch_broke { exact_from } else if !((whole || dirty_only) && self.quick_mirrors(h)) {
+                *at
+            } else {
+                end
+            };
+            if exact_start < exact_end {
+                let exact_visit: Vec<(usize, usize)> = if epoch_broke {
+                    vec![(exact_start, exact_end)]
+                } else {
+                    visit.clone()
+                };
+                for &(va, ve) in &exact_visit {
+                    for index in va..ve {
+                        if epoch_broke && index < exact_start {
                             continue;
                         }
+                        let handle = h.start + (index * step) as u64;
+                        if !dirty_only && !epoch_broke && super::change_proportional::skip_clean_record(handle, step) {
+                            let res_gen = self.resources_epoch.get();
+                            if let Some(stamp) = h.mirrored.borrow().get(&index).cloned() {
+                                if self.stamp_current(&stamp, pool_gen, res_gen) {
+                                    continue;
+                                }
+                                checked += 1;
+                                mirror_entry(index, stamp.record, Quick::General, res_gen);
+                                continue;
+                            }
+                        }
+                        let record = record_of(index);
                         checked += 1;
-                        mirror_entry(index, stamp.record, Quick::General, res_gen);
-                        continue;
+                        let res_gen = self.resources_epoch.get();
+                        if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
+                            || self.mirror_current(h, index, record, pool_gen, res_gen)
+                            || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
+                        {
+                            continue;
+                        }
+                        mirror_entry(index, record, Quick::General, res_gen);
                     }
                 }
-                let record = record_of(index);
-                checked += 1;
-                // A preceding UAV can create a twin and invalidate later SRVs in this table.
-                let res_gen = self.resources_epoch.get();
-                if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
-                    || self.mirror_current(h, index, record, pool_gen, res_gen)
-                    || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
-                {
-                    continue;
-                }
-                mirror_entry(index, record, Quick::General, res_gen);
             }
-            // A UAV can create a twin during this scan; never certify earlier entries against
-            // an epoch they were not checked against. Mapping changes likewise force a retry.
-            if complete && whole && dependencies == (table_clean::Dependencies {
+            if complete && (whole || dirty_only) && !epoch_broke && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
-            }) { self.clean_tables.mark(table, dependencies); }
+            }) {
+                self.clean_tables.mark(table, dependencies);
+                self.persistent_tables.mark(table, dependencies);
+            }
             super::descriptor_trace::record(h.start, checked, changed);
         }
     }

@@ -123,6 +123,11 @@ struct Rt {
     cur_import: CurImport,
     fault_install: FaultInstall,
     watch_install: WatchInstall,
+    store_hook_install: StoreHookInstall,
+    store_hook_arm: StoreHookArm,
+    store_hook_clear: StoreHookClear,
+    store_hook_armed: StoreHookArmed,
+    store_hook_overflowed: StoreHookOverflowed,
     resume: Resume,
     image_add: ImageAdd,
     image_of_pc: ImageOfPc,
@@ -132,6 +137,11 @@ type ImageAdd = unsafe extern "C" fn(*mut u8, u64, *const c_void);
 type ImageOfPc = unsafe extern "C" fn(u64) -> u64;
 type FaultInstall = unsafe extern "C" fn(unsafe extern "C" fn(*const Fault));
 type WatchInstall = unsafe extern "C" fn(unsafe extern "C" fn(u64, u64) -> i32);
+type StoreHookInstall = unsafe extern "C" fn(unsafe extern "C" fn(u64));
+type StoreHookArm = unsafe extern "C" fn(*const u64, *const u64, u32, u64) -> i32;
+type StoreHookClear = unsafe extern "C" fn();
+type StoreHookArmed = unsafe extern "C" fn() -> i32;
+type StoreHookOverflowed = unsafe extern "C" fn() -> i32;
 type Resume = unsafe extern "C" fn(*const u64, *const [u8; 16], u64, u64) -> !;
 type CallbackContext = unsafe extern "C" fn(u64, *mut Cpu, *mut u64, *mut u64) -> i32;
 type Init = unsafe extern "C" fn(*mut u8, u64);
@@ -283,6 +293,19 @@ pub fn open(dylib: &Path) -> Result<()> {
             cur_import: std::mem::transmute::<*mut c_void, CurImport>(sym("rt_current_import")?),
             fault_install: std::mem::transmute::<*mut c_void, FaultInstall>(sym("rt_fault_install")?),
             watch_install: std::mem::transmute::<*mut c_void, WatchInstall>(sym("rt_watch_install")?),
+            store_hook_install: std::mem::transmute::<*mut c_void, StoreHookInstall>(sym(
+                "rt_store_hook_install",
+            )?),
+            store_hook_arm: std::mem::transmute::<*mut c_void, StoreHookArm>(sym("rt_store_hook_arm")?),
+            store_hook_clear: std::mem::transmute::<*mut c_void, StoreHookClear>(sym(
+                "rt_store_hook_clear",
+            )?),
+            store_hook_armed: std::mem::transmute::<*mut c_void, StoreHookArmed>(sym(
+                "rt_store_hook_armed",
+            )?),
+            store_hook_overflowed: std::mem::transmute::<*mut c_void, StoreHookOverflowed>(sym(
+                "rt_store_hook_overflowed",
+            )?),
             resume: std::mem::transmute::<*mut c_void, Resume>(sym("rt_resume")?),
             image_add: std::mem::transmute::<*mut c_void, ImageAdd>(sym("rt_image_add")?),
             image_of_pc: std::mem::transmute::<*mut c_void, ImageOfPc>(sym("rt_image_of_pc")?),
@@ -363,6 +386,52 @@ pub fn install_watch_hook(hook: unsafe extern "C" fn(u64, u64) -> i32) {
     let rt = RT.get().expect("no host loaded");
     // SAFETY: forwarded.
     unsafe { (rt.watch_install)(hook) };
+}
+
+/// Installs the store-hook dirty callback (`page` base). Needs a loaded host.
+pub fn install_store_hook(dirty: unsafe extern "C" fn(u64)) {
+    let rt = RT.get().expect("no host loaded");
+    // SAFETY: forwarded.
+    unsafe { (rt.store_hook_install)(dirty) };
+}
+
+/// Publishes watched `[start, end)` ranges to the lift store hook (no `mprotect`). `page` is the OS page size.
+/// Returns false when the runtime refused the arm (empty after filter, bad page, or capacity).
+pub fn store_hook_arm(ranges: &[(usize, usize)], page: usize) -> bool {
+    let Some(rt) = RT.get() else {
+        return false;
+    };
+    if page == 0 || ranges.len() > 64 {
+        return false;
+    }
+    let starts: Vec<u64> = ranges.iter().map(|&(s, _)| s as u64).collect();
+    let ends: Vec<u64> = ranges.iter().map(|&(_, e)| e as u64).collect();
+    // SAFETY: pointers live for the call; runtime copies them.
+    unsafe {
+        (rt.store_hook_arm)(starts.as_ptr(), ends.as_ptr(), ranges.len() as u32, page as u64) != 0
+    }
+}
+
+pub fn store_hook_clear() {
+    if let Some(rt) = RT.get() {
+        // SAFETY: forwarded.
+        unsafe { (rt.store_hook_clear)() };
+    }
+}
+
+pub fn store_hook_armed() -> bool {
+    RT.get()
+        .is_some_and(|rt| unsafe { (rt.store_hook_armed)() != 0 })
+}
+
+pub fn store_hook_overflowed() -> bool {
+    RT.get()
+        .is_some_and(|rt| unsafe { (rt.store_hook_overflowed)() != 0 })
+}
+
+/// Whether this process loaded a runtime that exposes the store-hook API.
+pub fn store_hook_ready() -> bool {
+    RT.get().is_some()
 }
 
 /// Continues lifted code at `rip`: the innermost handler frame above `gpr[4]` (rsp) gets the registers (`gpr` in

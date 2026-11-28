@@ -409,10 +409,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             t.submit(queue as usize, segments);
         }
         t.let_named_go(named);
-        // `VICTORY_TRACE_DESCRIPTORS=sites` / `VICTORY_CHANGE_PROPORTIONAL`: heaps' (and on arm64
-        // under the flag, texture staging) pages closed again so the title's first store into
-        // each is seen and marks the page dirty. See reports/arm-change-signal.md.
-        if super::change_proportional::enabled() {
+        // sites / CHANGE_PROPORTIONAL / PERSISTENT_DESC: re-arm heap (and arm64 texture) pages so
+        // the next interval's stores mark dirty. See reports/arm-change-signal.md.
+        if super::change_proportional::descriptor_signal() {
             super::change_proportional::arm(&t.host.heap_ranges(), &t.texture_watch_ranges());
         } else if super::descriptor_trace::sites() {
             victory_platform::watch::watch(&t.host.heap_ranges());

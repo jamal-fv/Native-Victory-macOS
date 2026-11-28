@@ -1,11 +1,6 @@
-//! `VICTORY_CHANGE_PROPORTIONAL`: remirror / texture work scaled to pages that changed, not to
-//! everything bound. Off by default. See `reports/change-proportional.md` and
-//! `reports/arm-change-signal.md`.
-//!
-//! Descriptor heaps: under the flag the platform write watch records dirty pages; remirror skips
-//! clean pages that already have a stamp. Texture staging ranges are armed only when
-//! [`textures_ok`] (flag on and aarch64 — Rosetta x86_64 keeps issue #1); unwatched or overflow
-//! fails toward a full read. [`texture_bytes`] measures the page-level ceiling.
+//! `VICTORY_CHANGE_PROPORTIONAL` / `VICTORY_PERSISTENT_DESC`: remirror scaled to pages the title
+//! wrote. Both off by default. See `reports/change-proportional.md`, `reports/arm-store-hook.md`,
+//! `reports/persistent-desc.md`.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -15,9 +10,20 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CHANGE_PROPORTIONAL").is_some())
 }
 
+/// Whether `VICTORY_PERSISTENT_DESC` is set: keep host heap entries and remirror dirty ranges only.
+pub(crate) fn persistent_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PERSISTENT_DESC").is_some())
+}
+
+/// Heap dirty tracking / arming for either descriptor flag.
+pub(crate) fn descriptor_signal() -> bool {
+    enabled() || persistent_enabled()
+}
+
 /// Whether texture staging may be write-watched and skipped when clean.
 ///
-/// Requires the flag and aarch64: under Rosetta (x86_64 host) masked-store straddles hang
+/// Requires CHANGE_PROPORTIONAL and aarch64: under Rosetta (x86_64 host) masked-store straddles hang
 /// (issue #1); on arm64 native + lift, faults resume and textures are safe to arm.
 pub(crate) fn textures_ok() -> bool {
     enabled() && cfg!(target_arch = "aarch64")
@@ -69,6 +75,73 @@ fn record_dirty(handle: usize, step: usize, page: usize, dirty: &[usize]) -> boo
     let last_page = last & !(page - 1);
     dirty.binary_search(&first_page).is_ok()
         || (last_page != first_page && dirty.binary_search(&last_page).is_ok())
+}
+
+/// Inclusive-exclusive index ranges in `at..end` whose records overlap `dirty` page bases.
+///
+/// `dirty` must be sorted ascending. Empty `dirty` → no ranges (visit nothing). Used by
+/// `VICTORY_PERSISTENT_DESC` so remirror does not walk clean pages when deps still match.
+pub(crate) fn dirty_index_ranges(
+    at: usize,
+    end: usize,
+    heap_start: u64,
+    step: usize,
+    page: usize,
+    dirty: &[usize],
+) -> Vec<(usize, usize)> {
+    if at >= end || step == 0 || page == 0 || dirty.is_empty() {
+        return Vec::new();
+    }
+    let start = heap_start as usize;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &pg in dirty {
+        let page_end = pg.saturating_add(page);
+        if page_end <= start {
+            continue;
+        }
+        let i_lo = if pg < start.saturating_add(step) {
+            0
+        } else {
+            (pg - start) / step
+        };
+        let i_hi = (page_end - start).div_ceil(step);
+        let lo = i_lo.max(at);
+        let hi = i_hi.min(end);
+        if lo >= hi {
+            continue;
+        }
+        if let Some(last) = ranges.last_mut() {
+            if lo <= last.1 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        ranges.push((lo, hi));
+    }
+    ranges
+}
+
+/// Sorted unique page bases from the platform dirty table (most-first order → address order).
+#[cfg(target_os = "macos")]
+pub(crate) fn sorted_dirty_pages() -> Vec<usize> {
+    let (pages, _) = victory_platform::watch::dirty_pages();
+    let mut out: Vec<usize> = pages.into_iter().map(|(p, _)| p as usize).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether remirror may visit only dirty index ranges for a table whose persistent deps still match.
+#[cfg(target_os = "macos")]
+pub(crate) fn dirty_only_ok() -> bool {
+    persistent_enabled()
+        && victory_platform::watch::armed()
+        && !victory_platform::watch::dirty_overflowed()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn dirty_only_ok() -> bool {
+    false
 }
 
 /// Bytes of `ranges` (`[start, end)` title staging) that overlap `dirty` page bases. With
@@ -141,11 +214,11 @@ fn range_has_dirty_page(start: usize, end: usize, page: usize, dirty: &[usize]) 
 
 /// Whether remirror may skip a record at `handle` because its page is clean.
 ///
-/// False (must check) when the switch is off, the watch was never armed, the dirty table
-/// overflowed, or the page faulted. The caller still checks never-mirrored entries.
+/// False (must check) when both descriptor flags are off, the watch was never armed, the dirty
+/// table overflowed, or the page faulted. The caller still checks never-mirrored entries.
 #[cfg(target_os = "macos")]
 pub(crate) fn skip_clean_record(handle: u64, step: usize) -> bool {
-    if !enabled() {
+    if !descriptor_signal() {
         return false;
     }
     if !victory_platform::watch::armed() || victory_platform::watch::dirty_overflowed() {
@@ -204,7 +277,7 @@ pub(crate) fn skip_clean_texture(_key: usize, _base: usize, _size: usize) -> boo
 /// Arm heaps then as many texture staging ranges as fit in the platform watch's range table.
 /// Records which texture keys were included; keys left out are fully dirty next sync.
 ///
-/// `textures` is `(key, start, end)` with `end` exclusive. Call only when [`enabled`].
+/// `textures` is `(key, start, end)` with `end` exclusive. Call when [`descriptor_signal`].
 #[cfg(target_os = "macos")]
 pub(crate) fn arm(heaps: &[(usize, usize)], textures: &[(usize, usize, usize)]) {
     let cap = victory_platform::watch::RANGES;
@@ -235,12 +308,50 @@ pub(crate) fn arm(heaps: &[(usize, usize)], textures: &[(usize, usize, usize)]) 
     armed_keys.sort_unstable();
     armed_keys.dedup();
     *ARMED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = armed_keys;
+    // On aarch64 with the lift store hook registered, arm without mprotect (reports/arm-store-hook.md).
+    #[cfg(target_arch = "aarch64")]
+    victory_platform::watch::prefer_store_hook(victory_platform::watch::store_hook_available());
+    #[cfg(not(target_arch = "aarch64"))]
+    victory_platform::watch::prefer_store_hook(false);
     victory_platform::watch::watch(&ranges);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirty_index_ranges_cover_only_overlapping_records_and_merge() {
+        let page = 4096usize;
+        let step = 32usize;
+        let start = 0x10_0000u64;
+        // Two pages bound (256 records); only the first page dirty → indices 0..128.
+        let dirty = [0x10_0000usize];
+        let ranges = dirty_index_ranges(0, 256, start, step, page, &dirty);
+        assert_eq!(ranges, vec![(0, 128)]);
+        let visited: usize = ranges.iter().map(|&(a, b)| b - a).sum();
+        assert_eq!(visited, 128);
+        // Empty dirty → visit nothing (persistent leave-alone).
+        assert!(dirty_index_ranges(0, 256, start, step, page, &[]).is_empty());
+        // Adjacent dirty pages merge.
+        let both = [0x10_0000usize, 0x10_1000];
+        assert_eq!(dirty_index_ranges(0, 256, start, step, page, &both), vec![(0, 256)]);
+        // Bound span clips the page.
+        assert_eq!(dirty_index_ranges(100, 120, start, step, page, &dirty), vec![(100, 120)]);
+        // Offline ceiling vs full bound (arm64 16 KiB / ~40k writes).
+        let page16 = 16 * 1024;
+        let checked_all = 532_000usize;
+        let changed_n = 40_000usize;
+        let dirty_n = changed_n.div_ceil(page16 / step);
+        let dirty16: Vec<usize> = (0..dirty_n).map(|i| start as usize + i * page16).collect();
+        let only = dirty_index_ranges(0, checked_all, start, step, page16, &dirty16);
+        let visited16: usize = only.iter().map(|&(a, b)| b - a).sum();
+        assert!(visited16 < checked_all);
+        assert!(visited16 >= changed_n);
+        println!(
+            "persistent-desc offline: indices {checked_all} → {visited16} (dirty pages {dirty_n})"
+        );
+    }
 
     #[test]
     fn descriptor_work_falls_from_all_bound_to_dirty_pages() {

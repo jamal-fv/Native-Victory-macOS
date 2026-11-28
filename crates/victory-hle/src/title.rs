@@ -140,6 +140,12 @@ pub mod arm64 {
         victory_loader::native::guest::install_callback_frame(callback_frame);
         victory_rt::install_fault_hook(on_fault);
         victory_rt::install_watch_hook(on_watch_fault);
+        victory_rt::install_store_hook(on_store_dirty);
+        victory_platform::watch::register_store_hook_bridge(victory_platform::watch::StoreHookBridge {
+            arm: store_hook_arm,
+            clear: store_hook_clear,
+            overflowed: store_hook_overflowed,
+        });
     }
 
     /// Reopen a write-watched page in signal context (aarch64 `rt_host`; x86 uses `seh/signal`).
@@ -148,6 +154,22 @@ pub mod arm64 {
             victory_platform::watch::active()
                 && victory_platform::watch::on_write_fault(addr as usize, pc as usize),
         )
+    }
+
+    unsafe extern "C" fn on_store_dirty(page: u64) {
+        victory_platform::watch::mark_dirty(page as usize);
+    }
+
+    fn store_hook_arm(ranges: &[(usize, usize)], page: usize) -> bool {
+        victory_rt::store_hook_arm(ranges, page)
+    }
+
+    fn store_hook_clear() {
+        victory_rt::store_hook_clear();
+    }
+
+    fn store_hook_overflowed() -> bool {
+        victory_rt::store_hook_overflowed()
     }
 
     // ---- exceptions: the Windows CONTEXT over the lifted `Cpu`, faults, and the two raw imports ----

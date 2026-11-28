@@ -33,7 +33,8 @@ impl L<'_> {
         let (t, bits) = Self::ity(i)?;
         let a = self.addr(i)?;
         let mk = mask(bits);
-        let p = format!("{t} *p = ({t}*)({a});");
+        let bytes = bits / 8;
+        let p = format!("{t} *p = ({t}*)({a}); rt_note_store_n((u8*)p, {bytes});");
         match m {
             M::Add | M::Sub | M::And | M::Or | M::Xor => {
                 let (f, op, kind) = match m {
@@ -120,7 +121,7 @@ impl L<'_> {
     pub(super) fn cmpxchg16b(&mut self, i: &Instruction) -> R<()> {
         let a = self.addr(i)?;
         self.emit(&format!(
-            "{{ unsigned __int128 *p = (unsigned __int128*)({a}); unsigned __int128 exp = ((unsigned __int128)r2 << 64) | r0; unsigned __int128 want = ((unsigned __int128)r1 << 64) | r3; int ok = __atomic_compare_exchange_n(p, &exp, want, 0, {SC}, {SC}); if (!ok) {{ r0 = (u64)exp; r2 = (u64)(exp >> 64); }} fl_set_zf(&F, ok); }}"
+            "{{ unsigned __int128 *p = (unsigned __int128*)({a}); rt_note_store_n((u8*)p, 16); unsigned __int128 exp = ((unsigned __int128)r2 << 64) | r0; unsigned __int128 want = ((unsigned __int128)r1 << 64) | r3; int ok = __atomic_compare_exchange_n(p, &exp, want, 0, {SC}, {SC}); if (!ok) {{ r0 = (u64)exp; r2 = (u64)(exp >> 64); }} fl_set_zf(&F, ok); }}"
         ));
         Ok(())
     }
@@ -155,8 +156,10 @@ impl L<'_> {
         let ax = format!("({t})r0");
         let step = format!("r6 += {sz}; r7 += {sz};");
         let one = match name {
-            "movs" => format!("{t} v; memcpy(&v, (u8*)r6, {sz}); memcpy((u8*)r7, &v, {sz}); {step}"),
-            "stos" => format!("{t} v = {ax}; memcpy((u8*)r7, &v, {sz}); r7 += {sz};"),
+            "movs" => format!(
+                "{t} v; memcpy(&v, (u8*)r6, {sz}); rt_note_store_n((u8*)r7, {sz}); memcpy((u8*)r7, &v, {sz}); {step}"
+            ),
+            "stos" => format!("{t} v = {ax}; rt_note_store_n((u8*)r7, {sz}); memcpy((u8*)r7, &v, {sz}); r7 += {sz};"),
             "lods" => format!(
                 "{t} v; memcpy(&v, (u8*)r6, {sz}); {} r6 += {sz};",
                 match sz {
@@ -228,6 +231,11 @@ impl L<'_> {
                 bits / 8
             )
         };
+        let note = if m == M::Bt {
+            String::new()
+        } else {
+            format!("rt_note_store_n((u8*)p, {}); ", bits / 8)
+        };
         let body = if m == M::Bt {
             format!("{t} v; memcpy(&v, p, {}); u64 old = v;", bits / 8)
         } else if i.has_lock_prefix() {
@@ -235,7 +243,7 @@ impl L<'_> {
         } else {
             format!("u64 bm = 1ull << bit; {t} v; memcpy(&v, p, {}); u64 old = v; {t} nv = ({t})({apply}); memcpy(p, &nv, {});", bits / 8, bits / 8)
         };
-        self.emit(&format!("{{ {loc} {body} fl_set_cf(&F, (old >> bit) & 1); }}"));
+        self.emit(&format!("{{ {loc} {note}{body} fl_set_cf(&F, (old >> bit) & 1); }}"));
         Ok(true)
     }
 
