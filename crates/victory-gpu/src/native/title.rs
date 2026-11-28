@@ -201,6 +201,16 @@ enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
     Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>),
 }
 
+/// Who asked a fence to reach `want`, for stall attribution (`Title::stuck`).
+struct FenceRequest {
+    want: u64,
+    since: std::time::Instant,
+    queue: usize,
+    action: usize,
+    /// Cleared while the Signal item is still in the held FIFO; set once `host.execute` accepted it.
+    submitted: bool,
+}
+
 type FlowSnap<T> = (u32, String, Rc<T>, u32, [usize; 3]);
 
 pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
@@ -323,8 +333,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
     actions: HashMap<usize, QueuedAction<B>>,
     next_action: usize,
-    /// The highest value each fence was told to reach, and when that changed (diagnostics).
-    requested: HashMap<usize, (u64, std::time::Instant)>,
+    /// Highest value each fence was told to reach, who queued that signal, and when (diagnostics).
+    requested: HashMap<usize, FenceRequest>,
     /// Unique wait tokens retain fence instances independently of title address reuse.
     waiting: HashMap<usize, Rc<B::Fence>>,
     pub stats: Stats,
@@ -433,7 +443,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .map(|(k, f)| (*k, self.host.backend.completed(f)))
             .collect();
         for &(key, done) in &values {
-            if self.requested.get(&key).is_some_and(|&(want, _)| done >= want) {
+            if self.requested.get(&key).is_some_and(|r| done >= r.want) {
                 self.requested.remove(&key);
             }
         }
@@ -496,13 +506,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `ID3D12CommandQueue::Signal`: retain the action at its queue's head
     /// until submission succeeds, including when no earlier work is held.
     pub fn signal_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
-        let r = self.requested.entry(fence).or_insert((0, std::time::Instant::now()));
-        if value > r.0 {
-            *r = (value, std::time::Instant::now());
-        }
         let (Ok(q), Ok(f)) = (self.queue(queue), self.fence(fence, initial)) else { return };
         let n = self.next_action;
         self.next_action += 1;
+        let now = std::time::Instant::now();
+        let replace = self
+            .requested
+            .get(&fence)
+            .is_none_or(|r| value > r.want);
+        if replace {
+            self.requested.insert(
+                fence,
+                FenceRequest {
+                    want: value,
+                    since: now,
+                    queue,
+                    action: n,
+                    submitted: false,
+                },
+            );
+        }
         self.actions.insert(n, QueuedAction::Signal(q, f, value));
         self.held.push(queue, Item::Signal(n, 0));
         self.pump();
@@ -545,6 +568,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             budget,
             gpu_epoch,
             queue_fences,
+            requested,
             ..
         } = self;
         let memory = host.memory();
@@ -596,6 +620,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
                         return false;
                     }
+                    for r in requested.values_mut() {
+                        if r.action == n {
+                            r.submitted = true;
+                        }
+                    }
                 }
                 Some(QueuedAction::Present(queue, surface, planes)) => {
                     let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
@@ -628,16 +657,39 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Queues whose head has been held longer than `limit`: a line each, with the waits that do
-    /// not hold (address, comparison, reference, mask, current value).
+    /// not hold, and for incomplete fence signals the producing queue/action and whether it has
+    /// been submitted to the GPU yet.
     pub fn stuck(&self, limit: std::time::Duration) -> Vec<String> {
         let mut out: Vec<String> = self
             .requested
             .iter()
-            .filter_map(|(k, &(want, since))| {
+            .filter_map(|(k, r)| {
                 let f = self.fences.get(k)?;
                 let done = self.host.backend.completed(f);
-                (done < want && since.elapsed() >= limit)
-                    .then(|| format!("fence {k:#x}: signal of {want} requested {:.1?} ago, GPU at {done}", since.elapsed()))
+                if done >= r.want || r.since.elapsed() < limit {
+                    return None;
+                }
+                let phase = if r.submitted {
+                    "submitted (GPU signal incomplete)"
+                } else {
+                    "still held (not submitted)"
+                };
+                let mut line = format!(
+                    "fence {k:#x}: signal of {} requested {:.1?} ago, GPU at {done}; \
+                     producer queue {:#x} action #{} {phase}",
+                    r.want,
+                    r.since.elapsed(),
+                    r.queue,
+                    r.action
+                );
+                #[cfg(target_os = "macos")]
+                if let Some(f) = self.fences.get(k) {
+                    let ptr = Rc::as_ptr(f) as usize;
+                    if let Some((serial, label)) = victory_metal::gfx::fence_cb_of(ptr, r.want) {
+                        line.push_str(&format!("; cb#{serial} {label}"));
+                    }
+                }
+                Some(line)
             })
             .collect();
         let memory = self.host.memory();
@@ -661,7 +713,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         )
                     })
                     .collect();
-                format!("queue {q:#x}: {items} held, head for {since:.1?}, waits {waits:?}")
+                let head = self.held.head_kind(q).unwrap_or("?");
+                format!(
+                    "queue {q:#x}: {items} held, head {head} for {since:.1?}, waits {waits:?}"
+                )
             }));
         out
     }
@@ -793,6 +848,25 @@ mod scheduling_tests {
             title.pump();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn stuck_names_the_producing_queue_and_action_for_an_incomplete_fence() {
+        let Ok(metal) = Metal::new() else { return };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        title.ensure_queue(1).unwrap();
+        title.ensure_queue(2).unwrap();
+        // Hold the producer queue behind a fence wait so its Signal stays unsubmitted.
+        title.wait_queue(1, 99, 0, 1);
+        title.signal_queue(1, 20, 0, 7);
+        title.wait_queue(2, 20, 0, 7);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let lines = title.stuck(std::time::Duration::from_millis(10));
+        let fence = lines.iter().find(|l| l.contains("fence 0x14:")).expect("{lines:?}");
+        assert!(fence.contains("producer queue 0x1"), "{fence}");
+        assert!(fence.contains("still held"), "{fence}");
+        let queue = lines.iter().find(|l| l.contains("queue 0x2:")).expect("{lines:?}");
+        assert!(queue.contains("head fence_wait"), "{queue}");
     }
 }
 

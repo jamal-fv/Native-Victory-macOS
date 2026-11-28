@@ -2189,6 +2189,7 @@ impl GraphicsBackend for Metal {
             events.push((queue.2.clone(), queue.3.get()));
         }
         for (f, v) in work.signals {
+            note_fence_cb(f, *v, serial, &label);
             match f.encode_signal(&self.dev, *v) {
                 Ok(pairs) => {
                     for (ev, raw) in pairs {
@@ -3336,6 +3337,36 @@ static REPORTED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
 /// Slow and in-flight lines printed so far (each capped at 100).
 static TRACE_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static FLIGHT_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Last command buffer that encoded a GPU signal for `(fence ptr, value)`.
+fn fence_cbs() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, u64), (u64, String)>> {
+    static FENCE_CB: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, u64), (u64, String)>>,
+    > = std::sync::OnceLock::new();
+    FENCE_CB.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn note_fence_cb(fence: &crate::metal::Fence, value: u64, serial: u64, label: &str) {
+    let key = (fence as *const crate::metal::Fence as usize, value);
+    let label = if label.is_empty() {
+        format!("cb#{serial}")
+    } else {
+        label.to_string()
+    };
+    fence_cbs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (serial, label));
+}
+
+/// Command buffer that last encoded a GPU signal of `value` on `fence` (title `Rc` pointer).
+pub fn fence_cb_of(fence: usize, value: u64) -> Option<(u64, String)> {
+    fence_cbs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(fence, value))
+        .cloned()
+}
 
 /// Logs each command buffer in flight for over 3 s, once (the locks are not held while logging),
 /// and returns how many are in flight. Only `VICTORY_TRACE_GPU_FAILS=1` records them. Called at
