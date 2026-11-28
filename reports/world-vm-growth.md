@@ -3,7 +3,7 @@
 Branch: `vibe/console-budget-footprint-639`  
 Issue: #639 (console-budget footprint; anonymous VM after texture budget)
 
-## Before (run 372, world, texture budget held)
+## Before (run 372 / coordinator 373, world, texture budget held)
 
 `VICTORY_METAL_TEXTURE_BUDGET_MB=4348` + `VICTORY_TEXTURE_DROP_TOP_MIP=1`:
 
@@ -15,7 +15,12 @@ Issue: #639 (console-budget footprint; anonymous VM after texture budget)
 | MALLOC_SMALL | 1770 MB | — |
 | phys_footprint | ~14 GB | — |
 
-At load the same process was ~7.08 GB (VM_ALLOCATE 1712 MB). World frames: ~7 in ~5 min; `lock_wait` ~60 s summed.
+Coordinator run 373 (build with `89825d74` gapless title-VA wrap):
+
+| Phase | untagged VM_ALLOCATE | regions | notes |
+|---|---:|---:|---|
+| load | ~1415 MB | 858 | wrap path working for simple ranges |
+| world | **6189 MB** | **80566** | frames wall 3.1 s, fps 0.32; footprint ~14 GB |
 
 Average untagged region ≈ 6361 MB / 86974 ≈ **73 KB** ≈ one 64 KiB title page + Mach region overhead.
 
@@ -24,42 +29,71 @@ Average untagged region ≈ 6361 MB / 86974 ≈ **73 KB** ≈ one 64 KiB title p
 `NativeHost::span` → `ComputeBackend::wrap_title_span` → `victory_metal::mem::Stitch`:
 
 1. `mach_vm_allocate` one anonymous range for the view.
-2. One `mach_vm_remap` **per pool piece** (typically one 64 KiB title page).
-3. Each FIXED remap splits the allocation → **one VM region per piece**, kept for the run (and until GPU work on retired spans finishes).
+2. One `mach_vm_remap` **per Stitch piece**.
+3. Each FIXED remap splits the allocation → **one VM region per piece**, kept for the run.
 
-Unit proof: `victory-metal` `stitch_of_n_pages_makes_about_n_vm_regions` (64 remaps → ~64 regions).
+Unit proof: `victory-metal` `stitch_of_n_pages_makes_about_n_vm_regions` (64 remaps → ~64 regions);
+`stitch_of_one_contiguous_run_is_about_one_region` (one remap of 64 pages → ≤2 regions).
 
-`title_alias` / `wrap_title_memory` over an already-mapped title VA adds **no** new anonymous regions (documented for #258; footprint unchanged through a 174 MiB wrap). Gapless multi-pool views were taking the Stitch path first, so the cheap wrap never ran for world arenas.
+### Why `resolve_view` fails for the world arena
 
-`VICTORY_TRACE_MEMORY` buffer lines now report:
+`PoolTable::resolve` refuses a range over a gap, two pools, or mappings that are not next to
+each other in the pool. The documented 174 MiB culling view is **three non-adjacent runs of one
+pool** → refusal reason **`pool mappings not adjacent`** (`PoolTable::resolve_refusal`; unit
+`a_two_run_pool_view_stitches_one_piece_per_run`).
 
-- pool mapping count
-- `N stitched with P pieces` vs `title wraps` (`pieces=0`)
+Gapless + mapped title VA still prefers `wrap_title_memory` (`pieces=0`). When that wrap is not
+taken, span logs `wrap_skip`:
 
-So a world log can show stitch piece count tracking the untagged region growth.
+| `wrap_skip` | meaning |
+|---|---|
+| `title_gap` | covering has a title-address hole |
+| `title_unmapped` | title VA not readable in this process (unit-test page-table keys) |
+| `title_wrap_refused` | Metal `newBufferWithBytesNoCopy` refused the range (multi-region VA) |
 
-## Fix
+`VICTORY_TRACE_MEMORY` buffer lines report stitch piece counts; span-make lines also log
+`resolve_refusal`, `wrap_skip`, `layout_pages`, and `pieces`.
 
-For a gapless covering whose title VA is mapped readable in this process, `span` uses `wrap_title_memory` on that VA (`pieces=0`). Unmapped / non-local title VAs (unit-test page-table keys) and gapped ranges still Stitch pool pointers.
+## Fix (`96298c38`)
 
-Test: `a_mapped_gapless_title_range_wraps_instead_of_stitching` (fails without the preference: two stitch pieces). Existing `a_two_pool_view_uses_pool_pointers_and_keeps_replaced_spans` still stitches fake VAs.
+Stitch pieces are **coalesced per contiguous same-pool run**, not per 64 KiB title page
+(`coalesce_span_pieces`). Bytes and order are unchanged: each run is still remapped at its
+title offset into one anonymous alias.
+
+| Case | pieces before | pieces after |
+|---|---:|---:|
+| 4 pages = 2 runs of 2 (unit) | 4 | **2** |
+| documented 174 MiB / 3 runs | ~2784 | **~3** (ASSUMED; world remeasure blocked) |
+| two pools, one page each | 2 | **2** (unchanged; `a_two_pool_view_…`) |
+
+Tests: `coalesce_span_pieces_joins_contiguous_pool_runs`,
+`a_two_run_pool_view_stitches_one_piece_per_run` (fails without coalesce: 4 pieces),
+`a_mapped_gapless_title_range_wraps_instead_of_stitching`,
+`a_two_pool_view_uses_pool_pointers_and_keeps_replaced_spans`,
+`heap_tests` + `mirror_tests` green (77 passed).
 
 ## After
 
 | Phase | untagged VM_ALLOCATE | regions | IOAccelerator | phys_footprint | notes |
 |---|---:|---:|---:|---:|---|
-| Before world (run 372) | 6361 MB | 86974 | 4038 MB | ~14 GB | given |
-| Load (this tip, ~75 s) | 160 MB | 373 | ~16 KB | ~0.3 GB | crashed before world |
+| Before world (372 / 373) | 6189–6361 MB | 80566–86974 | ~4038 MB | ~14 GB | given |
+| Load (this tip, ~12 s) | — | — | — | — | crashed before world |
 | After world (this tip) | — | — | — | — | **not measured** |
 
 ### World remeasure blocked
 
-Headless `x86_64-apple-darwin` victory on this tip (arm env + `VICTORY_LIFT_DIR=…/lift-arm64`, budget flags set) dies at ~+75 s / frame 0:
+Headless `x86_64-apple-darwin` victory on this tip with `runs/victory-manual.env` + texture budget
+flags still dies before world frames / span TRACE:
 
 ```
 VIctory: unhandled exception 0xc000001d at image+0x55ff714
 ```
 
-Same RVA as the earlier footprint-639 attempt on this branch (before the span change). No `memory by kind` / span lines; never reaches the world. Offline proof of the owning site and fix stands (Stitch region test + mapped wrap unit test).
+Same RVA as earlier footprint-639 attempts. Log shows no `memory by kind` / `resolve_refusal` /
+`title range over several` lines; never reaches the world. Offline proof of the owning site and
+run-coalesce fix stands (Stitch region tests + two-run unit test + heap/mirror green).
 
-Expect once a world run lands: stitch piece count near 0 on gapless arena views; untagged region count no longer scaling with streamed title pages from Stitch; IOAccelerator still bounded by the texture budget flags.
+Expect once a world run lands: `resolve_refusal=pool mappings not adjacent` on arena spans;
+`pieces` near the run count (handful), not `layout_pages`; untagged region count no longer
+scaling with streamed title pages from Stitch; IOAccelerator still bounded by the texture budget
+flags; 3 s frame stall clears if it was region/lock thrash from ~80k remaps.
