@@ -543,6 +543,7 @@ fn every_supported_instruction_form_matches_x86() {
             tables: Default::default(),
             extra: vec![],
             landing_pads: vec![],
+            entries: vec![],
         };
         let starts: std::collections::HashSet<u64> = [BASE + b as u64].into();
         let is_func = |va: u64| starts.contains(&va);
