@@ -49,6 +49,17 @@ Test: `a_mapped_gapless_title_range_wraps_instead_of_stitching` (fails without t
 | Phase | untagged VM_ALLOCATE | regions | IOAccelerator | phys_footprint | notes |
 |---|---:|---:|---:|---:|---|
 | Before world (run 372) | 6361 MB | 86974 | 4038 MB | ~14 GB | given |
-| After (this tip) | *pending remeasure* | | | | headless with budget + `VICTORY_TRACE_MEMORY=5` |
+| Load (this tip, ~75 s) | 160 MB | 373 | ~16 KB | ~0.3 GB | crashed before world |
+| After world (this tip) | — | — | — | — | **not measured** |
 
-Expect: stitch piece count near 0 on gapless arena views; untagged region count no longer scaling with streamed title pages from Stitch; IOAccelerator still bounded by the texture budget flags.
+### World remeasure blocked
+
+Headless `x86_64-apple-darwin` victory on this tip (arm env + `VICTORY_LIFT_DIR=…/lift-arm64`, budget flags set) dies at ~+75 s / frame 0:
+
+```
+VIctory: unhandled exception 0xc000001d at image+0x55ff714
+```
+
+Same RVA as the earlier footprint-639 attempt on this branch (before the span change). No `memory by kind` / span lines; never reaches the world. Offline proof of the owning site and fix stands (Stitch region test + mapped wrap unit test).
+
+Expect once a world run lands: stitch piece count near 0 on gapless arena views; untagged region count no longer scaling with streamed title pages from Stitch; IOAccelerator still bounded by the texture budget flags.
