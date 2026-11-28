@@ -482,6 +482,21 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);
+        let (mut at, mut len, mut offset) = (at, len, offset);
+        // Same predicate as resolve / read coalescing: join a predecessor that
+        // ends here in title address and continues in the same pool.
+        if len > 0
+            && let Some((&prev_at, prev)) = g.maps.range(..at).next_back()
+            && prev_at + prev.len == at
+            && prev.pool == pool.id
+            && prev.len > 0
+            && prev.offset + prev.len == offset
+        {
+            offset = prev.offset;
+            len += prev.len;
+            at = prev_at;
+            g.maps.remove(&prev_at);
+        }
         g.maps.insert(
             at,
             Map {
@@ -490,6 +505,24 @@ impl PoolObserver for PoolTable {
                 offset,
             },
         );
+        if len > 0
+            && let Some((&next_at, next)) = g.maps.range(at + 1..).next()
+            && at + len == next_at
+            && next.pool == pool.id
+            && next.len > 0
+            && offset + len == next.offset
+        {
+            let next_len = next.len;
+            g.maps.remove(&next_at);
+            g.maps.insert(
+                at,
+                Map {
+                    len: len + next_len,
+                    pool: pool.id,
+                    offset,
+                },
+            );
+        }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -568,6 +601,8 @@ mod tests {
         for i in 0..3 {
             t.mapped(0x7000_0000 + i * 0x1_0000, 0x1_0000, &p, 0x4_0000 + i * 0x1_0000);
         }
+        // Adjacent same-pool pages coalesce into one table entry (runs, not pages).
+        assert_eq!(t.mappings().1.len(), 1);
         // Over one boundary, and over all three.
         let (info, ptr) = t.resolve(0x7000_fff0, 0x20).unwrap();
         assert_eq!((info.id, ptr as usize), (1, p.base + 0x4_fff0));
@@ -578,6 +613,7 @@ mod tests {
         assert!(t.resolve(0x7000_0000, 0x3_0001).is_none());
         // The next title page shows the same pool, but not the bytes that follow in it.
         t.mapped(0x7003_0000, 0x1_0000, &p, 0x9_0000);
+        assert_eq!(t.mappings().1.len(), 2);
         assert!(t.resolve(0x7002_fff0, 0x20).is_none());
         assert!(t.resolve(0x7003_0000, 0x10).is_some());
         // The next title page shows another pool at the offset that would follow.
@@ -585,6 +621,37 @@ mod tests {
         assert!(t.resolve(0x7002_fff0, 0x20).is_none());
         // A length that wraps is refused, not followed.
         assert!(t.resolve(0x7000_0000, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn mapped_coalesces_adjacent_same_pool_runs_and_unmapped_splits_them() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        t.mapped(0x7000_0000, 0x1_0000, &p, 0x4_0000);
+        t.mapped(0x7002_0000, 0x1_0000, &p, 0x6_0000);
+        assert_eq!(t.mappings().1.len(), 2, "a hole keeps two runs");
+        // Filling the hole joins predecessor and successor into one run.
+        t.mapped(0x7001_0000, 0x1_0000, &p, 0x5_0000);
+        let maps = t.mappings().1;
+        assert_eq!(maps.len(), 1);
+        assert_eq!(
+            (maps[0].0, maps[0].1, maps[0].3),
+            (0x7000_0000, 0x3_0000, 0x4_0000)
+        );
+        // Unmap of the middle splits the coalesced run (split-on-unmap rule).
+        t.unmapped(0x7001_0000, 0x1_0000);
+        let maps = t.mappings().1;
+        assert_eq!(maps.len(), 2);
+        assert_eq!(
+            (maps[0].0, maps[0].1, maps[0].3),
+            (0x7000_0000, 0x1_0000, 0x4_0000)
+        );
+        assert_eq!(
+            (maps[1].0, maps[1].1, maps[1].3),
+            (0x7002_0000, 0x1_0000, 0x6_0000)
+        );
+        assert!(t.resolve(0x7000_fff0, 0x20).is_none());
     }
 
     #[test]
