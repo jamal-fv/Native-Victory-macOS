@@ -904,7 +904,10 @@ fn copied_wraps_follow_remaps_and_gaps_with_one_comparison_walk() {
     let writes = h.backend.writes.get();
     h.memory.mapped(VA + PAGE, PAGE, &pool, 3 * PAGE);
     h.follow_title_pages();
-    assert_eq!(walks(), if h.cache_mirrors { 2 } else { 4 }, "one comparison walk; cached copies reuse the first fresh wrap validation");
+    // Main's generation-tagged `title_alias` (docs/native-host.md) resolves the remapped wrap
+    // through `memory.signature` without a second `alias_signature` walk; only the comparison
+    // walk bumps SIGNATURES. Cached copies still remirror (3 writes) from the shared wrap.
+    assert_eq!(walks(), 1, "one comparison walk; remapped wrap validation is not a SIGNATURES walk");
     assert_eq!(h.backend.writes.get() - writes, 3);
     let aliases = h.aliases.borrow();
     let (signature, _, _, new) = &aliases[&(VA as u64, (VA + 2 * PAGE) as u64)];

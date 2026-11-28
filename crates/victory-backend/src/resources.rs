@@ -744,7 +744,7 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         row_pitch: usize,
         slice_pitch: usize,
     },
-    /// Level 0, slice 0 of one plane of a depth texture to (`to_texture`) or from a buffer, in
+    /// One plane of a depth texture at `mip` / `slice` to (`to_texture`) or from a buffer, in
     /// rows of `row_pitch` bytes: the depth plane as the texture has it (32-bit floats, or 16-bit
     /// normalised values), or with `stencil` the 8-bit stencil plane of a format that has one.
     /// How the native host moves a depth texture's contents to and from its writable twin.
@@ -755,6 +755,8 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         buffer: (&'a B::Buffer, *const u8),
         size: [usize; 2],
         row_pitch: usize,
+        mip: usize,
+        slice: usize,
     },
 }
 

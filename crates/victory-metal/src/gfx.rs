@@ -5,14 +5,14 @@
 //! (`IRDescriptorTableSetBuffer` / `SetTexture` / `SetSampler`, 24-byte entries), so no Apple header
 //! is needed at build time.
 
-use crate::backend::{ComputeBackend, Heaps, RootArgs};
+use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT};
 use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSRange;
+use objc2_foundation::{NSObjectProtocol, NSRange};
 use objc2_metal::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -22,7 +22,39 @@ use std::rc::Rc;
 pub(crate) type Res = Retained<ProtocolObject<dyn MTLResource>>;
 pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
 type HeapRef = (Res, Option<TextureObject>);
+type RawRes = NonNull<ProtocolObject<dyn MTLResource>>;
 type TextureViewKey = (usize, usize, usize, usize, usize, usize);
+
+const STAGE_BIT_VERTEX: u8 = 1;
+const STAGE_BIT_MESH: u8 = 2;
+const STAGE_BIT_FRAGMENT: u8 = 4;
+
+fn render_stages(bits: u8) -> MTLRenderStages {
+    let mut s = MTLRenderStages::empty();
+    if bits & STAGE_BIT_VERTEX != 0 {
+        s |= MTLRenderStages::Vertex;
+    }
+    if bits & STAGE_BIT_MESH != 0 {
+        s |= MTLRenderStages::Mesh;
+    }
+    if bits & STAGE_BIT_FRAGMENT != 0 {
+        s |= MTLRenderStages::Fragment;
+    }
+    s
+}
+
+/// Whether a heap allocation may be named `Read | Write` (UAV textures / buffers). SRV textures
+/// stay `Read` even when a range is marked writable, matching main's stored `can_write` bit.
+fn allocation_can_write(r: &ProtocolObject<dyn MTLResource>) -> bool {
+    if r.respondsToSelector(objc2::sel!(textureType)) {
+        // SAFETY: it answers `textureType`, so it is an MTLTexture.
+        let t: &ProtocolObject<dyn MTLTexture> =
+            unsafe { &*(r as *const ProtocolObject<dyn MTLResource> as *const ProtocolObject<dyn MTLTexture>) };
+        t.usage().contains(MTLTextureUsage::ShaderWrite)
+    } else {
+        true
+    }
+}
 
 const BUFFER_VIEWS: usize = 8192;
 const TEXTURE_VIEWS: usize = 64;
@@ -179,6 +211,21 @@ impl Heap {
             Some(dense) => dense.borrow().live(),
             None => self.alloc_counts.borrow().len(),
         }
+    }
+
+    /// Contiguous read-only and writable allocation pointer lists for unbounded bindless passes.
+    fn with_slices<R>(&self, f: impl FnOnce(&[RawRes], &[RawRes]) -> R) -> R {
+        let mut ro = Vec::new();
+        let mut rw = Vec::new();
+        self.each_allocation(|_, r| {
+            let ptr = NonNull::from(ProtocolObject::from_ref(&**r));
+            if allocation_can_write(r) {
+                rw.push(ptr);
+            } else {
+                ro.push(ptr);
+            }
+        });
+        f(&ro, &rw)
     }
 
     /// Each distinct allocation the entries name, with its raw pointer.
@@ -935,29 +982,144 @@ impl Metal {
         }
     }
 
-    /// Residency without sets: the heap buffer and each distinct allocation its entries name, once
-    /// per encoder (`named` holds the heaps this encoder was given; residency lasts the encoder).
-    /// Naming every entry at every draw cost a `useResource` per entry per draw, and the title fills
-    /// more entries as the world streams in, so frame time grew with play time.
-    fn use_heap_encoder(
+    /// Residency without sets (#382): name only what the encoder's draws/dispatches reach.
+    /// - No heap access → 0 resources.
+    /// - Bounded ranges → `heap.buf` (Read) plus deduplicated entry allocations via batched
+    ///   `useResources` (Read, or Read|Write for UAV ranges whose allocation can write).
+    /// - Unbounded (`all_stages != 0`) → RO/RW slices; non-`ShaderWrite` textures stay Read.
+    fn use_heaps_encoder<'a>(
         &self,
-        heap: &Heap,
-        named: &mut Vec<*const Heap>,
-        mut use_res: impl FnMut(&ProtocolObject<dyn MTLResource>),
+        cmds: impl Iterator<Item = (&'a Heaps<'a, Metal>, HeapAccess<'a>, u8)>,
+        has_fragment: bool,
+        mut use_batch: impl FnMut(&[RawRes], MTLResourceUsage, u8),
     ) {
-        if heap.set.is_some() || named.contains(&(heap as *const Heap)) {
-            return;
+        struct ResPlan<'a> {
+            heap: &'a Heap,
+            full_stages: u8,
+            full_writes: bool,
+            ranges: Vec<(usize, usize, bool, u8)>,
         }
-        named.push(heap);
-        use_res(ProtocolObject::from_ref(&*heap.buf));
-        let refs = heap.named_entries() as u64;
-        let allocations = heap.named_allocations() as u64;
-        heap.each_allocation(|_, r| use_res(r));
-        self.count(|c| {
-            c.heap_resources += 1 + allocations;
-            c.heap_entries = c.heap_entries.max(refs);
-            c.heap_allocations = c.heap_allocations.max(allocations);
-        });
+
+        let mut samplers: Vec<(&'a Heap, u8)> = Vec::new();
+        let mut resources: Vec<ResPlan<'a>> = Vec::new();
+        for (heaps, access, first_bit) in cmds {
+            if let Some(sh) = heaps.sampler
+                && sh.set.is_none()
+            {
+                let st = if has_fragment {
+                    first_bit | STAGE_BIT_FRAGMENT
+                } else {
+                    first_bit
+                };
+                match samplers.iter_mut().find(|(h, _)| std::ptr::eq(*h, sh)) {
+                    Some((_, s)) => *s |= st,
+                    None => samplers.push((sh, st)),
+                }
+            }
+            if let Some(rh) = heaps.resource
+                && rh.set.is_none()
+            {
+                let plan = match resources.iter_mut().find(|p| std::ptr::eq(p.heap, rh)) {
+                    Some(p) => p,
+                    None => {
+                        resources.push(ResPlan {
+                            heap: rh,
+                            full_stages: 0,
+                            full_writes: false,
+                            ranges: Vec::new(),
+                        });
+                        resources.last_mut().unwrap()
+                    }
+                };
+                if access.all_stages & STAGE_FIRST != 0 {
+                    plan.full_stages |= first_bit;
+                }
+                if has_fragment && access.all_stages & STAGE_FRAGMENT != 0 {
+                    plan.full_stages |= STAGE_BIT_FRAGMENT;
+                }
+                if access.all_stages != 0 {
+                    plan.full_writes |= access.all_writes;
+                }
+                for r in access.ranges {
+                    let start = r.start.min(rh.count);
+                    let end = r.end.min(rh.count);
+                    if start < end {
+                        let st = if has_fragment && r.fragment {
+                            STAGE_BIT_FRAGMENT
+                        } else {
+                            first_bit
+                        };
+                        plan.ranges.push((start, end, r.writes, st));
+                    }
+                }
+            }
+        }
+
+        for (sh, st) in samplers {
+            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&*sh.buf));
+            use_batch(std::slice::from_ref(&buf_ptr), MTLResourceUsage::Read, st);
+            self.count(|c| c.heap_resources += 1);
+        }
+
+        for plan in resources {
+            if plan.full_stages == 0 && plan.ranges.is_empty() {
+                continue;
+            }
+            let rh = plan.heap;
+            let buf_stages = plan
+                .ranges
+                .iter()
+                .fold(plan.full_stages, |acc, r| acc | r.3);
+            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&*rh.buf));
+            let refs_len = rh.named_entries() as u64;
+            let allocs_len = rh.named_allocations() as u64;
+
+            if plan.full_stages != 0 {
+                use_batch(
+                    std::slice::from_ref(&buf_ptr),
+                    MTLResourceUsage::Read,
+                    buf_stages,
+                );
+                rh.with_slices(|ro, rw| {
+                    if !ro.is_empty() {
+                        use_batch(ro, MTLResourceUsage::Read, plan.full_stages);
+                    }
+                    if !rw.is_empty() {
+                        let u = if plan.full_writes {
+                            MTLResourceUsage::Read | MTLResourceUsage::Write
+                        } else {
+                            MTLResourceUsage::Read
+                        };
+                        use_batch(rw, u, plan.full_stages);
+                    }
+                });
+                let overrides: Vec<_> = plan
+                    .ranges
+                    .into_iter()
+                    .filter(|r| (r.3 & !plan.full_stages) != 0 || (r.2 && !plan.full_writes))
+                    .collect();
+                if !overrides.is_empty() {
+                    emit_scoped_ranges(rh, overrides, None, &mut use_batch);
+                }
+                self.count(|c| {
+                    c.heap_resources += 1 + allocs_len;
+                    c.heap_entries = c.heap_entries.max(refs_len);
+                    c.heap_allocations = c.heap_allocations.max(allocs_len);
+                });
+            } else {
+                let distinct = emit_scoped_ranges(
+                    rh,
+                    plan.ranges,
+                    Some((buf_ptr, false, buf_stages)),
+                    &mut use_batch,
+                );
+                self.count(|c| {
+                    c.heap_resources += 1 + distinct;
+                    c.heap_entries = c.heap_entries.max(refs_len);
+                    c.heap_allocations = c.heap_allocations.max(allocs_len);
+                });
+            }
+        }
     }
 
     /// The static samplers of one stage's `layout`, if it declares any.
@@ -1020,7 +1182,6 @@ impl Metal {
         root: &RootArgs,
         heaps: &Heaps<'_, Metal>,
         statics: Option<&StaticSamplers>,
-        named: &mut Vec<*const Heap>,
     ) {
         let root = StaticSamplers::args(statics, &root.0);
         if !root.is_empty() {
@@ -1043,9 +1204,6 @@ impl Metal {
             if let Some(h) = h {
                 // SAFETY: a live buffer at an in-range slot.
                 unsafe { e.setBuffer_offset_atIndex(Some(&h.buf), 0, slot) };
-                self.use_heap_encoder(h, named, |r| {
-                    e.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write)
-                });
             }
         }
     }
@@ -1058,7 +1216,6 @@ impl Metal {
         object: Option<&RootArgs>,
         heaps: &Heaps<'_, Metal>,
         pipeline: &RenderPipeline,
-        named: &mut Vec<*const Heap>,
     ) {
         let mesh = pipeline.mesh.as_ref();
         let fragment = fragment.unwrap_or(root);
@@ -1111,17 +1268,89 @@ impl Metal {
                     }
                     e.setFragmentBuffer_offset_atIndex(Some(&h.buf), 0, slot);
                 }
-                self.use_heap_encoder(h, named, |r| {
-                    e.useResource_usage_stages(
-                        r,
-                        MTLResourceUsage::Read | MTLResourceUsage::Write,
-                        // A heap is named once per encoder, which may mix vertex and mesh draws.
-                        MTLRenderStages::Vertex | MTLRenderStages::Mesh | MTLRenderStages::Object | MTLRenderStages::Fragment,
-                    )
-                });
             }
         }
     }
+}
+
+fn emit_scoped_ranges(
+    rh: &Heap,
+    mut ranges: Vec<(usize, usize, bool, u8)>,
+    extra_first: Option<(RawRes, bool, u8)>,
+    use_batch: &mut impl FnMut(&[RawRes], MTLResourceUsage, u8),
+) -> u64 {
+    ranges.sort_unstable_by_key(|r| (r.0, r.1));
+    let mut merged: Vec<(usize, usize, bool, u8)> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(prev) = merged.last_mut() {
+            if prev.0 == r.0 && prev.1 == r.1 {
+                prev.2 |= r.2;
+                prev.3 |= r.3;
+                continue;
+            }
+            if prev.1 == r.0 && prev.2 == r.2 && prev.3 == r.3 {
+                prev.1 = r.1;
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    let mut items: Vec<(usize, RawRes, bool, u8)> = Vec::new();
+    for &(start, end, writes, st) in &merged {
+        for idx in start..end {
+            let entry = match &rh.dense {
+                Some(dense) => {
+                    let dense = dense.borrow();
+                    dense.get(idx).map(|(_, res, _)| {
+                        let raw = NonNull::from(ProtocolObject::from_ref(&**res));
+                        (raw, allocation_can_write(res))
+                    })
+                }
+                None => {
+                    let refs = rh.refs.borrow();
+                    refs.get(&idx).map(|r| {
+                        let raw = NonNull::from(ProtocolObject::from_ref(&*r.0));
+                        (raw, allocation_can_write(&r.0))
+                    })
+                }
+            };
+            if let Some((raw, can_write)) = entry {
+                items.push((raw.as_ptr() as usize, raw, writes && can_write, st));
+            }
+        }
+    }
+    items.sort_unstable_by_key(|x| x.0);
+    items.dedup_by(|b, a| {
+        if a.0 == b.0 {
+            a.2 |= b.2;
+            a.3 |= b.3;
+            true
+        } else {
+            false
+        }
+    });
+    let distinct = items.len() as u64;
+    if let Some((raw, w, st)) = extra_first {
+        items.push((raw.as_ptr() as usize, raw, w, st));
+    }
+    items.sort_unstable_by_key(|x| (x.2, x.3));
+    let mut batch: Vec<RawRes> = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        let (_, _, w, st) = items[i];
+        batch.clear();
+        while i < items.len() && items[i].2 == w && items[i].3 == st {
+            batch.push(items[i].1);
+            i += 1;
+        }
+        let usage = if w {
+            MTLResourceUsage::Read | MTLResourceUsage::Write
+        } else {
+            MTLResourceUsage::Read
+        };
+        use_batch(&batch, usage, st);
+    }
+    distinct
 }
 
 impl ResourceBackend for Metal {
@@ -3247,7 +3476,7 @@ impl Metal {
                         )
                     };
                 }
-                BlitOp::CopyDepthPlane { texture, stencil, to_texture, buffer, size: sz, row_pitch } => {
+                BlitOp::CopyDepthPlane { texture, stencil, to_texture, buffer, size: sz, row_pitch, mip, slice } => {
                     let format = texture.tex.pixelFormat();
                     let combined = format == MTLPixelFormat::Depth32Float_Stencil8;
                     let texel = match (format, *stencil) {
@@ -3257,8 +3486,10 @@ impl Metal {
                         _ => continue,
                     };
                     let at = off(buffer.0, buffer.1);
-                    if sz[0] > texture.tex.width()
-                        || sz[1] > texture.tex.height()
+                    let dims = tex_dims(&texture.tex, *mip);
+                    if !fits_region(&texture.tex, *mip, *slice, [0; 3], [sz[0], sz[1], 1])
+                        || sz[0] > dims[0]
+                        || sz[1] > dims[1]
                         || *row_pitch < sz[0] * texel
                         || *row_pitch % texel != 0
                         || at % 4 != 0
@@ -3272,7 +3503,7 @@ impl Metal {
                         (true, true) => MTLBlitOption::StencilFromDepthStencil,
                     };
                     let whole = size([sz[0], sz[1], 1]);
-                    // SAFETY: the region lies in level 0 of the texture and the rows in the buffer
+                    // SAFETY: the region lies in the named mip/slice and the rows in the buffer
                     // (checked above); the options name the plane of a combined format.
                     unsafe {
                         if *to_texture {
@@ -3283,16 +3514,16 @@ impl Metal {
                                 row_pitch * sz[1],
                                 whole,
                                 &texture.tex,
-                                0,
-                                0,
+                                *slice,
+                                *mip,
                                 origin([0, 0, 0]),
                                 options,
                             )
                         } else {
                             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                                 &texture.tex,
-                                0,
-                                0,
+                                *slice,
+                                *mip,
                                 origin([0, 0, 0]),
                                 whole,
                                 &buffer.0.buf,
@@ -3688,7 +3919,19 @@ impl Metal {
         {
             e.waitForFence(f);
         }
-        let mut named = Vec::new();
+        self.use_heaps_encoder(
+            dispatches
+                .iter()
+                .filter(|d| runs(d))
+                .map(|d| (&d.heaps, d.heap_access, STAGE_BIT_VERTEX)),
+            false,
+            |slice, usage, _stages| {
+                if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
+                    // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
+                    unsafe { e.useResources_count_usage(ptr, slice.len(), usage) };
+                }
+            },
+        );
         for d in dispatches.iter().filter(|d| runs(d)) {
             // Every indirect record goes through the gate: the count buffer's limit, and the most
             // groups a record may ask for.
@@ -3713,7 +3956,7 @@ impl Metal {
             for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
                 self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
             }
-            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut named);
+            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref());
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage(
                     ProtocolObject::from_ref(&*b.buf),
@@ -4017,7 +4260,48 @@ impl Metal {
         {
             e.waitForFence_beforeStages(f, MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh);
         }
-        let mut named = Vec::new();
+        let active_draw = |d: &Draw<'_, Metal>| -> Option<u8> {
+            let first_bit = match (d.pipeline.mesh.is_some(), d.call) {
+                (true, DrawCall::Mesh { .. }) => STAGE_BIT_MESH,
+                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects) => {
+                    STAGE_BIT_VERTEX
+                }
+                _ => return None,
+            };
+            if d.indirect.is_none() && empty_draw(&d.call) {
+                return None;
+            }
+            if d.pipeline.targetless != targetless {
+                return None;
+            }
+            if matches!(d.state.viewport, Some(v) if v.width <= 0.0 || v.height <= 0.0) {
+                return None;
+            }
+            let (tw, th) = rt_size;
+            if let Some([l, t, r, b]) = d.state.scissor {
+                let (l, t) = (l.clamp(0, tw as i32) as usize, t.clamp(0, th as i32) as usize);
+                let (r, b) = (r.clamp(0, tw as i32) as usize, b.clamp(0, th as i32) as usize);
+                if r <= l || b <= t {
+                    return None;
+                }
+            } else if tw == 0 || th == 0 {
+                return None;
+            }
+            Some(first_bit)
+        };
+        self.use_heaps_encoder(
+            rp.draws
+                .iter()
+                .filter_map(|d| active_draw(d).map(|fb| (&d.heaps, d.heap_access, fb))),
+            true,
+            |slice, usage, stage_bits| {
+                if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
+                    let stages = render_stages(stage_bits);
+                    // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
+                    unsafe { e.useResources_count_usage_stages(ptr, slice.len(), usage, stages) };
+                }
+            },
+        );
         let mut depth_set = false;
         let mut default_depth = None;
         for (k, d) in rp.draws.iter().enumerate() {
@@ -4131,7 +4415,7 @@ impl Metal {
                 continue;
             }
             e.setScissorRect(scissor);
-            self.bind_root_render(&e, &d.root, d.fragment_root.as_ref(), d.object_root.as_ref(), &d.heaps, d.pipeline, &mut named);
+            self.bind_root_render(&e, &d.root, d.fragment_root.as_ref(), d.object_root.as_ref(), &d.heaps, d.pipeline);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage_stages(

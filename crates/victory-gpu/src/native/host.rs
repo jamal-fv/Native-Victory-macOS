@@ -713,10 +713,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             View::Placed(unordered, _, d) => (*unordered, d),
             _ => return None,
         };
-        let (mip, plane) = if unordered { (d[2], d[3]) } else { (d[4], d[6]) };
-        if d[1] != 4 || mip != 0 {
-            return None;
-        }
+        // Texture2D (4) or Texture2DArray (5); any mip. Plane slice sits after the array fields
+        // on array views (UAV d[5], SRV d[8]), else at the 2D slot (UAV d[3], SRV d[6]).
+        let plane = match (unordered, d[1]) {
+            (true, 4) => d[3],
+            (true, 5) => d[5],
+            (false, 4) => d[6],
+            (false, 5) => d[8],
+            _ => return None,
+        };
         // Only these view formats can show a plane (the match below), and a view in a depth
         // format still registers its texture as before; checked first, so a colour texture's
         // view (most of a frame's image entries) does not read the title's resource description,
@@ -2429,12 +2434,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
                     self.unordered.borrow_mut().insert(resource);
                 }
+                // Twin plane views use the view's mip/slice range on the twin, not hardcoded mip0/slice0.
+                let (tex, format) = match &plane {
+                    Some((t, f)) => (t, Some(*f)),
+                    None => (tex, format),
+                };
                 match (mips, format) {
-                    _ if plane.is_some() => {
-                        let (texture, format) = plane.as_ref().expect("a plane");
-                        let v = self.backend.create_texture_view(texture, &ViewDesc { format: *format, mips: (0, 1), slices: (0, 1) })?;
-                        self.backend.write_texture(&heap.heap, index, &v, 0.0);
-                    }
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
                         let mips = super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips);
