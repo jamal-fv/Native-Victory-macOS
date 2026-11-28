@@ -94,4 +94,12 @@ export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
 cargo test -p victory-gpu -p victory-metal -p victory-platform -p victory-hle -j6 -- --test-threads=4
 ```
 
-Game was not run.
+```
+victory-hle:      606 passed; 0 failed; 15 ignored
+victory-gpu:      301 passed; 0 failed; 1 ignored (+ named reuse test ok)
+victory-metal:     76 passed; 0 failed; 1 ignored (+ mesh/render/resources ok)
+victory-platform:  10 + 12 passed
+consecutive_identical_dispatches_reuse_prep ... ok
+```
+
+Game was not run. Tip: `a238601c`.
