@@ -5337,6 +5337,9 @@ mod offlock_probe_tests {
             target_views: Vec::new(),
             gpu_written: false, used: 0,
             dropped: 0,
+            host_bytes: 0,
+            pool_origin: None,
+            last_named_epoch: 0,
         }
     }
 
