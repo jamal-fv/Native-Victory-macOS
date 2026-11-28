@@ -422,6 +422,9 @@ static volatile u32 store_gen;
 static __thread u32 tls_store_gen;
 static __thread u64 tls_last_page;
 static __thread int tls_last_hit;
+/* Last page this thread already opened (added / known in the open table) this generation.
+ * Invalidated only when tls_store_gen != store_gen — nothing else is written. */
+static __thread u64 tls_added_page;
 
 void rt_store_hook_install(RtDirtyFn dirty) { store_dirty_fn = dirty; }
 
@@ -497,12 +500,15 @@ void rt_note_store_n(u8 *p, u64 n) {
     tls_store_gen = store_gen;
     tls_last_page = ~(u64)0;
     tls_last_hit = 0;
+    tls_added_page = ~(u64)0;
   }
   if (!n) n = 1;
   u64 addr = (u64)(uintptr_t)p;
   u64 end = addr + n;
   u64 page = addr & ~store_page_mask;
   u64 last = (end - 1) & ~store_page_mask;
+  /* Already opened this generation: page is in the table; no open-add / dirty. */
+  if (page == last && page == tls_added_page) return;
   for (;;) {
     int hit;
     if (page == tls_last_page) hit = tls_last_hit;
@@ -511,7 +517,10 @@ void rt_note_store_n(u8 *p, u64 n) {
       tls_last_page = page;
       tls_last_hit = hit;
     }
-    if (hit && store_open_add(page) && store_dirty_fn) store_dirty_fn(page);
+    if (hit && page != tls_added_page) {
+      if (store_open_add(page) && store_dirty_fn) store_dirty_fn(page);
+      tls_added_page = page;
+    }
     if (page == last) break;
     page += store_page;
   }
