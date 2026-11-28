@@ -512,6 +512,8 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         host.close();
     }
+    #[cfg(target_os = "macos")]
+    crate::native::glue::finish_list(this);
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
