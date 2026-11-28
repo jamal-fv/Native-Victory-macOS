@@ -2288,7 +2288,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !matches!(decoded, Decoded::Buffer { .. }) {
             heap.title_views.borrow_mut().remove(&index);
         }
-        let mut remirror = Vec::new();
         match decoded {
             // A buffer view of address 0 (what D3D12 writes for a null view): the null view, and
             // mirrored like any other entry, whatever its size. Nothing is ever mapped at 0 here

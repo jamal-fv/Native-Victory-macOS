@@ -184,6 +184,8 @@ impl PoolTable {
                 (from < to).then(|| (from, to - from, m.pool, pool.base + m.offset + (from - at)))
             })
             .collect()
+    }
+
     /// Resolves the contiguous mapped prefix of `[addr, addr + len)`: returns
     /// [`ResolvedPrefix::Linear`] when all mapped pages up to `addr + len` (or the first unmapped
     /// gap) follow linearly in one pool, or [`ResolvedPrefix::Scattered`] with the mapped prefix

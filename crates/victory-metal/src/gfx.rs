@@ -2078,6 +2078,7 @@ impl Metal {
             std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
         });
         let completed_commit = committed.clone();
+        let owed_done = owed.clone();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
@@ -2121,10 +2122,10 @@ impl Metal {
                 }
             }
             if dropped || error.is_some() {
-                owed.recover();
+                owed_done.recover();
             }
-            owed.completed.store(true, std::sync::atomic::Ordering::Release);
-            owed.pay_refund();
+            owed_done.completed.store(true, std::sync::atomic::Ordering::Release);
+            owed_done.pay_refund();
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
