@@ -2845,19 +2845,92 @@ pub(super) struct ProbeResults {
 
 #[cfg(target_os = "macos")]
 pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
-    let mut scratch = Vec::new();
     let mut rounds = [Vec::new(), Vec::new()];
+    let parallel = super::parallel_host::enabled();
+    let threads = super::parallel_host::workers();
     for (round, entries) in jobs.rounds.into_iter().enumerate() {
-        let until = std::time::Instant::now() + PROBE_BUDGET;
-        for job in entries {
-            if rounds[round].len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until { break; }
-            let sample = if round == 0 {
-                ProbeSample::Hot(probe_hash(Some(&jobs.memory), job.at, job.size, Some(&job.layout), false, job.partial, &mut scratch))
-            } else { ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, &mut scratch)) };
-            rounds[round].push((job, sample));
+        if entries.is_empty() {
+            continue;
         }
-        #[cfg(target_os = "macos")]
-        victory_metal::frame_time::count(victory_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
+        let until = std::time::Instant::now() + PROBE_BUDGET;
+        // Bound how many we attempt so the parallel fan-out still respects the time budget.
+        let mut budgeted = Vec::with_capacity(entries.len().min(PROBE_JOBS));
+        for job in entries {
+            if budgeted.len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until {
+                break;
+            }
+            budgeted.push(job);
+            if budgeted.len() >= PROBE_JOBS {
+                break;
+            }
+        }
+        let memory = &jobs.memory;
+        let samples = if parallel && budgeted.len() > 1 {
+            let n = budgeted.len();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let done = std::sync::Mutex::new(Vec::with_capacity(n));
+            let work = || {
+                let mut scratch = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let job = &budgeted[i];
+                    let sample = if round == 0 {
+                        ProbeSample::Hot(probe_hash(
+                            Some(memory),
+                            job.at,
+                            job.size,
+                            Some(&job.layout),
+                            false,
+                            job.partial,
+                            &mut scratch,
+                        ))
+                    } else {
+                        ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, &mut scratch))
+                    };
+                    done.lock().unwrap_or_else(|e| e.into_inner()).push((i, sample));
+                }
+            };
+            let workers = threads.min(n).max(1);
+            std::thread::scope(|s| {
+                for _ in 1..workers {
+                    let _ = std::thread::Builder::new()
+                        .name("victory probe read".into())
+                        .spawn_scoped(s, &work);
+                }
+                work();
+            });
+            let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+            done.sort_by_key(|&(i, _)| i);
+            done.into_iter().map(|(_, s)| s).collect::<Vec<_>>()
+        } else {
+            let mut scratch = Vec::new();
+            budgeted
+                .iter()
+                .map(|job| {
+                    if round == 0 {
+                        ProbeSample::Hot(probe_hash(
+                            Some(memory),
+                            job.at,
+                            job.size,
+                            Some(&job.layout),
+                            false,
+                            job.partial,
+                            &mut scratch,
+                        ))
+                    } else {
+                        ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, &mut scratch))
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        rounds[round] = budgeted.into_iter().zip(samples).collect();
+        victory_metal::frame_time::count(
+            victory_metal::frame_time::Metric::ProbeReads,
+            rounds[round].len() as u64,
+        );
     }
     ProbeResults { serial: jobs.serial, rounds }
 }
@@ -2907,8 +2980,6 @@ pub(super) struct Prepared {
     took: std::time::Duration,
 }
 
-/// Threads a submission's textures are read on (the submitting thread is one of them).
-const SYNC_THREADS: usize = 6;
 /// Texture memory read at a time: its detiled copy is held until it is uploaded.
 const SYNC_BATCH: usize = 256 << 20;
 
@@ -2982,6 +3053,8 @@ impl Job {
 /// sync and needs nothing of the host, so it runs without the host's lock, on a few threads.
 pub(super) fn prepare(jobs: &[Job]) -> Prepared {
     let started = std::time::Instant::now();
+    // Each worker keeps its own scratch; map_collect would share one `f` without per-thread state.
+    let threads = super::parallel_host::prepare_threads(jobs.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
     let work = || {
@@ -2993,13 +3066,18 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
             done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
         }
     };
-    std::thread::scope(|s| {
-        for _ in 1..SYNC_THREADS.min(jobs.len()) {
-            // Without the thread, the others (this one at least) read its share.
-            let _ = std::thread::Builder::new().name("victory texture read".into()).spawn_scoped(s, work);
-        }
+    if threads <= 1 || jobs.len() <= 1 {
         work();
-    });
+    } else {
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                let _ = std::thread::Builder::new()
+                    .name("victory texture read".into())
+                    .spawn_scoped(s, &work);
+            }
+            work();
+        });
+    }
     let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
     done.sort_by_key(|&(i, _)| i);
     Prepared { ready: done.into_iter().map(|(_, r)| r).collect(), took: started.elapsed() }
