@@ -2534,7 +2534,44 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             SyncCost { probe: [hot - started, hot.elapsed()], hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
         }
         let unloaded = std::mem::take(&mut self.unloaded);
-        self.jobs(keys_to_sync(&unloaded, &dirty))
+        self.jobs(self.filter_change_proportional(keys_to_sync(&unloaded, &dirty), &unloaded))
+    }
+
+    /// Staging ranges the platform write watch may arm: `(key, start, end)` from watched textures.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn texture_watch_ranges(&self) -> Vec<(usize, usize, usize)> {
+        watch(|w| {
+            w.entries
+                .iter()
+                .map(|(&key, &(at, size, _, _))| (key, at, at.saturating_add(size)))
+                .collect()
+        })
+    }
+
+    /// Drop already-uploaded keys whose armed staging has no write-fault page (arm64 change signal).
+    fn filter_change_proportional(
+        &self,
+        keys: Vec<usize>,
+        unloaded: &HashSet<usize>,
+    ) -> Vec<usize> {
+        if !super::change_proportional::textures_ok() {
+            return keys;
+        }
+        keys.into_iter()
+            .filter(|key| {
+                if unloaded.contains(key) {
+                    return true;
+                }
+                let Some(t) = self.textures.get(key) else {
+                    return true;
+                };
+                !super::change_proportional::skip_clean_texture(
+                    *key,
+                    t.info.memory as usize,
+                    t.info.size,
+                )
+            })
+            .collect()
     }
 
     fn begin_sync(&mut self) -> std::collections::HashSet<usize> {
@@ -2559,7 +2596,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn probe_jobs(&mut self) -> (Vec<Job>, ProbeJobs) {
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
-        let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
+        let initial = self.jobs(self.filter_change_proportional(keys_to_sync(&unloaded, &dirty), &unloaded));
         let serial = self.sync_serial;
         self.hot_keys.retain(|key| {
             let Some(t) = self.textures.get_mut(key) else { return false };
