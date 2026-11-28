@@ -8,22 +8,36 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSCopying, NSString, NSURL};
 use objc2_metal::*;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+
+enum Job {
+    Add {
+        what: &'static str,
+        add: Box<dyn FnOnce(&Archive) -> bool + Send>,
+    },
+    /// Drain prior adds, write the file if needed, then signal (tests / drop).
+    Flush(mpsc::Sender<()>),
+    Quit,
+}
 
 pub(crate) struct Archive {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
     list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
     path: std::path::PathBuf,
     added: AtomicU32,
-    /// Held for writing to add a pipeline, for reading to look one up or to write the file.
     /// Guess: Apple does not say an archive may be added to while another thread uses it.
     changing: RwLock<()>,
+    /// Adds used to run on the compile thread `within` waits for; a save's read lock then held
+    /// that thread (and the frame) for the serialize. Queued here instead.
+    jobs: Mutex<Vec<Job>>,
+    wake: Condvar,
 }
 
 // SAFETY: Metal's devices and archives may be used from any thread; `changing` orders the adds.
@@ -34,7 +48,6 @@ unsafe impl Sync for Archive {}
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 impl Archive {
-    /// The archive for this GPU, if libraries are kept on disk.
     pub(crate) fn open(dev: &Dev) -> Option<Arc<Archive>> {
         Self::open_in(dev, crate::disk::dir()?)
     }
@@ -57,15 +70,19 @@ impl Archive {
             }
         };
         let list = NSArray::from_retained_slice(&[archive.clone()]);
-        let archive = Arc::new(Archive { archive, list, path, added: AtomicU32::new(0), changing: RwLock::new(()) });
-        let weak = Arc::downgrade(&archive);
-        let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
-            loop {
-                std::thread::sleep(SAVE_EVERY);
-                let Some(a) = weak.upgrade() else { return };
-                a.save();
-            }
+        let archive = Arc::new(Archive {
+            archive,
+            list,
+            path,
+            added: AtomicU32::new(0),
+            changing: RwLock::new(()),
+            jobs: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
         });
+        let weak = Arc::downgrade(&archive);
+        let _ = std::thread::Builder::new()
+            .name("pipeline-archive".into())
+            .spawn(move || Archive::worker(weak));
         Some(archive)
     }
 
@@ -73,17 +90,94 @@ impl Archive {
         self.changing.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Counts a pipeline `add` put in the archive.
-    fn add(&self, what: &str, add: impl FnOnce() -> bool) {
-        let started = Instant::now();
-        let _changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
-        if add() {
-            self.added.fetch_add(1, Ordering::Relaxed);
+    fn worker(weak: std::sync::Weak<Archive>) {
+        let mut next_save = Instant::now() + SAVE_EVERY;
+        loop {
+            let Some(a) = weak.upgrade() else {
+                return;
+            };
+            let mut jobs = a.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let batch = loop {
+                if !jobs.is_empty() {
+                    let batch = std::mem::take(&mut *jobs);
+                    drop(jobs);
+                    break batch;
+                }
+                let now = Instant::now();
+                if now >= next_save {
+                    next_save = now + SAVE_EVERY;
+                    drop(jobs);
+                    a.write_file();
+                    break Vec::new();
+                }
+                let (j, _) = a
+                    .wake
+                    .wait_timeout(jobs, next_save.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                jobs = j;
+                if weak.upgrade().is_none() {
+                    return;
+                }
+            };
+            for job in batch {
+                match job {
+                    Job::Quit => return,
+                    Job::Flush(done) => {
+                        a.write_file();
+                        let _ = done.send(());
+                    }
+                    Job::Add { what, add } => {
+                        let started = Instant::now();
+                        let _changing = a.changing.write().unwrap_or_else(|e| e.into_inner());
+                        if add(&a) {
+                            a.added.fetch_add(1, Ordering::Relaxed);
+                        }
+                        note(started, what);
+                    }
+                }
+            }
         }
-        note(started, what);
     }
 
-    /// The pipeline of `d`: from the archive, else compiled and added.
+    fn add(&self, what: &'static str, add: impl FnOnce(&Archive) -> bool + Send + 'static) {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Job::Add {
+                what,
+                add: Box::new(add),
+            });
+        self.wake.notify_one();
+    }
+
+    /// Waits until queued adds have run and the file is written (tests / drop).
+    fn save(&self) {
+        let (tx, rx) = mpsc::channel();
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Job::Flush(tx));
+        self.wake.notify_one();
+        let _ = rx.recv_timeout(Duration::from_secs(60));
+    }
+
+    fn write_file(&self) {
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        if self.added.swap(0, Ordering::Relaxed) == 0 {
+            return;
+        }
+        let started = Instant::now();
+        let _reading = self.read();
+        let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
+        if self.archive.serializeToURL_error(&url(&tmp)).is_err()
+            || std::fs::rename(&tmp, &self.path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        note(started, "pipeline archive written");
+    }
+
     pub(crate) fn render(
         &self,
         dev: &Dev,
@@ -102,19 +196,24 @@ impl Archive {
             return Ok(p);
         }
         drop(reading);
-        // No archive to look in this time: the miss is known, and the compile would read the
-        // archive without holding `changing`.
         d.setBinaryArchives(None);
         let p = compile_render(dev, d, crash_key)?;
-        self.add("render pipeline added to the archive", || {
-            self.archive.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
+        let desc = Sendable(d.copy());
+        self.add("render pipeline added to the archive", move |a| {
+            let desc = desc;
+            a.archive
+                .addRenderPipelineFunctionsWithDescriptor_error(&desc.0)
+                .is_ok()
         });
         Ok(p)
     }
 
-    /// As [`Self::render`], for a mesh pipeline. Without this each run compiled every mesh pipeline
-    /// again on the frame that first draws with it: seconds each at the first frame of the world.
-    pub(crate) fn mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
+    pub(crate) fn mesh(
+        &self,
+        dev: &Dev,
+        d: &MTLMeshRenderPipelineDescriptor,
+        crash_key: &str,
+    ) -> Result<RenderPso, String> {
         let started = Instant::now();
         if let Some(p) = self.archived_mesh(dev, d) {
             note(started, "mesh pipeline from the archive");
@@ -122,8 +221,12 @@ impl Archive {
         }
         d.setBinaryArchives(None);
         let p = compile_mesh(dev, d, crash_key)?;
-        self.add("mesh pipeline added to the archive", || {
-            self.archive.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
+        let desc = Sendable(d.copy());
+        self.add("mesh pipeline added to the archive", move |a| {
+            let desc = desc;
+            a.archive
+                .addMeshRenderPipelineFunctionsWithDescriptor_error(&desc.0)
+                .is_ok()
         });
         Ok(p)
     }
@@ -139,7 +242,6 @@ impl Archive {
         .ok()
     }
 
-    /// As [`Self::render`], for a compute function.
     pub(crate) fn compute(
         &self,
         dev: &Dev,
@@ -160,34 +262,25 @@ impl Archive {
         drop(reading);
         d.setBinaryArchives(None);
         let p = compile_compute(dev, d, crash_key)?;
-        self.add("compute pipeline added to the archive", || {
-            self.archive.addComputePipelineFunctionsWithDescriptor_error(d).is_ok()
+        let desc = Sendable(d.copy());
+        self.add("compute pipeline added to the archive", move |a| {
+            let desc = desc;
+            a.archive
+                .addComputePipelineFunctionsWithDescriptor_error(&desc.0)
+                .is_ok()
         });
         Ok(p)
     }
-
-    /// Writes the archive back (to a temporary name, then renamed) if pipelines were added.
-    fn save(&self) {
-        // One writer at a time: the temporary name is the process's.
-        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-        if self.added.swap(0, Ordering::Relaxed) == 0 {
-            return;
-        }
-        let started = Instant::now();
-        let _reading = self.read();
-        let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
-        if self.archive.serializeToURL_error(&url(&tmp)).is_err() || std::fs::rename(&tmp, &self.path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        note(started, "pipeline archive written");
-    }
-
 }
 
 impl Drop for Archive {
     fn drop(&mut self) {
         self.save();
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Job::Quit);
+        self.wake.notify_one();
     }
 }
 
@@ -204,10 +297,8 @@ const COMPILE_DEADLINE: Duration = Duration::from_secs(60);
 type RenderPso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 type ComputePso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
-/// Metal objects handed to the compile thread: Metal's devices, descriptors and pipeline states
-/// may be used from any thread.
 pub(crate) struct Sendable<T>(pub(crate) T);
-// SAFETY: as above; only the compile thread uses them once moved.
+// SAFETY: Metal objects may be used from any thread; only the owning job uses them once moved.
 unsafe impl<T> Send for Sendable<T> {}
 
 fn compile_with_deadline<P: 'static>(
@@ -230,11 +321,11 @@ fn compile_with_deadline<P: 'static>(
     r
 }
 
-/// Compiles the render pipeline `d` on a thread of its own, waiting at most `COMPILE_DEADLINE`.
-/// A compile that ends in a compiler crash, in time or after, is remembered under `crash_key`
-/// ([`crate::disk::remember_crash`]), so later runs refuse it at once.
-pub(crate) fn compile_render(dev: &Dev, d: &MTLRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
-    use objc2_foundation::NSCopying;
+pub(crate) fn compile_render(
+    dev: &Dev,
+    d: &MTLRenderPipelineDescriptor,
+    crash_key: &str,
+) -> Result<RenderPso, String> {
     let job = Sendable((dev.clone(), d.copy()));
     compile_with_deadline("render pipeline compiled", crash_key, move || {
         let job = job;
@@ -244,39 +335,47 @@ pub(crate) fn compile_render(dev: &Dev, d: &MTLRenderPipelineDescriptor, crash_k
     })
 }
 
-/// As [`compile_render`], for a mesh render pipeline descriptor.
-pub(crate) fn compile_mesh(dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
-    use objc2_foundation::NSCopying;
+pub(crate) fn compile_mesh(
+    dev: &Dev,
+    d: &MTLMeshRenderPipelineDescriptor,
+    crash_key: &str,
+) -> Result<RenderPso, String> {
     let job = Sendable((dev.clone(), d.copy()));
     compile_with_deadline("mesh pipeline compiled", crash_key, move || {
         let job = job;
         let (dev, d) = &job.0;
-        dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(d, MTLPipelineOption::None, None)
-            .map_err(|e| e.localizedDescription().to_string())
+        dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
+            d,
+            MTLPipelineOption::None,
+            None,
+        )
+        .map_err(|e| e.localizedDescription().to_string())
     })
 }
 
-/// As [`compile_render`], for a compute pipeline descriptor.
-pub(crate) fn compile_compute(dev: &Dev, d: &MTLComputePipelineDescriptor, crash_key: &str) -> Result<ComputePso, String> {
-    use objc2_foundation::NSCopying;
+pub(crate) fn compile_compute(
+    dev: &Dev,
+    d: &MTLComputePipelineDescriptor,
+    crash_key: &str,
+) -> Result<ComputePso, String> {
     let job = Sendable((dev.clone(), d.copy()));
     compile_with_deadline("compute pipeline compiled", crash_key, move || {
         let job = job;
         let (dev, d) = &job.0;
-        dev.newComputePipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::None, None)
-            .map_err(|e| e.localizedDescription().to_string())
+        dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+            d,
+            MTLPipelineOption::None,
+            None,
+        )
+        .map_err(|e| e.localizedDescription().to_string())
     })
 }
 
-/// Whether `error`, the text of a pipeline that would not compile, is Metal's compiler dying on
-/// the pipeline (its service crashed and the compile was retried, or it reported an internal
-/// error) rather than a shader or a pipeline state the host cannot run. The first kind is the
-/// pipeline's fault and worth remembering and retrying later; the second is the translation's.
 pub fn is_compiler_crash(error: &str) -> bool {
-    error.contains("XPC_ERROR_CONNECTION_INTERRUPTED") || error.contains("Compiler encountered an internal error")
+    error.contains("XPC_ERROR_CONNECTION_INTERRUPTED")
+        || error.contains("Compiler encountered an internal error")
 }
 
-/// Logs slow pipeline work, as `msc` does a slow conversion: the frame's thread waits for it.
 fn note(started: Instant, what: &str) {
     let ms = started.elapsed().as_millis();
     if ms >= 20 {
@@ -292,7 +391,6 @@ fn remember_crash<T>(r: &Result<T, String>, key: &str) {
     }
 }
 
-/// `f`'s result if it comes within `deadline`; else `None`, and `late` gets it when it comes.
 fn with_deadline<T: Send + 'static>(
     deadline: Duration,
     f: impl FnOnce() -> T + Send + 'static,
@@ -315,7 +413,6 @@ fn with_deadline<T: Send + 'static>(
         Ok(r) => Some(r),
         Err(_) => {
             *gave_up.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            // The result may have been sent between the timeout and the flag.
             rx.try_recv().ok()
         }
     }
@@ -350,11 +447,15 @@ mod tests {
     #[test]
     fn recognizes_reported_metal_compiler_failures() {
         assert!(is_compiler_crash("Compiler encountered an internal error"));
-        assert!(is_compiler_crash("Compilation failed: Compiler encountered an internal error."));
+        assert!(is_compiler_crash(
+            "Compilation failed: Compiler encountered an internal error."
+        ));
         assert!(is_compiler_crash(
             "Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED"
         ));
-        assert!(!is_compiler_crash("Fragment input mismatching vertex shader output type"));
+        assert!(!is_compiler_crash(
+            "Fragment input mismatching vertex shader output type"
+        ));
         assert!(!is_compiler_crash("not enough memory to create pipeline"));
     }
 
@@ -375,26 +476,38 @@ mod tests {
             }
             fragment float4 test_fragment() { return float4(0.0, 1.0, 0.0, 1.0); }
         "#;
-        let library = dev.newLibraryWithSource_options_error(&NSString::from_str(source), None).expect("test shaders");
+        let library = dev
+            .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+            .expect("test shaders");
         let d = MTLMeshRenderPipelineDescriptor::new();
         // SAFETY: the functions are of the stages they are set as; the descriptor has attachment 0.
         unsafe {
-            d.setMeshFunction(library.newFunctionWithName(&NSString::from_str("test_mesh")).as_deref());
-            d.setFragmentFunction(library.newFunctionWithName(&NSString::from_str("test_fragment")).as_deref());
-            d.colorAttachments().objectAtIndexedSubscript(0).setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            d.setMeshFunction(
+                library
+                    .newFunctionWithName(&NSString::from_str("test_mesh"))
+                    .as_deref(),
+            );
+            d.setFragmentFunction(
+                library
+                    .newFunctionWithName(&NSString::from_str("test_fragment"))
+                    .as_deref(),
+            );
+            d.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
         }
         d
     }
 
-    /// A mesh pipeline is compiled once: a later run finds it in the archive's file.
     #[test]
     fn a_mesh_pipeline_is_kept_in_the_archive() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = MTLCreateSystemDefaultDevice() else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
         assert!(first.archived_mesh(&dev, &mesh_descriptor(&dev)).is_none());
         first.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
-        // Written here, not left to the drop: the writing thread may hold the archive just then.
         first.save();
         drop(first);
         let second = Archive::open_in(&dev, dir.path()).unwrap();
@@ -403,8 +516,12 @@ mod tests {
 
     #[test]
     fn compute_archive_hits_after_flush_across_reloaded_libraries() {
-        let Some(m) = crate::metal::Metal::new().ok() else { return };
-        let Some(msc) = m.msc().ok() else { return };
+        let Some(m) = crate::metal::Metal::new().ok() else {
+            return;
+        };
+        let Some(msc) = m.msc().ok() else {
+            return;
+        };
         let affine = include_bytes!("../tests/affine.dxil");
         let (_, lib) = msc.convert(affine, None).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -417,13 +534,10 @@ mod tests {
 
         let a1 = Archive::open_in(&m.dev, dir.path()).unwrap();
         a1.compute(&m.dev, &d1, "affine").unwrap();
-        // What the `pipeline-archive` thread does every `SAVE_EVERY`, with no drop (`Title` is in a static).
         a1.save();
         assert_eq!(a1.added.load(Ordering::Relaxed), 0);
         assert!(a1.path.exists());
 
-        // Reload the converted metallib from a fresh temporary URL (as a second run does)
-        // and verify FailOnBinaryArchiveMiss hits on the reopened archive.
         let l2 = crate::metal::load_library(&m.dev, &lib).unwrap();
         let name2 = l2.functionNames().iter().next().unwrap();
         let f2 = l2.newFunctionWithName(&name2).unwrap();
@@ -437,6 +551,6 @@ mod tests {
                 MTLPipelineOption::FailOnBinaryArchiveMiss,
                 None,
             )
-            .expect("reopened archive should hit FailOnBinaryArchiveMiss");
+            .expect("archive hit after flush");
     }
 }
