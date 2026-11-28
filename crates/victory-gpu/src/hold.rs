@@ -238,6 +238,17 @@ impl<S> Held<S> {
         self.queues.iter().any(|(q, items)| *q == queue && !items.is_empty())
     }
 
+    /// Kind of the head item on `queue`, for stall lines (`segment` / `signal` / `fence_wait`).
+    pub(crate) fn head_kind(&self, queue: usize) -> Option<&'static str> {
+        self.queues.iter().find(|(q, _)| *q == queue).and_then(|(_, items)| {
+            match items.front()? {
+                (Item::Segment(..), ..) => Some("segment"),
+                (Item::Signal(..), ..) => Some("signal"),
+                (Item::FenceWait(..), ..) => Some("fence_wait"),
+            }
+        })
+    }
+
     /// Releases work held longer than `limit` at the heads of blocked
     /// queues, as if its waits held: the count of segments forced.
     // shortcut: a safety valve against waits nothing will satisfy (a write
