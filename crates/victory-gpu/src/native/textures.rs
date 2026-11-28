@@ -2796,10 +2796,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     } else {
                         w.partial.remove(&key);
                     }
-                    // What the scanner reported while this was read is this same content.
-                    if w.seen.insert(key, hash) == Some(hash) {
-                        w.dirty.remove(&key);
-                    }
+                    // Host holds `hash`: clear dirty even on the first insert (else prepare re-hashes).
+                    w.seen.insert(key, hash);
+                    w.dirty.remove(&key);
                 }
             }
         });
@@ -3913,10 +3912,38 @@ mod tests {
         assert_eq!(dirty_this_round(&w), [1].into());
         bytes[0] = 4;
         // A submission read it meanwhile (`sync_apply`).
-        watch_in(&w, |w| w.seen.insert(1, content_hash(&bytes)));
+        watch_in(&w, |w| {
+            w.seen.insert(1, content_hash(&bytes));
+            w.dirty.remove(&1);
+        });
         assert!(dirty_this_round(&w).is_empty());
         bytes[0] = 5;
         assert_eq!(dirty_this_round(&w), [1].into());
+    }
+
+    /// First upload must clear `dirty` (insert into empty `seen` used to leave it set).
+    #[test]
+    fn submission_seen_clears_dirty_on_first_upload() {
+        let bytes = [9u8; 16];
+        let entry = (bytes.as_ptr() as usize, bytes.len(), false, 0);
+        let hash = content_hash(&bytes);
+        let w = Watched::new(Some(Watch {
+            entries: [(1, entry)].into(),
+            pools: Default::default(),
+            dirty: [1].into(),
+            seen: Default::default(),
+            partial: Default::default(),
+            epoch: Default::default(),
+        }));
+        watch_in(&w, |w| {
+            *w.epoch.entry(1).or_default() += 1;
+            w.seen.insert(1, hash);
+            w.dirty.remove(&1);
+        });
+        let mut buf = [0u8; 64];
+        scan_round(&w, &mut buf);
+        let dirty = watch_in(&w, |w| std::mem::take(&mut w.dirty));
+        assert!(dirty.is_empty(), "scanner must not re-report content a submission already held");
     }
 
     /// A render target released and made again under the same key (an object's address is used
@@ -4608,6 +4635,34 @@ mod content_hash_tests {
         h.update(&bytes[2..5]);
         h.update(&bytes[5..]);
         assert_eq!(h.finalize(), content_hash(&bytes));
+    }
+
+    /// Synthetic load-window hash rates (host change-detection path). Not a game run.
+    #[test]
+    fn content_hash_rate_on_a_synthetic_buffer() {
+        let buf = vec![0x5Au8; 16 << 20];
+        let n = 8;
+        let time = |mut f: Box<dyn FnMut()>| {
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                f();
+            }
+            t0.elapsed()
+        };
+        let content = time(Box::new(|| {
+            let _ = content_hash(&buf);
+        }));
+        let blake = time(Box::new(|| {
+            let _ = blake3::hash(&buf);
+        }));
+        let bytes = (buf.len() * n) as f64;
+        let mib_s = |d: std::time::Duration| (bytes / d.as_secs_f64()) / (1024.0 * 1024.0);
+        eprintln!(
+            "hash bench 16 MiB × {n}: content={:.0} MiB/s blake3={:.0} MiB/s",
+            mib_s(content),
+            mib_s(blake)
+        );
+        assert!(content.as_nanos() > 0 && blake.as_nanos() > 0);
     }
 }
 
