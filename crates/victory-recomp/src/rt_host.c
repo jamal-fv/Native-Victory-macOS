@@ -399,12 +399,15 @@ void rt_resume_enter(Cpu *c) {
 }
 
 static RtFaultHook fault_hook;
+static RtWatchHook watch_hook;
 static __thread RtFault fault_info;
 static struct sigaction old_action[32];
 static int is_unit_dylib(const void *base) {
   for (unsigned i = 0; i < n_images; i++) if (images[i].dylib == base) return 1;
   return 0;
 }
+
+void rt_watch_install(RtWatchHook hook) { watch_hook = hook; }
 
 /* Runs on the faulting thread after the signal handler returned into it: the stack is the thread's own, below the
  * fault. The guest's rsp is what the last spill says; frames for callbacks go well below it. */
@@ -479,6 +482,12 @@ static void on_fault(int sig, siginfo_t *si, void *uctx) {
   ucontext_t *uc = uctx;
   u64 pc = uc->uc_mcontext->__ss.__pc, sp = uc->uc_mcontext->__ss.__sp;
   Dl_info di;
+  /* Write watch: reopen + retry before SEH. Do not require ESR WnR (SIGBUS may omit it). */
+  if ((sig == SIGSEGV || sig == SIGBUS) && watch_hook) {
+    u64 addr = (u64)(uintptr_t)si->si_addr;
+    if (!addr) addr = uc->uc_mcontext->__es.__far;
+    if (watch_hook(addr, pc)) return;
+  }
   /* Ours only if lifted code (this dylib) was running on a guest call. */
   if (rt_run && fault_hook && dladdr((void *)pc, &di) && is_unit_dylib(di.dli_fbase)) {
     /* Soft-skip host null before SEH (no-pad lifts → rt_resume trap). */

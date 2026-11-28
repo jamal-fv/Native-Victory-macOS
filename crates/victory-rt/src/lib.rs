@@ -122,6 +122,7 @@ struct Rt {
     init: Init,
     cur_import: CurImport,
     fault_install: FaultInstall,
+    watch_install: WatchInstall,
     resume: Resume,
     image_add: ImageAdd,
     image_of_pc: ImageOfPc,
@@ -130,6 +131,7 @@ struct Rt {
 type ImageAdd = unsafe extern "C" fn(*mut u8, u64, *const c_void);
 type ImageOfPc = unsafe extern "C" fn(u64) -> u64;
 type FaultInstall = unsafe extern "C" fn(unsafe extern "C" fn(*const Fault));
+type WatchInstall = unsafe extern "C" fn(unsafe extern "C" fn(u64, u64) -> i32);
 type Resume = unsafe extern "C" fn(*const u64, *const [u8; 16], u64, u64) -> !;
 type CallbackContext = unsafe extern "C" fn(u64, *mut Cpu, *mut u64, *mut u64) -> i32;
 type Init = unsafe extern "C" fn(*mut u8, u64);
@@ -280,6 +282,7 @@ pub fn open(dylib: &Path) -> Result<()> {
             init: std::mem::transmute::<*mut c_void, Init>(sym("rt_init")?),
             cur_import: std::mem::transmute::<*mut c_void, CurImport>(sym("rt_current_import")?),
             fault_install: std::mem::transmute::<*mut c_void, FaultInstall>(sym("rt_fault_install")?),
+            watch_install: std::mem::transmute::<*mut c_void, WatchInstall>(sym("rt_watch_install")?),
             resume: std::mem::transmute::<*mut c_void, Resume>(sym("rt_resume")?),
             image_add: std::mem::transmute::<*mut c_void, ImageAdd>(sym("rt_image_add")?),
             image_of_pc: std::mem::transmute::<*mut c_void, ImageOfPc>(sym("rt_image_of_pc")?),
@@ -352,6 +355,14 @@ pub fn install_fault_hook(hook: unsafe extern "C" fn(*const Fault)) {
     let rt = RT.get().expect("no host loaded");
     // SAFETY: forwarded.
     unsafe { (rt.fault_install)(hook) };
+}
+
+/// Registers the write-watch reopen hook: return non-zero when the fault was a watched page that is now writable
+/// again and the store should retry. Called from the signal handler before the SEH fault path. Needs a loaded host.
+pub fn install_watch_hook(hook: unsafe extern "C" fn(u64, u64) -> i32) {
+    let rt = RT.get().expect("no host loaded");
+    // SAFETY: forwarded.
+    unsafe { (rt.watch_install)(hook) };
 }
 
 /// Continues lifted code at `rip`: the innermost handler frame above `gpr[4]` (rsp) gets the registers (`gpr` in
