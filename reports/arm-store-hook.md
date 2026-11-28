@@ -96,10 +96,11 @@ Title ≈ 22M instructions / frame, ≈ 30% `mov`. Shared stores are a fraction 
 | Armed, first hit / page | + dirty insert (once / page / interval) | ~tens–hundreds of pages, not millions of calls |
 | Write-watch (A), measured | 1 fault+mprotect / dirty page | **+250 ms** wall in the cited run |
 
-**Prediction (offline → frame):** if the bench shows the armed-miss path ≤ ~5 ns / store, then
-3M × 5 ns = 15 ms upper bound of hook overhead — far below the ~250 ms write-watch tax — while
-keeping the dirty-skip savings on remirror / `sync_prepare`. Confirmed numbers go in
-[Offline measurement](#offline-measurement) after the bench runs.
+**Prediction (offline → frame):** see measured bench below. Armed-miss is ~14–17 ns/store on this
+machine; 3M × 17 ns ≈ **52 ms** upper bound if every shared store paid the miss path — still far
+below the ~250 ms write-watch tax, and real traffic misses cheaply after the TLS page cache while
+only watched pages call `mark_dirty` once per interval. Confirmed numbers in
+[Offline measurement](#offline-measurement).
 
 ## Prototype shape
 
@@ -140,25 +141,52 @@ branch's offline litmus builds a fresh scratch dylib from the in-tree sources.
 
 ## Offline measurement
 
-*(Filled after tests/bench on this branch.)*
-
 ### Litmus
 
 ```text
-(pending)
+$ cargo test -p victory-recomp --test store_hook -- --nocapture
+test store_hook_litmus_every_shared_store_dirties ... ok
+# driver: scalar sst8/16/32/64, sst128 aligned, unaligned straddle across two watched
+# pages, h_maskst_d lane, disarmed ⇒ no dirty, plain st64 while armed ⇒ no dirty
+litmus ok
 ```
 
 ### Bench (ns / store) and frame prediction
 
 ```text
-(pending)
+bench ns/store plain=0.813 disarmed=2.126 armed_miss=17.198 armed_hit=17.026
+prediction: 3e6 shared stores * armed_miss 17.198 ns = 51.6 ms frame upper bound
 ```
 
-### Package tests
+vs write-watch measured regression ~+250 ms wall. Hook upper bound ≪ fault tax; in-game confirm
+still needed (not run here).
+
+### Package tests (native arm64)
 
 ```text
-(pending)
+$ cargo test -p victory-recomp --test store_hook
+# 2 passed
+$ cargo test -p victory-platform --lib
+# 12 passed
+$ cargo test -p victory-gpu --lib
+# 605 passed; 15 ignored
+$ cargo test -p victory-hle --lib
+# 301 passed; 1 ignored
+$ cargo test -p victory-rt --test native --test testpe
+# 2 passed (dylib rebuilt from in-tree rt_host.c / rt.h)
 ```
+
+### Dylib rebuild command used (lift dir refresh)
+
+```bash
+LIFT="${VICTORY_LIFT_DIR:?}"
+cp crates/victory-recomp/src/rt.h crates/victory-recomp/src/rt_host.c "$LIFT/rt/"
+clang -arch arm64 -O2 -Wno-unused -DRT_MULTI -dynamiclib \
+  -I "$LIFT/rt" "$LIFT/rt/rt_host.c" -o "$LIFT/rt/librt.dylib"
+```
+
+Offline litmus/bench compiled the same sources into a scratch binary with `-DRT_MULTI` (not the
+game lift dir). Lifted units that `#include "rt.h"` must be recompiled for inlined `sst*` wrappers.
 
 ## Out of scope
 
