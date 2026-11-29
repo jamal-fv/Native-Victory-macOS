@@ -412,7 +412,7 @@ pub fn install_guest_import_hooks(
 }
 
 /// Name of the import this thread is inside (`rt_current_import`), or null.
-pub fn current_import_ptr() -> *const c_char {
+pub unsafe extern "C" fn current_import_ptr() -> *const c_char {
     let Some(rt) = RT.get() else {
         return std::ptr::null();
     };
