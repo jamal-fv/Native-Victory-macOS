@@ -10,9 +10,11 @@
 //! lists (a list is cut where it waits after commands, `crate::list`), its
 //! Signals and its fence Waits, in their order. The head of a queue runs
 //! once its waits hold; consecutive heads that may run go to the host GPU
-//! together (a piece); after every piece the heads of all queues are tested
-//! again until none can move. Order within a queue never changes, only the
-//! interleaving across queues.
+//! together (a piece) unless [`World::flush_each_segment`] is set (feed-ahead /
+//! frame-depth ≥ 2: one segment per piece so a promoted wait can sit between
+//! commits); after every piece the heads of all queues are tested again until
+//! none can move. Order within a queue never changes, only the interleaving
+//! across queues.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -123,6 +125,10 @@ pub(crate) struct World<'a, S> {
     pub(crate) run: &'a mut dyn FnMut(usize, Vec<S>),
     /// Attempts a signal or ordered action; false leaves it at the FIFO head for retry.
     pub(crate) signal: &'a mut dyn FnMut(usize, u64) -> bool,
+    /// When set, each ready segment is its own piece (GPU wait between commits).
+    pub(crate) flush_each_segment: bool,
+    /// Stop after this many pieces (`None` = drain). Feed-ahead re-promotes between pieces.
+    pub(crate) max_pieces: Option<u32>,
 }
 
 impl<S> Held<S> {
@@ -136,12 +142,16 @@ impl<S> Held<S> {
         }
     }
 
-    /// Runs every queue's heads that may run, until none can.
+    /// Runs every queue's heads that may run, until none can (or [`World::max_pieces`]).
     pub(crate) fn pump(&mut self, w: &mut World<S>) -> Pumped {
         let mut done = Pumped::default();
-        loop {
+        let limit = w.max_pieces.unwrap_or(u32::MAX);
+        'outer: loop {
             let mut moved = false;
             for (queue, items) in &mut self.queues {
+                if done.pieces >= limit {
+                    break 'outer;
+                }
                 let mut piece = Vec::new();
                 loop {
                     let ready = match items.front_mut() {
@@ -168,6 +178,10 @@ impl<S> Held<S> {
                             if !piece.is_empty() {
                                 (w.run)(*queue, std::mem::take(&mut piece));
                                 done.pieces += 1;
+                                if done.pieces >= limit {
+                                    moved = true;
+                                    break;
+                                }
                             }
                             (w.signal)(*token, *value)
                         }
@@ -187,6 +201,13 @@ impl<S> Held<S> {
                         Some(Item::Segment(s, _)) => {
                             piece.push(s);
                             done.segments += 1;
+                            if w.flush_each_segment {
+                                (w.run)(*queue, std::mem::take(&mut piece));
+                                done.pieces += 1;
+                                if done.pieces >= limit {
+                                    break;
+                                }
+                            }
                         }
                         Some(Item::FenceWait(token, _)) => done.retired_waits.push(token),
                         Some(Item::Signal(..)) | None => {}
@@ -195,6 +216,9 @@ impl<S> Held<S> {
                 if !piece.is_empty() {
                     (w.run)(*queue, piece);
                     done.pieces += 1;
+                }
+                if done.pieces >= limit {
+                    break 'outer;
                 }
             }
             if !moved {
@@ -351,7 +375,14 @@ mod tests {
             f.log.push(format!("signal {fence} {value}"));
             true
         };
-        held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal })
+        held.pump(&mut World {
+            read: &read,
+            fence: &fence,
+            run: &mut run,
+            signal: &mut signal,
+            flush_each_segment: false,
+            max_pieces: None,
+        })
     }
 
     #[test]
@@ -370,6 +401,8 @@ mod tests {
             },
             run: &mut |_, _| unreachable!(),
             signal: &mut |_, _| unreachable!(),
+            flush_each_segment: false,
+            max_pieces: None,
         };
         for _ in 0..2 {
             assert!(held.pump(&mut world).retired_waits.is_empty());
@@ -399,7 +432,14 @@ mod tests {
             log.borrow_mut().push("present");
             true
         };
-        let mut world = World { read: &|_, _| None, fence: &|_| 0, run: &mut run, signal: &mut signal };
+        let mut world = World {
+            read: &|_, _| None,
+            fence: &|_| 0,
+            run: &mut run,
+            signal: &mut signal,
+            flush_each_segment: false,
+            max_pieces: None,
+        };
         held.pump(&mut world);
         assert_eq!(*log.borrow(), ["render", "independent"]);
         ready.set(true);
@@ -431,7 +471,14 @@ mod tests {
             true
         };
         let fence = |_| completed.get();
-        let mut world = World { read: &|_, _| None, fence: &fence, run: &mut run, signal: &mut signal };
+        let mut world = World {
+            read: &|_, _| None,
+            fence: &fence,
+            run: &mut run,
+            signal: &mut signal,
+            flush_each_segment: false,
+            max_pieces: None,
+        };
         held.pump(&mut world);
         assert_eq!(*log.borrow(), ["producer", "independent"]);
         assert!(held.holds_work(1) && held.holds_work(2));
@@ -471,6 +518,8 @@ mod tests {
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
+            flush_each_segment: false,
+            max_pieces: None,
         });
         assert_eq!((p.pieces, p.segments, p.unknown), (0, 0, 0));
         assert!(!p.advanced);
@@ -622,6 +671,59 @@ mod tests {
         assert_eq!(forced, [(2, vec![ge(0x100, 1)])]);
         pump(&mut held, &fake);
         assert_eq!(fake.borrow().log, ["q2: stuck"]);
+    }
+
+    #[test]
+    fn flush_each_segment_makes_one_piece_per_segment() {
+        let mut held = Held::new();
+        held.push(1, Item::Segment("a", vec![]));
+        held.push(1, Item::Segment("b", vec![]));
+        held.push(1, Item::Segment("c", vec![]));
+        let pieces = RefCell::new(Vec::new());
+        let mut run = |_, segs: Vec<&'static str>| pieces.borrow_mut().push(segs);
+        let mut signal = |_, _| true;
+        let p = held.pump(&mut World {
+            read: &|_, _| None,
+            fence: &|_| 0,
+            run: &mut run,
+            signal: &mut signal,
+            flush_each_segment: true,
+            max_pieces: None,
+        });
+        assert_eq!(p.pieces, 3);
+        assert_eq!(*pieces.borrow(), [vec!["a"], vec!["b"], vec!["c"]]);
+    }
+
+    #[test]
+    fn max_pieces_stops_after_one_execute() {
+        let mut held = Held::new();
+        held.push(1, Item::Segment("a", vec![]));
+        held.push(1, Item::Segment("b", vec![]));
+        let pieces = RefCell::new(Vec::new());
+        let mut run = |_, segs: Vec<&'static str>| pieces.borrow_mut().push(segs);
+        let mut signal = |_, _| true;
+        let p = held.pump(&mut World {
+            read: &|_, _| None,
+            fence: &|_| 0,
+            run: &mut run,
+            signal: &mut signal,
+            flush_each_segment: true,
+            max_pieces: Some(1),
+        });
+        assert_eq!(p.pieces, 1);
+        assert_eq!(*pieces.borrow(), [vec!["a"]]);
+        assert!(held.holds_work(1));
+        let p = held.pump(&mut World {
+            read: &|_, _| None,
+            fence: &|_| 0,
+            run: &mut run,
+            signal: &mut signal,
+            flush_each_segment: true,
+            max_pieces: Some(1),
+        });
+        assert_eq!(p.pieces, 1);
+        assert_eq!(*pieces.borrow(), [vec!["a"], vec!["b"]]);
+        assert!(held.is_empty());
     }
 
     #[test]

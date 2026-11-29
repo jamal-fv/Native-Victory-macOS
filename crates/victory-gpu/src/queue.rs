@@ -257,6 +257,8 @@ fn pump(held: &mut Holding, why: Why) {
         fence: &fence,
         run: &mut run,
         signal: &mut signal,
+        flush_each_segment: false,
+        max_pieces: None,
     });
     if pumped.segments > 0 || pumped.unknown > 0 {
         let mut a = account();
