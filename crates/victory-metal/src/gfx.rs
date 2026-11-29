@@ -112,6 +112,7 @@ fn summarize_pass(pass: &Pass<'_, Metal>) -> (PassKind, u32, u32, u32) {
         }
         Pass::Blit(ops) => (PassKind::Blit, ops.len() as u32, 0, 0),
         Pass::ClearColorRects { rects, .. } => (PassKind::Clear, rects.len() as u32, 0, 0),
+        Pass::Upscale(_) => (PassKind::Upscale, 1, 0, 0),
     }
 }
 
@@ -445,6 +446,14 @@ fn transfer_fits(what: &str, t: &Texture, mip: usize, dims: [usize; 3], row_pitc
 }
 
 impl Texture {
+    pub fn mtl(&self) -> &ProtocolObject<dyn MTLTexture> {
+        &self.tex
+    }
+
+    pub fn mtl_format(&self) -> MTLPixelFormat {
+        self.tex.pixelFormat()
+    }
+
     /// The texture as the bytes it holds when it is sRGB (a view in the plain format), else itself.
     pub(crate) fn view_without_srgb(&self, _m: &Metal) -> Retained<ProtocolObject<dyn MTLTexture>> {
         let plain = match self.tex.pixelFormat() {
@@ -2117,6 +2126,10 @@ impl GraphicsBackend for Metal {
                     // Include the scratch render and copies here, without timing them twice.
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesClear);
                     self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
+                }
+                Pass::Upscale(u) => {
+                    let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                    self.encode_metalfx(&cb, u, order)
                 }
             };
             match (&encoded, pass_id) {
@@ -4433,6 +4446,53 @@ impl Metal {
             return false;
         }
         a.threads_per_group == b.threads_per_group
+    }
+
+    fn encode_metalfx(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        u: &UpscalePass<'_, Metal>,
+        order: Ordering<'_>,
+    ) -> Result<(), String> {
+        // Close any prior encoder ordering before MetalFX opens its own compute.
+        if let Some((f, started)) = order
+            && started.get()
+        {
+            if let Some(blit) = cb.blitCommandEncoder() {
+                blit.waitForFence(f);
+                blit.updateFence(f);
+                blit.endEncoding();
+            }
+        } else if let Some((_, started)) = order {
+            started.set(true);
+        }
+        crate::metalfx::encode(
+            u.scaler,
+            cb,
+            u.color.mtl(),
+            u.depth.mtl(),
+            u.motion.mtl(),
+            u.output.mtl(),
+            u.exposure.map(|t| t.mtl()),
+            u.reactive.map(|t| t.mtl()),
+            crate::metalfx::UpscaleParams {
+                jitter: u.jitter,
+                motion_scale: u.motion_scale,
+                render: u.render,
+                reset: u.reset,
+                pre_exposure: u.pre_exposure,
+                depth_reversed: u.depth_reversed,
+                auto_exposure: u.auto_exposure,
+            },
+        )?;
+        if let Some((f, started)) = order {
+            if let Some(blit) = cb.blitCommandEncoder() {
+                blit.updateFence(f);
+                blit.endEncoding();
+                started.set(true);
+            }
+        }
+        Ok(())
     }
 
     fn encode_color_clear_rects(

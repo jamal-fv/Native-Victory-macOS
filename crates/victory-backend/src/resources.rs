@@ -760,6 +760,23 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
     },
 }
 
+pub struct UpscalePass<'a, B: GraphicsBackend + ?Sized> {
+    pub scaler: usize,
+    pub color: &'a B::Texture,
+    pub depth: &'a B::Texture,
+    pub motion: &'a B::Texture,
+    pub output: &'a B::Texture,
+    pub exposure: Option<&'a B::Texture>,
+    pub reactive: Option<&'a B::Texture>,
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub render: [u32; 2],
+    pub reset: bool,
+    pub pre_exposure: f32,
+    pub depth_reversed: bool,
+    pub auto_exposure: bool,
+}
+
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Render(RenderPass<'a, B>),
@@ -769,6 +786,7 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
         color: [f32; 4],
         rects: &'a [ClearRect],
     },
+    Upscale(UpscalePass<'a, B>),
 }
 
 /// Like `Submission`, with render passes among the dispatches, run in order.

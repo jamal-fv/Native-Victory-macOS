@@ -1417,6 +1417,23 @@ pub enum Cmd<B: GraphicsBackend> {
         /// As [`Cmd::Dispatch`]'s: the records of one `ExecuteIndirect`, each its own draw.
         records: (u32, u32),
     },
+    /// MetalFX temporal upscale; `scaler` is the HLE context key.
+    Upscale {
+        scaler: usize,
+        color: Rc<B::Texture>,
+        depth: Rc<B::Texture>,
+        motion: Rc<B::Texture>,
+        output: Rc<B::Texture>,
+        exposure: Option<Rc<B::Texture>>,
+        reactive: Option<Rc<B::Texture>>,
+        jitter: [f32; 2],
+        motion_scale: [f32; 2],
+        render: [u32; 2],
+        reset: bool,
+        pre_exposure: f32,
+        depth_reversed: bool,
+        auto_exposure: bool,
+    },
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1547,6 +1564,37 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 indirect: *indirect,
                 count: *count,
                 records: *records,
+            },
+            Cmd::Upscale {
+                scaler,
+                color,
+                depth,
+                motion,
+                output,
+                exposure,
+                reactive,
+                jitter,
+                motion_scale,
+                render,
+                reset,
+                pre_exposure,
+                depth_reversed,
+                auto_exposure,
+            } => Cmd::Upscale {
+                scaler: *scaler,
+                color: color.clone(),
+                depth: depth.clone(),
+                motion: motion.clone(),
+                output: output.clone(),
+                exposure: exposure.clone(),
+                reactive: reactive.clone(),
+                jitter: *jitter,
+                motion_scale: *motion_scale,
+                render: *render,
+                reset: *reset,
+                pre_exposure: *pre_exposure,
+                depth_reversed: *depth_reversed,
+                auto_exposure: *auto_exposure,
             },
         }
     }
@@ -1914,6 +1962,43 @@ impl<B: GraphicsBackend> NativeList<B> {
             len,
             row_pitch,
             slice_pitch,
+        });
+    }
+
+    /// Record a MetalFX temporal upscale into this list (encoded at submit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upscale(
+        &mut self,
+        scaler: usize,
+        color: Rc<B::Texture>,
+        depth: Rc<B::Texture>,
+        motion: Rc<B::Texture>,
+        output: Rc<B::Texture>,
+        exposure: Option<Rc<B::Texture>>,
+        reactive: Option<Rc<B::Texture>>,
+        jitter: [f32; 2],
+        motion_scale: [f32; 2],
+        render: [u32; 2],
+        reset: bool,
+        pre_exposure: f32,
+        depth_reversed: bool,
+        auto_exposure: bool,
+    ) {
+        self.cmds.push(Cmd::Upscale {
+            scaler,
+            color,
+            depth,
+            motion,
+            output,
+            exposure,
+            reactive,
+            jitter,
+            motion_scale,
+            render,
+            reset,
+            pre_exposure,
+            depth_reversed,
+            auto_exposure,
         });
     }
 
