@@ -670,18 +670,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.held.is_empty() {
             return false;
         }
-        // Feed-ahead: re-promote between single-segment commits under TITLE so
-        // the waiter CB is queued while the producer's GPU is still running.
-        let feed = super::feed_ahead::flush_each_segment();
-        if !feed {
+        // Feed-ahead: re-promote between piece commits under TITLE so the next
+        // CB can queue while the producer's GPU still runs. Segment-per-execute
+        // flush is separate (`VICTORY_FEED_FLUSH_SEGMENTS`) — default off so
+        // pieces stay fat enough for the GPU to hold its clock.
+        if !super::feed_ahead::feed_ahead() {
             self.promote_waits();
             let flush = super::frame_depth::frame_depth() >= 2;
             return self.pump_held(max_pieces, flush);
         }
+        let flush = super::feed_ahead::flush_each_segment();
         let mut any = false;
         loop {
             self.promote_waits();
-            if !self.pump_held(Some(1), true) {
+            if !self.pump_held(Some(1), flush) {
                 break;
             }
             any = true;

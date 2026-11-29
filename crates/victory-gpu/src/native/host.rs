@@ -5493,7 +5493,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let replayed = if matches!(c, Cmd::Dispatch { .. } | Cmd::Draw { .. }) {
                         self.reuse_prep(c, &cache[*idx])
                     } else {
-                        Ok(cache[*idx].clone())
+                        // Short feed-ahead segments collide fingerprints more often;
+                        // reject a blit prep whose shape cannot encode this command.
+                        let cached = &cache[*idx];
+                        let need = match c {
+                            Cmd::Copy { .. } => 2,
+                            Cmd::Fill { .. }
+                            | Cmd::CopyBufferToTexture { .. }
+                            | Cmd::CopyTextureToBuffer { .. } => 1,
+                            _ => 0,
+                        };
+                        if cached.blit.len() < need {
+                            Err("encode_replay blit shape mismatch".into())
+                        } else {
+                            Ok(cached.clone())
+                        }
                     };
                     match replayed {
                         Ok(p) => {

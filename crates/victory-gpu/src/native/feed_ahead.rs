@@ -1,4 +1,4 @@
-//! `VICTORY_FEED_AHEAD` (default on): depth ≥ 2 flushes one segment per execute under TITLE.
+//! Feed-ahead (`VICTORY_FEED_AHEAD`, default on) and optional segment flush.
 
 use std::sync::OnceLock;
 
@@ -13,9 +13,27 @@ pub fn feed_ahead() -> bool {
     })
 }
 
-/// One segment per piece when feed-ahead is on and frame depth allows promotion.
+/// One segment per piece when set. Default off: short CBs (~0.5 ms) with host gaps
+/// pay a DVFS tax on busy `gpu` (`reports/gpu-efficiency.md`); batching segments
+/// keeps ~2 ms/CB like depth-1 runs.
 pub fn flush_each_segment() -> bool {
-    feed_ahead() && super::frame_depth::frame_depth() >= 2
+    static FLUSH: OnceLock<bool> = OnceLock::new();
+    let want = *FLUSH.get_or_init(|| {
+        std::env::var("VICTORY_FEED_FLUSH_SEGMENTS")
+            .ok()
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    });
+    want && feed_ahead() && super::frame_depth::frame_depth() >= 2
+}
+
+/// Parse helpers for tests (no process-global OnceLock).
+fn parse_feed_ahead(v: Option<&str>) -> bool {
+    v.map(|s| s != "0").unwrap_or(true)
+}
+
+fn parse_flush_segments(v: Option<&str>) -> bool {
+    v.map(|s| s == "1").unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -23,11 +41,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flush_requires_depth_two() {
+    fn feed_ahead_defaults_on_unless_exact_zero() {
+        assert!(parse_feed_ahead(None));
+        assert!(parse_feed_ahead(Some("1")));
+        assert!(!parse_feed_ahead(Some("0")));
+    }
+
+    #[test]
+    fn flush_segments_defaults_off_unless_exact_one() {
+        assert!(!parse_flush_segments(None));
+        assert!(!parse_flush_segments(Some("0")));
+        assert!(parse_flush_segments(Some("1")));
+        assert!(!parse_flush_segments(Some("yes")));
+    }
+
+    #[test]
+    fn flush_at_depth_one_is_off() {
         let _g = super::super::frame_depth::force_frame_depth(1);
         assert!(!flush_each_segment());
-        drop(_g);
-        let _g = super::super::frame_depth::force_frame_depth(2);
-        assert_eq!(flush_each_segment(), feed_ahead());
     }
 }

@@ -16,9 +16,13 @@ pub mod disk;
 #[cfg(target_os = "macos")]
 pub mod frame_time;
 #[cfg(target_os = "macos")]
+pub mod efficiency;
+#[cfg(target_os = "macos")]
 pub mod frame_replay;
 #[cfg(target_os = "macos")]
 pub mod gpu_passes;
+#[cfg(target_os = "macos")]
+pub mod wave_gap;
 #[cfg(target_os = "macos")]
 pub mod gfx;
 #[cfg(target_os = "macos")]
