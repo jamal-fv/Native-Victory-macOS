@@ -677,17 +677,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         loop {
             let stall = std::time::Instant::now();
             self.promote_waits();
-            if !self.pump_held(Some(1), flush) {
-                #[cfg(target_os = "macos")]
-                if !self.held.is_empty() {
-                    victory_metal::frame_time::count(
-                        victory_metal::frame_time::Metric::DepStall,
-                        stall.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
-                    );
-                }
-                break;
+            if self.pump_held(Some(1), flush) {
+                any = true;
+                continue;
             }
-            any = true;
+            // Stalled on a CPU-polled wait: flush deferred CBs so the GPU can
+            // produce the bottom-of-pipe write, then promote and retry once.
+            if burst && self.host.backend.flush_commit_burst() {
+                self.promote_waits();
+                if self.pump_held(Some(1), flush) {
+                    any = true;
+                    self.host.backend.begin_commit_burst();
+                    continue;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if !self.held.is_empty() {
+                victory_metal::frame_time::count(
+                    victory_metal::frame_time::Metric::DepStall,
+                    stall.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                );
+            }
+            break;
         }
         if burst {
             self.host.backend.end_commit_burst();

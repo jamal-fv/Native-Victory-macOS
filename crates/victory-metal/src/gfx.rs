@@ -1991,16 +1991,21 @@ impl GraphicsBackend for Metal {
         self.defer_commits.set(true);
     }
 
-    fn end_commit_burst(&self) {
-        self.defer_commits.set(false);
+    fn flush_commit_burst(&self) -> bool {
         let pending = std::mem::take(&mut *self.pending_commits.borrow_mut());
         if pending.is_empty() {
-            return;
+            return false;
         }
         frame_time::count(Metric::BurstCbs, pending.len() as u64);
         for (cb, stamp) in pending {
             self.commit_retained(cb, stamp);
         }
+        true
+    }
+
+    fn end_commit_burst(&self) {
+        let _ = self.flush_commit_burst();
+        self.defer_commits.set(false);
     }
 
     fn create_render_pipeline(&self, d: &RenderPipelineDesc<'_>) -> Result<RenderPipeline, String> {
