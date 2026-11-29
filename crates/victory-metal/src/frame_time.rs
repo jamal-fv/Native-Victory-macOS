@@ -162,6 +162,8 @@ metrics! {
     FencePromote => ("fence_promote", Count),
     MemWaitPromote => ("mem_wait_promote", Count),
     FrameDepth => ("frame_depth", Count),
+    GpuIdle => ("gpu_idle", Ms),
+    GpuIdleGaps => ("gpu_idle_gaps", Count),
     TimerSkipped => ("timer_skipped", Count),
     TimerTicks => ("timer_ticks", Count),
     TimerBusy => ("timer_busy", Count),
@@ -174,6 +176,8 @@ struct Counters {
     values: [AtomicU64; N],
     gpu_first: AtomicU64,
     gpu_last: AtomicU64,
+    /// Per-CB GPU `[start_ns, end_ns)` in Metal's clock; drained into idle on snapshot.
+    gpu_intervals: Mutex<Vec<(u64, u64)>>,
 }
 
 impl Counters {
@@ -182,6 +186,7 @@ impl Counters {
             values: [const { AtomicU64::new(0) }; N],
             gpu_first: AtomicU64::new(u64::MAX),
             gpu_last: AtomicU64::new(0),
+            gpu_intervals: Mutex::new(Vec::new()),
         }
     }
 
@@ -196,17 +201,54 @@ impl Counters {
     fn gpu_range(&self, first: u64, last: u64) {
         self.gpu_first.fetch_min(first, Relaxed);
         self.gpu_last.fetch_max(last, Relaxed);
+        if let Ok(mut spans) = self.gpu_intervals.lock() {
+            spans.push((first, last));
+        }
     }
 
     fn snapshot(&self) -> Snapshot {
-        let values = std::array::from_fn(|i| self.values[i].swap(0, Relaxed));
+        let mut values = std::array::from_fn(|i| self.values[i].swap(0, Relaxed));
         let first = self.gpu_first.swap(u64::MAX, Relaxed);
         let last = self.gpu_last.swap(0, Relaxed);
+        let intervals = self
+            .gpu_intervals
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let (idle_ns, gaps) = gpu_idle_from_intervals(&intervals);
+        values[Metric::GpuIdle as usize] = idle_ns;
+        values[Metric::GpuIdleGaps as usize] = gaps;
         Snapshot {
             values,
             gpu_span: last.saturating_sub(first),
         }
     }
+}
+
+/// Gaps between consecutive CB GPU intervals after merging overlaps (ns, gap count).
+fn gpu_idle_from_intervals(intervals: &[(u64, u64)]) -> (u64, u64) {
+    if intervals.len() < 2 {
+        return (0, 0);
+    }
+    let mut spans: Vec<(u64, u64)> = intervals
+        .iter()
+        .copied()
+        .filter(|(s, e)| e >= s)
+        .collect();
+    spans.sort_by_key(|(s, _)| *s);
+    let mut idle = 0u64;
+    let mut gaps = 0u64;
+    let mut cur_end = spans[0].1;
+    for &(start, end) in &spans[1..] {
+        if start > cur_end {
+            idle += start - cur_end;
+            gaps += 1;
+            cur_end = end;
+        } else {
+            cur_end = cur_end.max(end);
+        }
+    }
+    (idle, gaps)
 }
 
 static TOTAL: Counters = Counters::new();
@@ -649,16 +691,36 @@ mod tests {
         assert_eq!(snapshot.values[Metric::LockHeld as usize], 3_500_000);
         assert_eq!(snapshot.values[Metric::LockMaxHold as usize], 2_000_000);
         assert_eq!(snapshot.gpu_span, 3_000_000);
+        assert_eq!(snapshot.values[Metric::GpuIdle as usize], 0);
         let line = snapshot.to_string();
         assert!(line.contains(" lock_held=3.5"));
         assert!(line.contains(" submits=3 "));
         assert!(line.contains(" guest="));
+        assert!(line.contains(" gpu_idle=0.0"));
         assert!(line.ends_with(" gpu_span=3.0"));
         let empty = counters.snapshot();
         assert_eq!(empty.values, [0; N]);
         assert_eq!(empty.gpu_span, 0);
         counters.gpu_range(20_000_000, 21_000_000);
         assert_eq!(counters.snapshot().gpu_span, 1_000_000);
+    }
+
+    #[test]
+    fn gpu_idle_sums_gaps_between_command_buffers() {
+        assert_eq!(gpu_idle_from_intervals(&[]), (0, 0));
+        assert_eq!(gpu_idle_from_intervals(&[(1, 2)]), (0, 0));
+        // 0-10, gap 5, 15-20, gap 10, 30-35 → idle 15 over 2 gaps
+        let (idle, gaps) = gpu_idle_from_intervals(&[(15, 20), (0, 10), (30, 35)]);
+        assert_eq!((idle, gaps), (15, 2));
+        // Overlap merges: no idle
+        assert_eq!(gpu_idle_from_intervals(&[(0, 10), (5, 12), (11, 15)]), (0, 0));
+        let counters = Counters::new();
+        counters.gpu_range(0, 10_000_000);
+        counters.gpu_range(25_000_000, 30_000_000);
+        let snap = counters.snapshot();
+        assert_eq!(snap.values[Metric::GpuIdle as usize], 15_000_000);
+        assert_eq!(snap.values[Metric::GpuIdleGaps as usize], 1);
+        assert_eq!(snap.gpu_span, 30_000_000);
     }
 
     #[test]
