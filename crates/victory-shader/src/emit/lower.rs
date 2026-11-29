@@ -1202,23 +1202,28 @@ impl<'a> Lower<'a> {
             let fits = x.narrow_waves && (synced || lanes <= 32);
             if host32 {
                 // Paired form (`lower/paired.rs`): one host wave per console wave, two console
-                // lanes a thread. Lockstep; LDS-free console flow; and the one-wave LDS-free
-                // EXEC+ALU class (any group shape; host_threads flatten to [lanes/2,1,1]).
-                // `v_cndmask_b32` of a lane-mask SGPR is a named floor: enabling it broke three
-                // split_wave mask-join tests (uniform loop exit mask, else rewrite, pre-branch
-                // move). Ballot-as-number (`s_bcnt`) sets `console_lanes` → halves. Multi-wave
-                // atomics and LDS stay off this clause. Synchronized / communicating stay on
-                // halves. Descriptor gaps fall back in `emit_kept`.
+                // lanes a thread. Lockstep; LDS-free console flow; and LDS-free EXEC+ALU with
+                // no console-lane ops, no mask-as-lane-data, and no atomics (any wave count /
+                // group shape; host_threads flatten to [lanes/2,1,1]). Floors: `v_cndmask_b32`
+                // of a lane-mask SGPR (three split_wave mask-join failures); buffer/LDS
+                // atomics in multi-wave groups (heap append counts halved when paired).
+                // Ballot-as-number (`s_bcnt`) sets `console_lanes` → halves. LDS /
+                // synchronized / communicating stay on halves. Descriptor gaps fall back in
+                // `emit_kept`.
                 let lds_free = s.lds_dwords == 0;
                 let mask_lane_data = insts().any(|i| reads_mask_as_data_with(x.st, i, true));
-                let one_wave_alu = lds_free && one_wave && !console_lanes && !mask_lane_data;
+                let atomics = insts().any(|i| {
+                    let n = i.name();
+                    n.contains("atomic") || matches!(n, "ds_append" | "ds_consume")
+                });
+                let alu_free = lds_free && !console_lanes && !mask_lane_data && !atomics;
                 paired = x.paired_waves
                     && lanes.is_multiple_of(64)
                     && !synchronized
                     && (x.st.paired
                         || x.st.lockstep
                         || (console_cf && lds_free)
-                        || one_wave_alu);
+                        || alu_free);
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
                 }
