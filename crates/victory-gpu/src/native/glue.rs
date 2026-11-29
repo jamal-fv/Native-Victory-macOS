@@ -365,6 +365,9 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
         TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         return Some(r);
     }
+    // Capture before TLS closures: #[track_caller] does not apply inside them.
+    let site = frame_time::enabled() || lock_traced();
+    let at = std::panic::Location::caller();
     HELD_RUN.with(|cell| {
         let reuse = matches!(
             cell.borrow().as_ref(),
@@ -378,9 +381,7 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
             *cell.borrow_mut() = Some(held);
             return r;
         }
-        // Singular call: take, apply, release. No cross-COM hold. Attribute like with_title_kind.
-        let site = frame_time::enabled() || lock_traced();
-        let at = std::panic::Location::caller();
+        // Singular call: take, apply, release. No cross-COM hold.
         let asked = std::time::Instant::now();
         let mut got = None;
         let mut guard = lock().kind(metric);
