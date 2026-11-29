@@ -306,8 +306,53 @@ pub fn lock_released(held: Instant, kind: Metric) {
 
 thread_local! {
     static GUEST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static GUEST_PURE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static GUEST_HOST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // Index into open_guest_pure() while this thread is in pure guest.
+    static GUEST_OPEN_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+// Cross-thread open pure-guest clocks so report() can charge in-flight guest=0.0 gaps.
+fn open_guest_pure() -> &'static Mutex<Vec<Option<Instant>>> {
+    static OPEN: OnceLock<Mutex<Vec<Option<Instant>>>> = OnceLock::new();
+    OPEN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn start_guest_pure() {
+    let now = Instant::now();
+    let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = GUEST_OPEN_SLOT.get() {
+        open[slot] = Some(now);
+        return;
+    }
+    let slot = open.iter().position(|e| e.is_none()).unwrap_or_else(|| {
+        open.push(None);
+        open.len() - 1
+    });
+    open[slot] = Some(now);
+    GUEST_OPEN_SLOT.set(Some(slot));
+}
+
+fn flush_guest_pure() {
+    let Some(slot) = GUEST_OPEN_SLOT.get() else {
+        return;
+    };
+    let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(started) = open[slot].take() {
+        if GUEST_HOST_DEPTH.get() == 0 {
+            TOTAL.add(Metric::Guest, nanos(started.elapsed()));
+        }
+    }
+}
+
+fn charge_open_guest_pures() {
+    let now = Instant::now();
+    let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+    for slot in open.iter_mut() {
+        if let Some(started) = *slot {
+            TOTAL.add(Metric::Guest, nanos(now.duration_since(started)));
+            *slot = Some(now);
+        }
+    }
 }
 
 /// Outermost entry into lifted title code (`rt_call_guest` / bridge `call_win64`).
@@ -319,7 +364,7 @@ pub fn guest_enter() {
         let n = d.get().saturating_add(1);
         d.set(n);
         if n == 1 {
-            GUEST_PURE.set(Some(Instant::now()));
+            start_guest_pure();
             TOTAL.add(Metric::Guests, 1);
         }
     });
@@ -337,17 +382,15 @@ pub fn guest_leave() {
         }
         if n == 1 {
             flush_guest_pure();
+            if let Some(slot) = GUEST_OPEN_SLOT.take() {
+                let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+                if slot < open.len() {
+                    open[slot] = None;
+                }
+            }
         }
         d.set(n - 1);
     });
-}
-
-fn flush_guest_pure() {
-    if let Some(started) = GUEST_PURE.take() {
-        if GUEST_HOST_DEPTH.get() == 0 {
-            TOTAL.add(Metric::Guest, nanos(started.elapsed()));
-        }
-    }
 }
 
 fn guest_host_enter() {
@@ -372,7 +415,7 @@ fn guest_host_leave(hold_ns: u64) {
         if n == 1 {
             TOTAL.add(Metric::GuestHost, hold_ns);
             if GUEST_DEPTH.get() > 0 {
-                GUEST_PURE.set(Some(Instant::now()));
+                start_guest_pure();
             }
         }
         h.set(n - 1);
@@ -505,6 +548,8 @@ pub fn report() -> Option<FrameTimingSnap> {
     if !enabled() {
         return None;
     }
+    // Charge in-flight pure guest (else long-lived rt_call_guest leaves guest=0.0).
+    charge_open_guest_pures();
     // Serialize reports only; writers keep using relaxed atomics without taking this mutex.
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -597,5 +642,30 @@ mod tests {
         assert!(line.starts_with("b.rs:2 "), "{line}");
         assert!(line.contains("a.rs:1 "), "{line}");
         assert!(take_lock_wait_line().is_none());
+    }
+
+    #[test]
+    fn charge_open_guest_pures_moves_in_flight_time_into_guest() {
+        // Simulate the world-frame bug: guest entered, never left, never took TITLE.
+        start_guest_pure();
+        std::thread::sleep(Duration::from_millis(5));
+        let before = TOTAL.values[Metric::Guest as usize].load(Relaxed);
+        charge_open_guest_pures();
+        let after = TOTAL.values[Metric::Guest as usize].load(Relaxed);
+        assert!(
+            after.saturating_sub(before) >= 4_000_000,
+            "expected ≥4ms charged, got {} ns (before={before} after={after})",
+            after.saturating_sub(before)
+        );
+        // Slot stays open and restarted; leave clears it.
+        flush_guest_pure();
+        if let Some(slot) = GUEST_OPEN_SLOT.take() {
+            let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+            if slot < open.len() {
+                open[slot] = None;
+            }
+        }
+        // Drain any leftover from concurrent tests / this charge.
+        let _ = TOTAL.values[Metric::Guest as usize].swap(0, Relaxed);
     }
 }
