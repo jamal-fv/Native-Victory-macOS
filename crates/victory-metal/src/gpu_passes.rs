@@ -29,6 +29,7 @@ pub enum PassKind {
     Mesh,
     Blit,
     Clear,
+    Upscale,
 }
 
 impl PassKind {
@@ -39,6 +40,7 @@ impl PassKind {
             Self::Mesh => "mesh",
             Self::Blit => "blit",
             Self::Clear => "clear",
+            Self::Upscale => "upscale",
         }
     }
 
@@ -47,7 +49,7 @@ impl PassKind {
     }
 }
 
-const KINDS: usize = 5;
+const KINDS: usize = 6;
 
 #[derive(Clone, Debug)]
 struct OpenPass {

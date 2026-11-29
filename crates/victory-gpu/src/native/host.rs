@@ -518,6 +518,7 @@ enum Group {
     Blit(usize, usize),
     Render(usize, usize),
     Clear(usize),
+    Upscale(usize),
 }
 
 type HeapPair<B> = (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
@@ -4402,7 +4403,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (None, None, None)
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
-                Cmd::Copy { .. } | Cmd::Fill { .. } => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Upscale { .. } => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -4895,7 +4896,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::CopyTextureToBuffer { dst, len, .. } => {
                 p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } => {}
+            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Upscale { .. } => {}
         }
         Ok(p)
     }
@@ -5107,6 +5108,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::CopyBufferToTexture { .. } => "buffer to texture",
                             Cmd::CopyTextureToBuffer { .. } => "texture to buffer",
                             Cmd::Clear { .. } => "clear",
+                            Cmd::Upscale { .. } => "upscale",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
                         let key = format!("{kind}: {e}");
@@ -5163,6 +5165,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     j = i + 1;
                     Group::Clear(i)
                 }
+                Cmd::Upscale { .. } => {
+                    j = i + 1;
+                    Group::Upscale(i)
+                }
             });
             i = j;
         }
@@ -5216,7 +5222,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut passes: Vec<Pass<'_, B>> = vec![];
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
-                Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
+                Group::Compute(a, _)
+                | Group::Blit(a, _)
+                | Group::Render(a, _)
+                | Group::Clear(a)
+                | Group::Upscale(a) => *a,
             };
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
                 passes.push(Pass::Blit(copies.iter().flat_map(|(t, to_depth)| t.copy(*to_depth)).collect()));
@@ -5358,8 +5368,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         draws: vec![],
                     }),
                     _ => unreachable!(),
-                    }
-                }
+                },
+                Group::Upscale(k) => match cmds[*k] {
+                    Cmd::Upscale {
+                        scaler,
+                        color,
+                        depth,
+                        motion,
+                        output,
+                        exposure,
+                        reactive,
+                        jitter,
+                        motion_scale,
+                        render,
+                        reset,
+                        pre_exposure,
+                        depth_reversed,
+                        auto_exposure,
+                    } => Pass::Upscale(victory_backend::resources::UpscalePass {
+                        scaler: *scaler,
+                        color: &**color,
+                        depth: &**depth,
+                        motion: &**motion,
+                        output: &**output,
+                        exposure: exposure.as_deref(),
+                        reactive: reactive.as_deref(),
+                        jitter: *jitter,
+                        motion_scale: *motion_scale,
+                        render: *render,
+                        reset: *reset,
+                        pre_exposure: *pre_exposure,
+                        depth_reversed: *depth_reversed,
+                        auto_exposure: *auto_exposure,
+                    }),
+                    _ => unreachable!(),
+                },
                 Group::Render(a, b) => {
                     #[cfg(target_os = "macos")]
                     if super::frame_trace::capturing() {

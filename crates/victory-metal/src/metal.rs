@@ -542,6 +542,10 @@ impl Metal {
         (self.icb_runs.get(), self.icb_cmds.get())
     }
 
+    pub fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
+        &self.dev
+    }
+
     pub(crate) fn msc(&self) -> Result<&Msc, String> {
         self.msc.as_deref().map_err(Clone::clone)
     }

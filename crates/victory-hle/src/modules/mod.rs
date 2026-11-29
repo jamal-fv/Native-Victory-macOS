@@ -18,7 +18,7 @@ pub mod dsp;
 pub mod dstorage;
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 mod read_cache;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;
@@ -86,7 +86,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
     }

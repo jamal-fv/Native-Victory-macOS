@@ -4513,6 +4513,78 @@ pub fn stats() -> Option<super::title::Stats> {
     with_title(|t| t.stats.clone())
 }
 
+/// Whether the host Metal device supports `MTLFXTemporalScaler`.
+pub fn metalfx_available() -> bool {
+    with_title(|t| victory_metal::metalfx::supported(t.host.backend.device())).unwrap_or(false)
+}
+
+pub fn metalfx_destroy(id: usize) {
+    victory_metal::metalfx::destroy(id);
+}
+
+/// Record a MetalFX upscale into the title list; creates/refreshes the scaler from texture formats.
+#[allow(clippy::too_many_arguments)]
+pub fn metalfx_dispatch(
+    list: This,
+    scaler: usize,
+    color: This,
+    depth: This,
+    motion: This,
+    output: This,
+    exposure: Option<This>,
+    reactive: Option<This>,
+    jitter: [f32; 2],
+    motion_scale: [f32; 2],
+    render: [u32; 2],
+    output_size: [u32; 2],
+    reset: bool,
+    pre_exposure: f32,
+    depth_reversed: bool,
+    auto_exposure: bool,
+) -> Result<(), String> {
+    with_list(list, |t, l| {
+        let color_tex = t.texture_of(color as usize).ok_or("MetalFX: no colour texture")?;
+        let depth_tex = t.texture_of(depth as usize).ok_or("MetalFX: no depth texture")?;
+        let motion_tex = t.texture_of(motion as usize).ok_or("MetalFX: no motion texture")?;
+        let output_tex = t.texture_of(output as usize).ok_or("MetalFX: no output texture")?;
+        let exposure_tex = exposure.and_then(|r| t.texture_of(r as usize));
+        let reactive_tex = reactive.and_then(|r| t.texture_of(r as usize));
+        if render[0] == 0 || output_size[0] == 0 {
+            return Err("MetalFX: render/output sizes missing".into());
+        }
+        victory_metal::metalfx::ensure(
+            scaler,
+            t.host.backend.device(),
+            color_tex.mtl_format(),
+            depth_tex.mtl_format(),
+            motion_tex.mtl_format(),
+            output_tex.mtl_format(),
+            render,
+            output_size,
+            auto_exposure,
+            reactive_tex.is_some(),
+        )?;
+        l.list.upscale(
+            scaler,
+            color_tex,
+            depth_tex,
+            motion_tex,
+            output_tex,
+            exposure_tex,
+            reactive_tex,
+            jitter,
+            motion_scale,
+            render,
+            reset,
+            pre_exposure,
+            depth_reversed,
+            auto_exposure,
+        );
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("MetalFX: no title list".into()))
+}
+
 /// Runs its closure when dropped (the end of a scope).
 struct Defer<F: FnMut()>(F);
 
