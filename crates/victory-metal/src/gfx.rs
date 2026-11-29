@@ -1519,8 +1519,17 @@ impl Metal {
         Some((cb, e))
     }
 
+    /// Event value the next title CB must GPU-wait (clears the pending wait).
+    pub(crate) fn take_blit_wait(&self) -> Option<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> {
+        let v = self.blit_wait.replace(0);
+        if v == 0 {
+            return None;
+        }
+        self.blit_event.get().cloned().map(|ev| (ev, v))
+    }
+
     /// Wrap title tiled pages and blit `Layout::runs` into `tex`. False: caller gathers on the CPU.
-    /// Encodes into one open command buffer; [`Self::flush_texture_uploads`] waits once.
+    /// Encodes into one open CB; flush commits and title CBs GPU-wait the signal.
     fn gpu_detile(
         &self,
         t: &Texture,
@@ -2052,9 +2061,42 @@ impl ResourceBackend for Metal {
             return;
         };
         e.endEncoding();
+        let v = self.blit_signal.get().wrapping_add(1).max(1);
+        self.blit_signal.set(v);
+        if self.blit_event.get().is_none() {
+            if let Some(ev) = self.dev.newSharedEvent() {
+                let _ = self.blit_event.set(track_event(ev));
+            }
+        }
+        if let Some(ev) = self.blit_event.get() {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**ev), v);
+        }
+        let keep = std::mem::take(&mut *self.blit_keep.borrow_mut());
+        let keep = std::sync::Arc::new(std::sync::Mutex::new(keep));
+        let keep_h = keep.clone();
+        let done = block2::RcBlock::new(move |_cb: std::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            if let Ok(mut g) = keep_h.lock() {
+                g.clear();
+            }
+        });
+        // SAFETY: Metal retains the handler until the CB completes.
+        unsafe { cb.addCompletedHandler(&*done as *const _ as *mut _) };
         cb.commit();
+        *self.blit_last.borrow_mut() = Some(cb);
+        self.blit_wait.set(v);
+    }
+
+    fn finish_texture_uploads(&self) {
+        let Some(cb) = self.blit_last.borrow_mut().take() else {
+            return;
+        };
         cb.waitUntilCompleted();
         self.blit_keep.borrow_mut().clear();
+        self.blit_wait.set(0);
+    }
+
+    fn await_texture_uploads(&self) {
+        // Title CB GPU-wait is encoded in `submit_passes` (`take_blit_wait`).
     }
 
     fn read_texture(
@@ -2197,6 +2239,10 @@ impl GraphicsBackend for Metal {
                 work.passes.len()
             );
             cb.setLabel(Some(&objc2_foundation::NSString::from_str(&label)));
+        }
+        // GPU detile blit committed in flush_texture_uploads: wait here, not on the CPU.
+        if let Some((ev, v)) = self.take_blit_wait() {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), v);
         }
         for (f, v) in work.waits {
             if let Some((ev, raw)) = f.encode_wait(*v) {
