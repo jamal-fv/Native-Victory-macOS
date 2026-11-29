@@ -116,8 +116,10 @@ Cross-run compare to shipping overlap `epoch-depth1-f2800.ppm` (not same pose; 9
 | baseline dark → lit (addition) | 34382 | **1.66%** |
 
 **ASSUMED** (cross-run pose): recovered draws do not corrupt the lit baseline (0.10% darkening is
-noise vs 1.66% new lit). Same-tree shipping `before-f2800.ppm` queued as `next-000580` for a
-pose-aligned A/B when the shared lock frees.
+noise vs 1.66% new lit). Pose-aligned shipping dump attempted as `next-000580` with
+`target-consol-ship` (sha `d7cab59675276b6b`); run reached frame 4018 but emitted no `frame dump`
+line (`f2800` unsupported or present-counter mismatch on that binary) — **BLOCKED** on
+pose-aligned A/B.
 
 ## GPU cost with / without recovered draws
 
@@ -148,5 +150,6 @@ wall (379 corpus computes on buffer dword 1) is large enough to matter.
   wall 325.9 / gpu 140.7 vs quoted without 336 / 151 (recovered draws cheap).
 - **ASSUMED** — pixel dump adds lit content without corrupting baseline lit pixels (cross-run
   pose; 0.10% darkening vs 1.66% new lit).
-- **BLOCKED** — pose-aligned shipping `before-f2800` A/B waiting on shared game lock
-  (`next-000580` queued). Remaining ~180/frame need a title GPU-VA design; defer until GPU ms falls.
+- **BLOCKED** — pose-aligned shipping `before-f2800` A/B: `next-000580` ran to frame 4018 on
+  `target-consol-ship` but wrote no frame dump. Remaining ~479 no_pipeline/frame need a title
+  GPU-VA design; defer until GPU ms falls.
