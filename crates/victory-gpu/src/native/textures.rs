@@ -3204,8 +3204,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
-    pub(super) fn sync_apply(&mut self, prepared: Prepared) {
+    /// Bookkeeping for what [`prepare`] detiled, returning Metal uploads to run outside TITLE.
+    /// Call [`PendingUploads::run`] / [`PendingUploads::run_offlock`] before the next pump that
+    /// may sample these textures (see `BLOCK_TITLE_PUMP`).
+    pub(super) fn sync_apply_bookkeep(&mut self, prepared: Prepared) -> PendingUploads<B> {
         let Title {
             host,
             textures,
@@ -3218,6 +3220,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let started = std::time::Instant::now();
         let mut cost = SyncCost { batches: 1, prepare: prepared.took, ..Default::default() };
         let mut read = Vec::new();
+        let mut pending = PendingUploads { items: Vec::new() };
         for r in prepared.ready {
             cost.textures += 1;
             cost.bytes += r.bytes as u64;
@@ -3277,7 +3280,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if super::pass_on() && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0) {
                 eprintln!("PASSUPLOAD key={key:#x} fmt={} {}x{} at={:#x} rt={} uav={} uploads={} blank={} unreadable={}", t.info.format, t.info.width, t.info.height, t.info.memory as usize, t.info.render_target(), t.info.flags & UNORDERED_ACCESS != 0, t.uploads, r.blank, r.unreadable);
             }
-            upload_levels(&host.backend, &t.texture, &levels);
+            let tex = Rc::clone(&t.texture);
             t.last = Some(r.hash);
             match detiled {
                 Ok(()) => {
@@ -3291,6 +3294,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     stats.undetilable += 1;
                     tracing::warn!(texture = key, error = %e, "a title texture was not detiled");
                 }
+            }
+            if !levels.is_empty() {
+                pending.items.push((tex, levels));
             }
             if !t.kept_from_memory() {
                 read.push((key, entry, r.hash, r.unreadable));
@@ -3322,6 +3328,46 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
             cost.upload = started.elapsed();
             cost.log(self.shared.len());
+        }
+        pending
+    }
+
+    /// Bookkeep then upload under the caller's TITLE hold (tests / `sync_dirty`).
+    pub(super) fn sync_apply(&mut self, prepared: Prepared) {
+        let pending = self.sync_apply_bookkeep(prepared);
+        pending.run(&self.host.backend);
+    }
+}
+
+/// Detiled levels claimed under TITLE; [`Self::run`] / [`Self::run_offlock`] write them.
+pub(super) struct PendingUploads<B: ResourceBackend> {
+    items: Vec<(Rc<B::Texture>, Vec<Level>)>,
+}
+
+impl<B: ResourceBackend> PendingUploads<B> {
+    pub(super) fn empty() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    pub(super) fn run(&self, backend: &B) {
+        for (tex, levels) in &self.items {
+            upload_levels(backend, tex, levels);
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PendingUploads<victory_metal::metal::Metal> {
+    /// `replaceRegion` without TITLE; caller must set `BLOCK_TITLE_PUMP` for the window.
+    pub(super) fn run_offlock(&self) {
+        for (tex, levels) in &self.items {
+            for l in levels {
+                tex.write_level(l.mip, l.slice, &l.texels, l.row, l.slice_pitch);
+            }
         }
     }
 }

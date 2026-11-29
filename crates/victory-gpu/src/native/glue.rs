@@ -684,6 +684,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         segments
     };
     let mut named = Default::default();
+    // Closed-list snapshots reused from keep_named → submit (one TITLE Rc clone when names_wanted).
+    let mut segs = None;
     if unlocked {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("VICTORY_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
@@ -691,7 +693,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             resolve_lists(t);
             if t.names_wanted() {
-                named = t.keep_named(segments(t).iter().map(|(l, _)| l));
+                let snap = segments(t);
+                named = t.keep_named(snap.iter().map(|(l, _)| l));
+                segs = Some(snap);
             }
             if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
@@ -713,13 +717,24 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
-            with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            // Bookkeep under TITLE; replaceRegion outside with pump blocked (timer exclusion).
+            let pending = with_title_kind(Metric::HoldSync, |t| t.sync_apply_bookkeep(prepared))
+                .unwrap_or_else(super::textures::PendingUploads::empty);
+            if !pending.is_empty() {
+                super::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
+                pending.run_offlock();
+                super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
+            }
         }
     }
+    // DREW is its own mutex: take it before TITLE so HoldSubmit does not nest the two.
+    let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
+    // Watch arming needs only owned ranges; collect under TITLE, arm after release.
+    let mut arm_heaps = None;
+    let mut arm_textures = None;
+    let mut arm_sites = false;
+    let mut arm_clear = false;
     with_title_kind(Metric::HoldSubmit, |t| {
-        // What the GPU drew, cleared or wrote through views is no longer filled from title
-        // memory, which the title changes under its render targets (noise uploaded over them).
-        let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
@@ -728,23 +743,32 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             return;
         }
         resolve_lists(t);
-        let segments = segments(t);
+        let segments = segs.take().unwrap_or_else(|| segments(t));
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
             t.submit(queue as usize, segments);
         }
         t.let_named_go(named);
-        // sites / CHANGE_PROPORTIONAL / PERSISTENT_DESC: re-arm heap (and arm64 texture) pages so
-        // the next interval's stores mark dirty. See reports/arm-change-signal.md.
         if super::change_proportional::descriptor_signal() {
-            super::change_proportional::arm(&t.host.heap_ranges(), &t.texture_watch_ranges());
+            arm_heaps = Some(t.host.heap_ranges());
+            arm_textures = Some(t.texture_watch_ranges());
         } else if super::descriptor_trace::sites() {
-            victory_platform::watch::watch(&t.host.heap_ranges());
+            arm_heaps = Some(t.host.heap_ranges());
+            arm_sites = true;
         } else if victory_platform::watch::active() {
-            victory_platform::watch::watch(&[]);
+            arm_clear = true;
         }
     });
+    if let (Some(heaps), Some(textures)) = (arm_heaps.as_ref(), arm_textures.as_ref()) {
+        super::change_proportional::arm(heaps, textures);
+    } else if arm_sites {
+        if let Some(heaps) = arm_heaps.as_ref() {
+            victory_platform::watch::watch(heaps);
+        }
+    } else if arm_clear {
+        victory_platform::watch::watch(&[]);
+    }
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
@@ -1615,7 +1639,8 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 /// `VICTORY_LOCK_BATCH` (default on) holds TITLE across consecutive mirrors and applies each immediately.
 pub(crate) fn mirror(handle: u64, placement: bool) {
     let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
-    with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_in(t, handle, placement));
+    let plan = mirror_plan(handle, placement);
+    with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_apply(t, plan));
 }
 
 /// One acquisition for every destination of one CopyDescriptors call. Byte copies themselves
@@ -1636,52 +1661,71 @@ pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
     let _mirror = Timer::new(Metric::DeviceMirror);
     frame_time::count(Metric::DeviceMirrors, ranges.iter().map(|r| u64::from(r.1)).sum());
     frame_time::count(Metric::MirrorBatches, 1);
+    // Descriptor reads + placed_info outside TITLE; apply (realize / host.mirror) under one hold.
+    let plans: Vec<MirrorPlan> = ranges
+        .iter()
+        .flat_map(|&(start, count, step)| {
+            (0..u64::from(count)).map(move |i| mirror_plan(start + i * step, false))
+        })
+        .collect();
     with_title_kind(Metric::HoldMirror, |t| {
-        for &(start, count, step) in ranges {
-            for i in 0..u64::from(count) { mirror_in(t, start + i * step, false); }
+        for plan in plans {
+            mirror_apply(t, plan);
         }
     });
 }
 
-fn mirror_in(t: &mut MetalTitle, handle: u64, placement: bool) {
-    /// What a view needs made before it can be mirrored: decided in place, without a copy of
-    /// the view (a constant buffer view, the usual one, needs nothing).
-    enum Realize {
-        Nothing,
-        Placed(u64, [u32; 14]),
-        Object(usize),
-    }
-    let realize = crate::descriptor::with_view(handle, |view| match view {
+/// What a view needs made before it can be mirrored: decided without TITLE (descriptor table +
+/// `placed_info` only). Host knows/resolve/realize/mirror still need the lock.
+enum MirrorPlan {
+    Nothing(u64),
+    Placed {
+        handle: u64,
+        placement: bool,
+        address: u64,
+        key: usize,
+        info: Option<super::textures::TextureInfo>,
+    },
+    Object { handle: u64, resource: usize },
+}
+
+fn mirror_plan(handle: u64, placement: bool) -> MirrorPlan {
+    crate::descriptor::with_view(handle, |view| match view {
         Some(crate::descriptor::View::Placed(_, res, d)) if res[0] > 1 => {
-            Realize::Placed(u64::from(d[10]) | u64::from(d[11]) << 32, *res)
+            let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+            let key = super::textures::placed_key(address, res);
+            let info = crate::resource::placed_info(address, res);
+            MirrorPlan::Placed { handle, placement, address, key, info }
         }
-        Some(crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..)) => Realize::Object(*r),
-        _ => Realize::Nothing,
-    });
-    match realize {
-        // A texture the title placed in its own memory has no resource object: the host
-        // reuses a GPU-written object's texture there, or makes one at the first view.
-        Realize::Placed(address, res) => {
-            let key = super::textures::placed_key(address, &res);
-            // A copy of the record of a view another placement covers shows the view in use.
+        Some(crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..)) => {
+            MirrorPlan::Object { handle, resource: *r }
+        }
+        _ => MirrorPlan::Nothing(handle),
+    })
+}
+
+fn mirror_apply(t: &mut MetalTitle, plan: MirrorPlan) {
+    let handle = match &plan {
+        MirrorPlan::Nothing(h) => *h,
+        MirrorPlan::Placed { handle, placement, address, key, info } => {
             if !placement {
-                t.copied_while_covered(key);
+                t.copied_while_covered(*key);
             }
-            if (placement || !t.host.knows(key))
-                && let Some(info) = crate::resource::placed_info(address, &res)
-                && let Some((pool, _)) = t.host.memory().resolve(address, 1)
+            if (*placement || !t.host.knows(*key))
+                && let Some(info) = info.clone()
+                && let Some((pool, _)) = t.host.memory().resolve(*address, 1)
             {
                 let _realize = Timer::new(Metric::Realize);
-                t.placed_view(address, key, pool.id, info, placement);
+                t.placed_view(*address, *key, pool.id, info, *placement);
             }
+            *handle
         }
-        // A view of a texture object that no list has used yet.
-        Realize::Object(r) => {
+        MirrorPlan::Object { handle, resource } => {
             let _realize = Timer::new(Metric::Realize);
-            t.realize(r);
+            t.realize(*resource);
+            *handle
         }
-        Realize::Nothing => {}
-    }
+    };
     if let Err(e) = t.host.mirror(handle) {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 3000 {
@@ -4842,6 +4886,28 @@ mod lock_batch_tests {
             // plus the outer with_held_run take → at least 2.
             assert!(title_lock_takes() - before >= 2);
         });
+    }
+
+    #[test]
+    fn block_title_pump_skips_encoding() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        crate::native::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
+        with_title(|t| t.pump());
+        crate::native::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn mirror_ranges_plans_outside_title_still_one_take() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let (_keep, handles) = recorded_handles(16);
+        let ranges: Vec<(u64, u32, u64)> = handles.iter().map(|&h| (h, 1, 32)).collect();
+        let before = title_lock_takes();
+        mirror_ranges(&ranges);
+        one_run(title_lock_takes() - before);
     }
 }
 

@@ -29,6 +29,10 @@ pub(crate) fn pass_on() -> bool {
     PASS_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Offlock sync uploads: skip `Title::pump` so timer cannot sample mid-`replaceRegion`.
+pub(crate) static BLOCK_TITLE_PUMP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub mod addr;
 pub(crate) mod change_proportional;
 pub mod console_state;

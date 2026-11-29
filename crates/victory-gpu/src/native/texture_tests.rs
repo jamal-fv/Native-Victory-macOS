@@ -486,6 +486,31 @@ fn textures_read_on_several_threads_get_their_own_texels() {
     }
 }
 
+/// Bookkeep under TITLE, `replaceRegion` outside with pump blocked: texels land, uploads counted.
+#[test]
+fn sync_apply_bookkeep_then_offlock_upload_fills_texture() {
+    let Some(pool) = pool(9130, 8) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![9u8; info.size]);
+    let pending = with_title(|t| {
+        assert!(t.realize(key));
+        let jobs = t.sync_jobs();
+        assert!(jobs.iter().any(|j| j.key == key));
+        let prepared = crate::native::textures::prepare(&jobs);
+        let pending = t.sync_apply_bookkeep(prepared);
+        assert_eq!(t.uploads_of(key), 1, "bookkeep stamps uploads before offlock write");
+        pending
+    })
+    .expect("title");
+    assert!(!pending.is_empty(), "changed texels need a Metal write");
+    crate::native::BLOCK_TITLE_PUMP.store(true, std::sync::atomic::Ordering::Release);
+    pending.run_offlock();
+    crate::native::BLOCK_TITLE_PUMP.store(false, std::sync::atomic::Ordering::Release);
+    assert!(read_mip(key, 0, 64, 64).iter().all(|&b| b == 9), "offlock upload wrote title bytes");
+}
+
 /// A texture released while a submission read its memory (without the host's lock): what was read
 /// is not uploaded into the texture that has its key by then.
 #[test]

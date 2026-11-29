@@ -554,6 +554,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Returns whether any piece ran or fence-wait retired (for the timer's backoff).
     pub fn pump(&mut self) -> bool {
         #[cfg(target_os = "macos")]
+        if super::BLOCK_TITLE_PUMP.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         if self.held.is_empty() {
             return false;
