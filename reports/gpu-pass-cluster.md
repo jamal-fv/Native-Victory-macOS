@@ -13,7 +13,7 @@ Baselines quoted (not re-measured): run **441** gpu **151.7**; merged **600** gp
 | Hash | `603fc8be4bf3c3ca` |
 | Role | Clustered / tiled lighting texture UAV (title compute; not FFX) |
 | In-game | **~14 ms** (441 / gpu-after-metalfx rank #4) |
-| Offline exclude Δ | **~6.3 ms** after FFX exclude (gpu2 f3700 warm) |
+| Offline exclude Δ | **6.35 ms** (gpu2 warm f3700: FFX-excl **39.61** → +603fc excl **33.26**) |
 | Capture shape | **99 dispatches / frame** (301 frames in world-522); groups often `228×1×1` / `324×1×1`, also `5×5×33` in `--cost` |
 | Native | 547 inst, 800 code dwords, vgprs=40, wave64, tpg=64, native `s_barrier`≈0 |
 | Translated | dxil 21784 B, metallib **20856 B**, TGSM exchange `[64 x i32]`, `air.wg.barrier`×22, `simd_ballot`×10 |
@@ -86,7 +86,7 @@ Duplicate `simd_ballot` of the same AIR predicate (`%77` twice → +2 barrier pa
 | Check | Result |
 |---|---|
 | Corpus sweep | **N/A (no IR change)** — tip already at `0d91a216`; prior v_dot4c sweep left `603fc` output hash unchanged |
-| Present | **320/320** on world-522 GPU replay (gpu2 exclude runs on this capture; re-confirm queued) |
+| Present | **320/320** on world-522 GPU replay (`warm_B2_no_ffx` / `warm_D2_cluster`, same capture) |
 | Integer/fixed | Untouched (no int lowering change) |
 | Pixel | No translator delta → pixel-identical by construction |
 
@@ -99,10 +99,10 @@ Duplicate `simd_ballot` of the same AIR predicate (`%77` twice → +2 barrier pa
 | **910** (quoted) | **106.1** | 281.4 | MetalFX |
 | This tip / pass | — | — | **no ALU win to ship**; whole-frame A/B not applicable without a code delta |
 
-Offline pass attribution (gpu2, quoted): FFX-exclude **39.6** → +cluster exclude **33.3** (**−6.3** ≈ this pass under replay). In-game share **~14**.
+Offline pass attribution (gpu2 warm f3700): FFX-exclude **39.609** → +cluster exclude **33.264** (**−6.345** ≈ this pass under replay; present 320/320 both). In-game share **~14**.
 
 ## 7. Status
 
-- **CONFIRMED:** native opcode histogram (no `v_dot4c`); AIR hot float/tex ≈1.07×; metallib 20.8 KB; `--cost` body = noop floor; 99 dispatches/frame; predicted cut 0% from instruction re-lowering.
+- **CONFIRMED:** native opcode histogram (no `v_dot4c`); AIR hot float/tex ≈1.07×; metallib 20.8 KB; `--cost` body = noop floor; 99 dispatches/frame; predicted cut **0%** from instruction re-lowering; offline pass Δ **6.35 ms**; present **320/320**.
 - **ASSUMED:** in-game ~14 ms continues to be dispatch floor + texture/UAV traffic (matches scratch noop vs ranked exclude).
-- **BLOCKED:** fresh offline `--gpu` exclude A/B + game-run wall on this tip — shared `game.lock` held by other agents' `victory` at profile time; measure script queued via `lockf` on `/Users/jamalahmed/Desktop/Projects/gta6-as-compat/game.lock`.
+- **BLOCKED:** whole-frame game-run `gpu`/`wall` on this tip — shared `game.lock` held (`lockf` + `victory` from other agents); no code delta to A/B anyway. Fresh exclude re-measure queued on the same lock (optional; numbers above already from this capture).
