@@ -79,14 +79,16 @@ per call MSC expands to scalar `lshr+and+trunc+sext` ×8 + `mul`×4 + `add`×4 �
 **After (emit `shl`/`ashr` extracts + `mul`/`add`, cache sext bytes per DXIL block):**
 on `2a9c` AIR: `ashr` 15776, nonzero-`shl` 11832, `mul` 14858 → ≈ **M=16 ops/dot** (CSE reuses shared packed operands; `shl 0` elided). Metallib 661672→444088 (−33%); AIR lines 192273→100969.
 
-**Prediction:** M/N = 16/40 = **0.40** → hangers offline ms ×0.40 if the body is ~100% dots (quoted `--cost` p50 **23.1 ms** → **~9.2 ms**). Relative A/B queued behind overlap victory (`game.lock`).
+**Prediction:** M/N = 16/40 = **0.40** → hangers offline ms ×0.40 if the body is ~100% dots (quoted `--cost` p50 **23.1 ms** → **~9.2 ms**).
 
-**Change:** `Lower::dot4_add_i8` + `i8_sext` cache; test `console_tests::v_dot4c_emits_byte_products_not_dot4_add`.
+**Measured `--cost`:** **BLOCKED** — continuous other-agent victory on `…/gta6-as-compat/game.lock` (wt-trace2 / wt-overlap). Cost A/B script queued via `lockf` (`/tmp/dot4probe/run-cost-ab.sh`).
+
+**Change:** `Lower::dot4_add_i8` + `i8_sext` cache; test `console_tests::v_dot4c_emits_byte_products_not_dot4_add`. Commits `bc01d1b8` / follow-up reports.
 
 ## In-game whole-frame / pixel
 
 - Baseline: run **441** wall 360.8 gpu 151.7 (quoted). Run **404** gpu 151.
-- After fix 4: **pending** quarantined `arm-fast.sh` (overlap holds `…/gta6-as-compat/game.lock`).
+- After fix 4: **BLOCKED** same GPU lock (no `arm-fast.sh` yet).
 - Bar: gpu+wall down, draws/cmds/passes unchanged, pixel-identical.
 
 ## Offline correctness
@@ -106,6 +108,6 @@ on `2a9c` AIR: `ashr` 15776, nonzero-`shl` 11832, `mul` 14858 → ≈ **M=16 ops
 
 ## Status
 
-- **CONFIRMED:** MSC Dot4Add = ~40 scalar AIR ops/dot, no native int8 DP4A; after fix M≈16 (M/N=0.40); hanger probe 0 regressions; metallib −33% on `2a9c`.
-- **ASSUMED:** hangers ms will track M/N once quarantined `--cost` lands; residual gap vs console remains HW ISA (1 op vs ~16).
-- **BLOCKED:** quarantined `--cost` A/B + game `gpu`/`wall` + present 320/320 — overlap victory holds `…/gta6-as-compat/game.lock` (not `/tmp/victory-game.lock`). Cost waiter polls `pgrep -x victory`.
+- **CONFIRMED:** MSC Dot4Add = ~40 scalar AIR ops/dot, no native int8 DP4A; after fix M≈16 (M/N=0.40); hanger + first-binds (4128) **0 regressions**; metallib −33% on `2a9c`.
+- **ASSUMED:** hangers ms tracks M/N (predict 23.1→~9.2); residual vs console is still HW (1 op vs ~16); bit-identical integer math (Windows valu_tests cover edges; Mac GPU verify pending).
+- **BLOCKED:** `--cost` A/B + frame `gpu`/`wall` + present 320/320 — other agents hold `…/gta6-as-compat/game.lock` with back-to-back victory runs. Exact: `pgrep -x victory` never stays clear long enough; cost script queued on that lock.
