@@ -429,7 +429,7 @@ fn froxel_corpus_containers_pair_host_threads() {
     let hs = super::translate_with(&bytes, on).unwrap();
     // LDS → not the one-wave-ALU clause (console threads stay [4,64,1], not flattened halves).
     assert_eq!(psv0_threads(&hs.dxil), [4, 64, 1]);
-    // v_cndmask of a mask: stays unpaired via that clause.
+    // v_cndmask of a mask SGPR: named floor (split_wave mask-join failures when paired).
     let path = dir.join("compute_5a9b8ff14bb89281.bin");
     if path.is_file() {
         let hs = super::translate_with(&std::fs::read(&path).unwrap(), on).unwrap();

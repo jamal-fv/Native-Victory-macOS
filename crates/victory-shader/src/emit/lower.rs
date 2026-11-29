@@ -1203,11 +1203,12 @@ impl<'a> Lower<'a> {
             if host32 {
                 // Paired form (`lower/paired.rs`): one host wave per console wave, two console
                 // lanes a thread. Lockstep; LDS-free console flow; and the one-wave LDS-free
-                // EXEC+ALU class (froxel and its 2-D/3-D siblings: host_threads flatten to
-                // [lanes/2,1,1]; thread ids rebuild from console flat via `s.threads`). Mask
-                // joins (`v_cndmask` of a mask), multi-wave atomics, and LDS stay off this
-                // clause. Synchronized / communicating stay on halves. Descriptor gaps fall
-                // back in `emit_kept`.
+                // EXEC+ALU class (any group shape; host_threads flatten to [lanes/2,1,1]).
+                // `v_cndmask_b32` of a lane-mask SGPR is a named floor: enabling it broke three
+                // split_wave mask-join tests (uniform loop exit mask, else rewrite, pre-branch
+                // move). Ballot-as-number (`s_bcnt`) sets `console_lanes` → halves. Multi-wave
+                // atomics and LDS stay off this clause. Synchronized / communicating stay on
+                // halves. Descriptor gaps fall back in `emit_kept`.
                 let lds_free = s.lds_dwords == 0;
                 let mask_lane_data = insts().any(|i| reads_mask_as_data_with(x.st, i, true));
                 let one_wave_alu = lds_free && one_wave && !console_lanes && !mask_lane_data;
