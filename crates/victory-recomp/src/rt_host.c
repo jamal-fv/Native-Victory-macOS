@@ -209,19 +209,45 @@ void rt_unresolved(Cpu *c, u64 t) {
 }
 
 void rt_dispatch(Cpu *c, u64 target) {
+  // One-entry TLS IC: hot indirect calls often repeat the same target.
+  static __thread u64 ic_target;
+  static __thread void (*ic_fn)(Cpu *);
+  static __thread const RtImport *ic_imp;
+  if (__builtin_expect(target == ic_target, 1)) {
+    if (ic_fn) {
+      ic_fn(c);
+      return;
+    }
+    if (ic_imp) {
+      import_call(c, ic_imp);
+      return;
+    }
+  }
   for (unsigned i = 0, n = __atomic_load_n(&n_images, __ATOMIC_ACQUIRE); i < n; i++) {
     const RtImg *m = &images[i];
     u64 rva = target - (u64)m->base;
     if (__builtin_expect(rva < m->size, 1)) {
       const RtEntry *e = lookup(m, (u32)rva);
-      if (__builtin_expect(e != 0, 1)) { e->fn(c); return; }
+      if (__builtin_expect(e != 0, 1)) {
+        ic_target = target;
+        ic_fn = e->fn;
+        ic_imp = 0;
+        e->fn(c);
+        return;
+      }
       rt_unresolved(c, target);
       return;
     }
   }
   if (target - (u64)imp_area < sizeof imp_area) {
     unsigned i = (unsigned)((target - (u64)imp_area) / 16);
-    if (i < n_imps) { import_call(c, &imps[i]); return; }
+    if (i < n_imps) {
+      ic_target = target;
+      ic_fn = 0;
+      ic_imp = &imps[i];
+      import_call(c, &imps[i]);
+      return;
+    }
   }
   rt_unresolved(c, target);
 }
