@@ -449,10 +449,61 @@ pub fn completed(
     }
 }
 
-/// One line at the end of every glue::present, after its TITLE guard and present timer drop.
-pub fn report() {
+/// Force frame-time accounting on (offline replay). Call before the first [`enabled`] check.
+pub fn enable_for_replay() {
+    let _ = ORIGIN.set(Instant::now());
+    // SAFETY: replay is a single-threaded startup path before Metal work begins.
+    unsafe { std::env::set_var("VICTORY_TRACE_FRAME_TIME", "1") };
+    let _ = enabled();
+}
+
+/// Drain Metal GPU time accumulated since the last take (ms). Same metric as in-game `gpu=`.
+pub fn take_gpu_ms() -> f64 {
     if !enabled() {
-        return;
+        return 0.0;
+    }
+    let snap = TOTAL.snapshot();
+    snap.values[Metric::Gpu as usize] as f64 / 1e6
+}
+
+/// How many command buffers have completed since the last take (drains with [`take_gpu_ms`]).
+pub fn peek_cbs_done() -> u64 {
+    if !enabled() {
+        return 0;
+    }
+    TOTAL.values[Metric::CbsDone as usize].load(Relaxed)
+}
+
+/// Selected frame-time fields for `VICTORY_TRACE_FRAME` / `VICTORY_TRACE_RUN` (ms / counts).
+#[derive(Clone, Debug, Default)]
+pub struct FrameTimingSnap {
+    pub wall_ms: f64,
+    pub execute_ms: f64,
+    pub gpu_ms: f64,
+    /// TITLE hold (`lock_held`) — host substrate reference for offline CPU replay.
+    pub host_ms: f64,
+    pub lock_held_ms: f64,
+    pub lock_wait_ms: f64,
+    pub lock_takes: u64,
+    pub lock_max_hold_ms: f64,
+    pub guest_ms: f64,
+    pub guest_host_ms: f64,
+    pub mirror_ms: f64,
+    pub prep_ms: f64,
+    pub cmds: u64,
+    pub draws: u64,
+    pub dispatches: u64,
+    pub passes_compute: u64,
+    pub passes_render: u64,
+    pub passes_blit: u64,
+    pub passes_clear: u64,
+}
+
+/// One line at the end of every glue::present, after its TITLE guard and present timer drop.
+/// Returns the interval snapshot when the switch is on (for frame-trace flush).
+pub fn report() -> Option<FrameTimingSnap> {
+    if !enabled() {
+        return None;
     }
     // Serialize reports only; writers keep using relaxed atomics without taking this mutex.
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -481,6 +532,27 @@ pub fn report() {
          fence_wait={fence_wait:.1} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
          cpu_guest_plus_held={cpu:.1} residual_wall_minus_cpu={residual:.1}"
     );
+    Some(FrameTimingSnap {
+        wall_ms,
+        execute_ms: snapshot.values[Metric::Execute as usize] as f64 / 1e6,
+        gpu_ms: gpu,
+        host_ms: lock_held,
+        lock_held_ms: lock_held,
+        lock_wait_ms: lock_wait,
+        lock_takes: snapshot.values[Metric::LockTakes as usize],
+        lock_max_hold_ms: snapshot.values[Metric::LockMaxHold as usize] as f64 / 1e6,
+        guest_ms: guest,
+        guest_host_ms: guest_host,
+        mirror_ms: snapshot.values[Metric::Mirror as usize] as f64 / 1e6,
+        prep_ms: snapshot.values[Metric::Prep as usize] as f64 / 1e6,
+        cmds: snapshot.values[Metric::Cmds as usize],
+        draws: snapshot.values[Metric::Draws as usize],
+        dispatches: snapshot.values[Metric::Dispatches as usize],
+        passes_compute: snapshot.values[Metric::PassesCompute as usize],
+        passes_render: snapshot.values[Metric::PassesRender as usize],
+        passes_blit: snapshot.values[Metric::PassesBlit as usize],
+        passes_clear: snapshot.values[Metric::PassesClear as usize],
+    })
 }
 
 #[cfg(test)]
