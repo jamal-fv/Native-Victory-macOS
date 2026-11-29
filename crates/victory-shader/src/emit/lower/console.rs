@@ -86,7 +86,15 @@ impl Lower<'_> {
                     .masks
                     .get(&lo)
                     .ok_or("a branch on an untracked mask")?;
-                (if self.communicating { self.any_mask(lo)? } else { self.any_lane(m)? }, name.ends_with("nz"))
+                // Console flow: one ballot per mask Value (cached), not per branch.
+                (
+                    if self.communicating || self.console_cf {
+                        self.any_mask(lo)?
+                    } else {
+                        self.any_lane(m)?
+                    },
+                    name.ends_with("nz"),
+                )
             }
             _ => return Err("a branch the console flow does not model"),
         };
@@ -121,7 +129,7 @@ impl Lower<'_> {
         // SCC tests the new EXEC. `s_*_saveexec` also writes a scalar, the
         // EXEC it replaces, and that write comes first (`s_*_wrexec` writes
         // the new EXEC to both).
-        if self.communicating {
+        if self.communicating || self.console_cf {
             let value = inst.write(Reg::S(EXEC))
                 .filter(|v| self.x.st.masks.contains_key(v))
                 .or_else(|| inst.writes.iter().find_map(|&(reg, v)| {

@@ -1195,6 +1195,9 @@ impl<'a> Lower<'a> {
                         // Eight independent scalar exchanges share two fences;
                         // each needs only one slot per host half.
                         lanes.div_ceil(64) * 2 * 8
+                    } else if console_cf {
+                        // Half-slots × 8 banks for batch_exchanges (was 64 full slots).
+                        2 * 8
                     } else { lanes.next_multiple_of(64) };
                 }
             } else if console_lanes || one_wave && s.lds_dwords > 0 && !fits {
@@ -2106,6 +2109,9 @@ impl<'a> Lower<'a> {
         } else {
             self.lower_blocks(&order, self.s.entry)?;
             self.fill_phis()?;
+            if self.console_cf && self.halves {
+                self.s.m.batch_exchanges(2, 8);
+            }
         }
         if self.x.rect_list && !self.guessed && self.x.native.stage == HwStage::Vs {
             super::rect::expand_vertex(&mut self.s).map_err(Stop::Fail)?;

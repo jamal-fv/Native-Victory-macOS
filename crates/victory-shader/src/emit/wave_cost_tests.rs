@@ -152,3 +152,5 @@ fn constant_exec_half_makes_same_half_readlane_local() {
     );
     assert!(!l.wave_read_lane_calls.is_empty());
 }
+
+

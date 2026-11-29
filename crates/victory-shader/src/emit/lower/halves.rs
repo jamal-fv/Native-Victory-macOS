@@ -284,7 +284,7 @@ impl Lower<'_> {
             }
             None => hi,
         };
-        if self.synchronized {
+        if self.synchronized || self.console_cf {
             self.s.m.exchange_end(at, start);
         }
         Ok((lo, hi))
@@ -359,10 +359,9 @@ impl Lower<'_> {
         self.s.flags |= flags::WAVE_OPS;
         let start = self.s.m.exchange_start(c);
         let f = self.console_flat();
-        // One slot per host half: every thread of it stores the same value.
-        // Cross-half constant lanes keep this path so synchronized exchange
-        // hoisting still sees the same shape as a computed-lane read.
-        let (slot_index, value) = if self.communicating {
+        // Half-slots when exchanges are batched (communicating / one-wave console flow).
+        let half_slots = self.communicating || self.console_cf;
+        let (slot_index, value) = if half_slots {
             let five = self.s.m.i32(5);
             let low = self.s.m.bin(c, Bin::And, lane, k31);
             let value = self.read_lane(x, low);
@@ -377,7 +376,7 @@ impl Lower<'_> {
         let wave = self.s.m.bin(c, Bin::And, f, not63);
         let lane = self.s.m.bin(c, Bin::And, lane, k63);
         let src = self.s.m.bin(c, Bin::Or, wave, lane);
-        let index = if self.communicating {
+        let index = if half_slots {
             let five = self.s.m.i32(5);
             self.s.m.bin(c, Bin::LShr, src, five)
         } else {
@@ -387,11 +386,11 @@ impl Lower<'_> {
         let r = self.s.m.load(c, p);
         self.xchg_barrier(c);
         // Guess: a lane the group lacks reads as 0 (the console reads whatever its VGPR holds).
-        let result = match self.xchg_written(c, src, 0) {
+        let result = match self.xchg_written(c, src, if half_slots { 5 } else { 0 }) {
             Some(there) => self.s.m.select(c, there, r, z),
             None => r,
         };
-        if self.synchronized {
+        if self.synchronized || self.console_cf {
             self.s.m.exchange_end(c, start);
         }
         Ok(result)

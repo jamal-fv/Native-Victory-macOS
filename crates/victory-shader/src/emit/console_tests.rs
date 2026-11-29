@@ -315,4 +315,6 @@ fn a_whole_wave_section_outside_the_sum_simulator_uses_console_flow() {
     let l = lower_body(&body, 64, false).unwrap();
     assert!(l.console_flow && l.exchanges);
     assert_eq!(l.wave_size, Some(32));
+    // Half-slot banks (2×8): cross-half readlane is two barriers, not a 64-slot array.
+    assert!(l.barriers <= 4, "barriers={}", l.barriers);
 }
