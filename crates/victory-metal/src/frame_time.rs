@@ -49,6 +49,7 @@ metrics! {
     HoldResource => ("hold_resource", Ms),
     HoldOther => ("hold_other", Ms),
     Guest => ("guest", Ms),
+    GuestMax => ("guest_max", Ms),
     GuestHost => ("guest_host", Ms),
     Guests => ("guests", Count),
     TimerPump => ("timer_pump", Ms),
@@ -311,8 +312,63 @@ pub fn lock_released(held: Instant, kind: Metric) {
 
 thread_local! {
     static GUEST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static GUEST_PURE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static GUEST_HOST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // Index into open_guest_pure() while this thread is in pure guest.
+    static GUEST_OPEN_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+// Cross-thread open pure-guest clocks so report() can charge in-flight guest=0.0 gaps.
+fn open_guest_pure() -> &'static Mutex<Vec<Option<Instant>>> {
+    static OPEN: OnceLock<Mutex<Vec<Option<Instant>>>> = OnceLock::new();
+    OPEN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn start_guest_pure() {
+    let now = Instant::now();
+    let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = GUEST_OPEN_SLOT.get() {
+        open[slot] = Some(now);
+        return;
+    }
+    let slot = open.iter().position(|e| e.is_none()).unwrap_or_else(|| {
+        open.push(None);
+        open.len() - 1
+    });
+    open[slot] = Some(now);
+    GUEST_OPEN_SLOT.set(Some(slot));
+}
+
+fn flush_guest_pure() {
+    let Some(slot) = GUEST_OPEN_SLOT.get() else {
+        return;
+    };
+    let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(started) = open[slot].take() {
+        if GUEST_HOST_DEPTH.get() == 0 {
+            let ns = nanos(started.elapsed());
+            TOTAL.add(Metric::Guest, ns);
+            TOTAL.max(Metric::GuestMax, ns);
+        }
+    }
+}
+
+fn charge_open_guest_pures(since_last: Duration) {
+    let now = Instant::now();
+    // Cap to the present interval: open clocks may predate the last report (load, catch-up).
+    let cap = nanos(since_last);
+    let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+    let mut max_ns = 0u64;
+    for slot in open.iter_mut() {
+        if let Some(started) = *slot {
+            let ns = nanos(now.duration_since(started)).min(cap);
+            TOTAL.add(Metric::Guest, ns);
+            max_ns = max_ns.max(ns);
+            *slot = Some(now);
+        }
+    }
+    if max_ns > 0 {
+        TOTAL.max(Metric::GuestMax, max_ns);
+    }
 }
 
 /// Outermost entry into lifted title code (`rt_call_guest` / bridge `call_win64`).
@@ -324,7 +380,7 @@ pub fn guest_enter() {
         let n = d.get().saturating_add(1);
         d.set(n);
         if n == 1 {
-            GUEST_PURE.set(Some(Instant::now()));
+            start_guest_pure();
             TOTAL.add(Metric::Guests, 1);
         }
     });
@@ -342,17 +398,15 @@ pub fn guest_leave() {
         }
         if n == 1 {
             flush_guest_pure();
+            if let Some(slot) = GUEST_OPEN_SLOT.take() {
+                let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+                if slot < open.len() {
+                    open[slot] = None;
+                }
+            }
         }
         d.set(n - 1);
     });
-}
-
-fn flush_guest_pure() {
-    if let Some(started) = GUEST_PURE.take() {
-        if GUEST_HOST_DEPTH.get() == 0 {
-            TOTAL.add(Metric::Guest, nanos(started.elapsed()));
-        }
-    }
 }
 
 fn guest_host_enter() {
@@ -377,7 +431,7 @@ fn guest_host_leave(hold_ns: u64) {
         if n == 1 {
             TOTAL.add(Metric::GuestHost, hold_ns);
             if GUEST_DEPTH.get() > 0 {
-                GUEST_PURE.set(Some(Instant::now()));
+                start_guest_pure();
             }
         }
         h.set(n - 1);
@@ -521,6 +575,8 @@ pub fn report() -> Option<FrameTimingSnap> {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
+    // Charge in-flight pure guest capped to this interval (else guest=0.0 on long-lived entries).
+    charge_open_guest_pures(wall);
     let snapshot = TOTAL.snapshot();
     let wall_ms = wall.as_secs_f64() * 1e3;
     tracing::warn!("frame time: wall={wall_ms:.1}{snapshot}");
@@ -529,6 +585,7 @@ pub fn report() -> Option<FrameTimingSnap> {
         tracing::warn!("frame lock takes: {takes}");
     }
     let guest = snapshot.values[Metric::Guest as usize] as f64 / 1e6;
+    let guest_max = snapshot.values[Metric::GuestMax as usize] as f64 / 1e6;
     let guest_host = snapshot.values[Metric::GuestHost as usize] as f64 / 1e6;
     let lock_held = snapshot.values[Metric::LockHeld as usize] as f64 / 1e6;
     let lock_wait = snapshot.values[Metric::LockWait as usize] as f64 / 1e6;
@@ -536,12 +593,13 @@ pub fn report() -> Option<FrameTimingSnap> {
     let present = snapshot.values[Metric::Present as usize] as f64 / 1e6;
     let drawable = snapshot.values[Metric::Drawable as usize] as f64 / 1e6;
     let gpu = snapshot.values[Metric::Gpu as usize] as f64 / 1e6;
-    // guest is TITLE-excluded lifted CPU; guest_host overlaps lock_held. lock_wait is summed over threads.
-    let cpu = guest + lock_held;
+    // guest = sum of pure guest CPU across threads (can exceed wall); guest_max = hottest thread.
+    // guest_host overlaps lock_held. lock_wait is summed over threads.
+    let cpu = guest_max + lock_held;
     let residual = wall_ms - cpu;
     tracing::warn!(
-        "frame account: guest={guest:.1} guest_host={guest_host:.1} lock_held={lock_held:.1} lock_wait={lock_wait:.1} \
-         fence_wait={fence_wait:.1} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
+        "frame account: guest={guest:.1} guest_max={guest_max:.1} guest_host={guest_host:.1} lock_held={lock_held:.1} \
+         lock_wait={lock_wait:.1} fence_wait={fence_wait:.1} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
          cpu_guest_plus_held={cpu:.1} residual_wall_minus_cpu={residual:.1}"
     );
     Some(FrameTimingSnap {
@@ -611,5 +669,43 @@ mod tests {
         // a.rs:1 has n=2; b.rs:2 has n=1 → take-rank leads with a.
         assert!(takes.starts_with("a.rs:1 "), "{takes}");
         assert!(take_lock_site_lines().is_none());
+    }
+
+    #[test]
+    fn charge_open_guest_pures_moves_in_flight_time_into_guest() {
+        // Simulate the world-frame bug: guest entered, never left, never took TITLE.
+        start_guest_pure();
+        std::thread::sleep(Duration::from_millis(5));
+        let before = TOTAL.values[Metric::Guest as usize].load(Relaxed);
+        charge_open_guest_pures(Duration::from_millis(100));
+        let after = TOTAL.values[Metric::Guest as usize].load(Relaxed);
+        let got = after.saturating_sub(before);
+        assert!(
+            got >= 4_000_000,
+            "expected ≥4ms charged, got {got} ns (before={before} after={after})"
+        );
+        let max = TOTAL.values[Metric::GuestMax as usize].load(Relaxed);
+        assert!(max >= 4_000_000, "guest_max {max}");
+        // Cap: a long-lived open clock must not charge more than since_last.
+        start_guest_pure();
+        std::thread::sleep(Duration::from_millis(5));
+        let before = TOTAL.values[Metric::Guest as usize].swap(0, Relaxed);
+        let _ = before;
+        TOTAL.values[Metric::GuestMax as usize].store(0, Relaxed);
+        charge_open_guest_pures(Duration::from_millis(1));
+        let capped = TOTAL.values[Metric::Guest as usize].load(Relaxed);
+        assert!(
+            capped <= 1_500_000,
+            "expected cap ~1ms, got {capped} ns"
+        );
+        flush_guest_pure();
+        if let Some(slot) = GUEST_OPEN_SLOT.take() {
+            let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+            if slot < open.len() {
+                open[slot] = None;
+            }
+        }
+        let _ = TOTAL.values[Metric::Guest as usize].swap(0, Relaxed);
+        let _ = TOTAL.values[Metric::GuestMax as usize].swap(0, Relaxed);
     }
 }

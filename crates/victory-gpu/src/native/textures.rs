@@ -3382,6 +3382,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if super::pass_on() && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0) {
                 eprintln!("PASSUPLOAD key={key:#x} fmt={} {}x{} at={:#x} rt={} uav={} uploads={} blank={} unreadable={}", t.info.format, t.info.width, t.info.height, t.info.memory as usize, t.info.render_target(), t.info.flags & UNORDERED_ACCESS != 0, t.uploads, r.blank, r.unreadable);
             }
+            let tex = Rc::clone(&t.texture);
             t.last = Some(r.hash);
             match detiled {
                 Ok(()) => {
