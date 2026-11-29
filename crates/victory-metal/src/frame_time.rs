@@ -153,6 +153,7 @@ metrics! {
     EncCompute => ("enc_compute", Ms),
     EncRender => ("enc_render", Ms),
     EncBlit => ("enc_blit", Ms),
+    ParEncPieces => ("par_enc_pieces", Count),
     Commit => ("commit", Ms),
     HeapSets => ("heap_sets", Ms),
     Gpu => ("gpu", Ms),

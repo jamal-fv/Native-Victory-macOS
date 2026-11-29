@@ -8,6 +8,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_metal::*;
 use std::ptr::NonNull;
+
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 pub struct Metal {
@@ -117,6 +118,10 @@ pub struct Metal {
     pub(crate) blit_signal: std::cell::Cell<u64>,
     /// Value the next title CB must wait for (0 = none).
     pub(crate) blit_wait: std::cell::Cell<u64>,
+    /// `VICTORY_PARALLEL_ENCODE=1`: encode submission pieces on worker threads (commit stays ordered).
+    pub(crate) parallel_encode: bool,
+    /// Serialises `counts` / ICB tallies while parallel encode workers run.
+    pub(crate) encode_meta: std::sync::Mutex<()>,
 }
 
 /// The most passes of a submission in one command buffer unless `VICTORY_PASSES_PER_BUFFER` says
@@ -216,9 +221,20 @@ impl Metal {
     }
 
     pub(crate) fn count(&self, f: impl FnOnce(&mut ResidencyCounts)) {
+        let _meta = self
+            .parallel_encode
+            .then(|| self.encode_meta.lock().unwrap_or_else(|e| e.into_inner()));
         let mut c = self.counts.get();
         f(&mut c);
         self.counts.set(c);
+    }
+
+    pub(crate) fn note_icb(&self, runs: u64, cmds: u64) {
+        let _meta = self
+            .parallel_encode
+            .then(|| self.encode_meta.lock().unwrap_or_else(|e| e.into_inner()));
+        self.icb_runs.set(self.icb_runs.get() + runs);
+        self.icb_cmds.set(self.icb_cmds.get() + cmds);
     }
 }
 
@@ -570,12 +586,20 @@ impl Metal {
             blit_event: Default::default(),
             blit_signal: Default::default(),
             blit_wait: Default::default(),
+            parallel_encode: crate::parallel_encode::enabled(),
+            encode_meta: std::sync::Mutex::new(()),
         })
     }
 
     /// Tests: force the ICB compute path on or off regardless of the env switch.
     pub fn with_indirect_commands(mut self, on: bool) -> Self {
         self.indirect_commands = on;
+        self
+    }
+
+    /// Tests / probes: force parallel piece encode on or off.
+    pub fn with_parallel_encode(mut self, on: bool) -> Self {
+        self.parallel_encode = on;
         self
     }
 
