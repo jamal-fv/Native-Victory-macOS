@@ -245,8 +245,9 @@ thread_local! {
     static LOCK_BATCH_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static HELD_RUN: std::cell::RefCell<Option<HeldRun>> = const { std::cell::RefCell::new(None) };
     static HELD_TITLE: std::cell::Cell<*mut MetalTitle> = const { std::cell::Cell::new(std::ptr::null_mut()) };
-    static PENDING_MIRRORS: std::cell::RefCell<Vec<MirrorPlan>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+static PENDING_MIRRORS: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
 
 fn ensure_title(guard: &mut TitleGuard) -> bool {
     if guard.is_some() {
@@ -1670,10 +1671,12 @@ fn apply_mirror_batch(t: &mut MetalTitle, batch: Vec<MirrorPlan>) {
 }
 
 fn flush_pending_mirrors() {
-    let batch = PENDING_MIRRORS.with(|p| std::mem::take(&mut *p.borrow_mut()));
-    if batch.is_empty() {
+    let raw = std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
+    if raw.is_empty() {
         return;
     }
+    // Plan offlock (descriptor / placed_info); apply needs TITLE.
+    let batch: Vec<MirrorPlan> = raw.into_iter().map(|(h, p)| mirror_plan(h, p)).collect();
     frame_time::count(Metric::MirrorBatches, 1);
     let live = HELD_TITLE.get();
     if !live.is_null() {
@@ -1701,15 +1704,16 @@ fn flush_pending_mirrors() {
 /// [`PENDING_MIRROR_FLUSH`] (or sooner on list/submit TITLE takes) — one acquire per batch.
 pub(crate) fn mirror(handle: u64, placement: bool) {
     let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
-    let plan = mirror_plan(handle, placement);
     if !lock_batch_on() {
+        let plan = mirror_plan(handle, placement);
         with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_apply(t, plan));
         return;
     }
-    let flush = PENDING_MIRRORS.with(|p| {
-        p.borrow_mut().push(plan);
-        p.borrow().len() >= PENDING_MIRROR_FLUSH
-    });
+    let flush = {
+        let mut p = PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
+        p.push((handle, placement));
+        p.len() >= PENDING_MIRROR_FLUSH
+    };
     if flush {
         flush_pending_mirrors();
     }
