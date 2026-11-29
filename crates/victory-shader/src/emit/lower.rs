@@ -1210,10 +1210,10 @@ impl<'a> Lower<'a> {
             if host32 {
                 // Paired form (`lower/paired.rs`): one host wave per console wave, two console
                 // lanes a thread. Lockstep; LDS-free console flow; LDS-free EXEC+ALU (any group
-                // shape); and LDS-free `v_cndmask` of a lane-mask SGPR via if-conversion joins
-                // (`paired_joins`: CondBr would follow only the lower twin). Floors: buffer/LDS
-                // atomics (append counts); LDS without lockstep; cyclic mask-join programs
-                // (paired_joins is acyclic). Ballot-as-number (`s_bcnt`) → halves.
+                // shape); one-wave acyclic `v_cndmask` of a lane-mask SGPR via if-conversion
+                // joins (`paired_joins`). Floors: multi-wave buffer/LDS atomics (synchronized
+                // path; CAS loops need divergent CondBr); LDS without lockstep (EXEC-narrow
+                // gather / `tile_wave`); cyclic mask-joins. Ballot-as-number (`s_bcnt`) → halves.
                 let lds_free = s.lds_dwords == 0;
                 let mask_lane_data = insts().any(|i| reads_mask_as_data_with(x.st, i, true));
                 let atomics = insts().any(|i| {
@@ -5985,9 +5985,9 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        // One atomic for the console's wave: a host wave must be all of it.
+        // One atomic for the console's wave: a host wave must be all of it (or paired twins).
         let lanes: u32 = self.s.threads.map_or(0, |t| t.iter().product());
-        if self.halves || self.host32 && lanes > 32 {
+        if self.halves || self.host32 && !self.paired && lanes > 32 {
             return Err("ds_append or ds_consume in a console wave the host splits");
         }
         let reg = dst_reg.ok_or("an append result")?;
@@ -5998,11 +5998,15 @@ impl<'a> Lower<'a> {
         let g = self.begin_guarded(guard);
         let c = self.cur;
         let i32t = self.s.t.i32;
-        // The valid lanes: those running here.
-        let on = self.s.m.bool(true);
-        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
-        let (x, y) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        // Valid lane count: both twins when paired (64 console lanes), else host ballot.
+        let (x, y) = if self.paired {
+            self.paired_ballot(c, |l| Ok(l.s.m.bool(true)))?
+        } else {
+            let on = self.s.m.bool(true);
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+            (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1))
+        };
         let nx = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[x]);
         let ny = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[y]);
         let n = self.s.m.bin(c, Bin::Add, nx, ny);

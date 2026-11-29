@@ -349,6 +349,12 @@ impl Lower<'_> {
             }
             self.lds_last = Some(write);
         }
+        // Wave-level append/consume: one atomic for both twins, not once per twin.
+        if matches!(name, "ds_append" | "ds_consume") {
+            self.inst(b, i)?;
+            self.mirror(inst);
+            return Ok(());
+        }
         self.inst(b, i)?;
         self.swap_lanes();
         let r = self.inst(b, i);
