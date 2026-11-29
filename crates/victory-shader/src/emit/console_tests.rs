@@ -353,6 +353,23 @@ fn lds_free_acyclic_cndmask_of_mask_pairs_via_joins() {
     assert_eq!(l.threads, Some([32, 1, 1]));
 }
 
+/// LDS + EXEC narrow stays unpaired: twin fences cannot schedule the gather (`tile_wave`).
+#[test]
+fn lds_with_exec_bounds_stays_unpaired_without_lockstep() {
+    let body = [
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        0xBF88_0002, // s_cbranch_execz +2 (ds_write is two dwords)
+        0xD834_0000,
+        0x0000_0202, // ds_write_b32 v2, v2
+        0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+    ];
+    let on = super::Options { paired_waves: true, ..Default::default() };
+    let l = lower_body_options(&body, 64, 512, on).unwrap();
+    assert!(!l.paired, "EXEC-narrow LDS needs lockstep / twin fence schedule");
+    assert_eq!(l.threads, Some([64, 1, 1]));
+}
+
 /// Ballot-as-number without console_cf keeps halves under paired_waves (not froxel clause).
 #[test]
 fn lds_free_ballot_without_console_cf_stays_on_halves_when_paired() {
