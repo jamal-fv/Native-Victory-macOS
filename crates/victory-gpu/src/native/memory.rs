@@ -378,6 +378,15 @@ impl PoolTable {
         DirtyRanges::Ranges(g.dirty.clone())
     }
 
+    /// Test helper: force [`DirtyRanges::Full`] so probe scheduling tests still visit every key
+    /// under `VICTORY_TEXTURE_DIRTY` (they assert cursor/round-robin, not the dirty skip).
+    #[cfg(test)]
+    pub fn test_dirty_full(&self) {
+        let mut g = self.lock();
+        g.dirty_full = true;
+        g.dirty.clear();
+    }
+
     /// Title ranges that changed since the last call (for change-only follow). Empty means no
     /// mapping changed; [`DirtyRanges::Full`] means walk every followed view.
     pub fn take_dirty(&self) -> DirtyRanges {
