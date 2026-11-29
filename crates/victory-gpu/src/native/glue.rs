@@ -346,7 +346,9 @@ fn run_with_guard<R>(guard: &mut TitleGuard, f: impl FnOnce(&mut MetalTitle) -> 
     })
 }
 
-/// Take or continue a TITLE run for `kind`, applying `f` immediately under that one take.
+/// Apply `f` under TITLE. Reuses a held run of the same `kind` when one is open on this thread
+/// (explicit `with_held_run` / nested); otherwise one take for this call — never parks TITLE
+/// across a COM return (that idled the GPU: runs 389–393).
 fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if !lock_batch_on() {
         return with_title_kind(metric, f);
@@ -354,7 +356,6 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
     if FAILED.load(Ordering::Relaxed) {
         return None;
     }
-    // Nested while a title pointer is already live on this thread.
     let live = HELD_TITLE.get();
     if !live.is_null() {
         TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
@@ -364,29 +365,51 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
         return Some(r);
     }
     HELD_RUN.with(|cell| {
-        let need_new = match cell.borrow().as_ref() {
-            Some(h) if h.kind == kind && h.ops < RUN_OP_LIMIT => false,
-            _ => true,
-        };
-        if need_new {
-            *cell.borrow_mut() = None;
-            let mut guard = lock().kind(metric);
-            if !ensure_title(&mut guard) {
-                return None;
-            }
-            if matches!(kind, RunKind::Mirror) {
-                frame_time::count(Metric::MirrorBatches, 1);
-            }
-            *cell.borrow_mut() = Some(HeldRun { guard, kind, ops: 0 });
-        }
-        let mut held = cell.borrow_mut().take().expect("held run");
-        held.guard.kind = metric;
-        let r = run_with_guard(&mut held.guard, f);
-        held.ops = held.ops.saturating_add(1);
-        if held.ops < RUN_OP_LIMIT {
+        let reuse = matches!(
+            cell.borrow().as_ref(),
+            Some(h) if h.kind == kind && h.ops < RUN_OP_LIMIT
+        );
+        if reuse {
+            let mut held = cell.borrow_mut().take().expect("held run");
+            held.guard.kind = metric;
+            let r = run_with_guard(&mut held.guard, f);
+            held.ops = held.ops.saturating_add(1);
             *cell.borrow_mut() = Some(held);
+            return r;
         }
-        r
+        // Singular call: take, apply, release. No cross-COM hold.
+        let mut guard = lock().kind(metric);
+        if !ensure_title(&mut guard) {
+            return None;
+        }
+        if matches!(kind, RunKind::Mirror) {
+            frame_time::count(Metric::MirrorBatches, 1);
+        }
+        run_with_guard(&mut guard, f)
+    })
+}
+
+/// Open a TITLE run for `kind` for the duration of `f` so consecutive ops inside share one take.
+fn with_held_run<R>(kind: RunKind, metric: Metric, f: impl FnOnce() -> R) -> Option<R> {
+    if !lock_batch_on() {
+        return Some(f());
+    }
+    if FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    HELD_RUN.with(|cell| {
+        *cell.borrow_mut() = None;
+        let mut guard = lock().kind(metric);
+        if !ensure_title(&mut guard) {
+            return None;
+        }
+        if matches!(kind, RunKind::Mirror) {
+            frame_time::count(Metric::MirrorBatches, 1);
+        }
+        *cell.borrow_mut() = Some(HeldRun { guard, kind, ops: 0 });
+        let r = f();
+        *cell.borrow_mut() = None;
+        Some(r)
     })
 }
 
@@ -1442,9 +1465,13 @@ pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
     if ranges.iter().all(|r| r.1 == 0) { return; }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("VICTORY_MIRROR_BATCH").as_deref() != Ok("0")) {
-        for &(start, count, step) in ranges {
-            for i in 0..u64::from(count) { mirror(start + i * step, false); }
-        }
+        let _ = with_held_run(RunKind::Mirror, Metric::HoldMirror, || {
+            for &(start, count, step) in ranges {
+                for i in 0..u64::from(count) {
+                    mirror(start + i * step, false);
+                }
+            }
+        });
         return;
     }
     let _mirror = Timer::new(Metric::DeviceMirror);
@@ -4482,7 +4509,7 @@ mod lock_batch_tests {
     }
 
     #[test]
-    fn consecutive_mirrors_share_one_title_take() {
+    fn held_mirror_run_takes_one_title_lock_for_many_handles() {
         let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
@@ -4496,10 +4523,11 @@ mod lock_batch_tests {
         });
         let batched = with_lock_batch(true, || {
             let before = title_lock_takes();
-            for &h in &handles {
-                mirror(h, true);
-            }
-            end_held_run();
+            with_held_run(RunKind::Mirror, Metric::HoldMirror, || {
+                for &h in &handles {
+                    mirror(h, true);
+                }
+            });
             title_lock_takes() - before
         });
         assert!(unbatched >= 64, "unbatched={unbatched}");
@@ -4508,7 +4536,7 @@ mod lock_batch_tests {
     }
 
     #[test]
-    fn consecutive_root_tables_share_one_title_take() {
+    fn held_list_run_takes_one_title_lock_for_many_root_tables() {
         let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
@@ -4523,10 +4551,11 @@ mod lock_batch_tests {
         });
         let batched = with_lock_batch(true, || {
             let before = title_lock_takes();
-            for i in 0..n {
-                root_table(list, false, 0, 0xB000_0000 + u64::from(i) * 32);
-            }
-            end_held_run();
+            with_held_run(RunKind::List(list as usize), Metric::HoldList, || {
+                for i in 0..n {
+                    root_table(list, false, 0, 0xB000_0000 + u64::from(i) * 32);
+                }
+            });
             title_lock_takes() - before
         });
         assert!(unbatched >= u64::from(n), "unbatched={unbatched}");
@@ -4535,39 +4564,40 @@ mod lock_batch_tests {
     }
 
     #[test]
-    fn finish_list_releases_held_run_for_that_list() {
+    fn singular_ops_do_not_park_title_across_calls() {
         let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
         let list = crate::list::test_list(true, std::ptr::null());
         with_lock_batch(true, || {
             let before = title_lock_takes();
-            for i in 0..16u32 {
+            for i in 0..8u32 {
                 root_table(list, false, 0, 0xB200_0000 + u64::from(i) * 32);
             }
-            one_run(title_lock_takes() - before);
-            finish_list(list);
-            let mid = title_lock_takes();
-            root_table(list, false, 0, 0xB200_0000);
-            end_held_run();
-            one_run(title_lock_takes() - mid);
+            let takes = title_lock_takes() - before;
+            // One take per COM-style call: no cross-call hold.
+            assert!(takes >= 8, "takes={takes}");
         });
     }
 
     #[test]
-    fn with_list_continues_the_same_list_run() {
+    fn finish_list_ends_an_open_list_run() {
         let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
         let list = crate::list::test_list(true, std::ptr::null());
         with_lock_batch(true, || {
             let before = title_lock_takes();
-            for i in 0..16u32 {
-                root_table(list, false, 0, 0xB100_0000 + u64::from(i) * 32);
-            }
-            let _ = with_list(list, |_, _| ());
-            end_held_run();
-            one_run(title_lock_takes() - before);
+            with_held_run(RunKind::List(list as usize), Metric::HoldList, || {
+                for i in 0..8u32 {
+                    root_table(list, false, 0, 0xB100_0000 + u64::from(i) * 32);
+                }
+                finish_list(list);
+                root_table(list, false, 0, 0xB100_0000);
+            });
+            // finish_list ends the run; the root_table inside the closure after it takes again,
+            // plus the outer with_held_run take → at least 2.
+            assert!(title_lock_takes() - before >= 2);
         });
     }
 }
