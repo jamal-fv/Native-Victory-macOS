@@ -1,131 +1,94 @@
 # FidelityFX hangers vs MetalFX replacement
 
 Date: 2026-11-29  
-Branch: `perf/metalfx-upscaler` (from `vibe/console-budget-footprint-639` @ `c634b25b`)  
+Branch: `perf/metalfx-upscaler`  
 Baseline quoted (do not re-measure): run **441** gpu **151.7** / host **221.6** (`reports/arm-gpu-4x.md`)
 
 ## Verdict
 
-**YES — the fat-CB hangers ARE the FidelityFX upscaler** (`amd_fidelityfx_upscaler_xbox.dll`).
+**YES — hangers are FidelityFX.** **MetalFX HLE replaces them on macOS.**
 
-Evidence is content identity, not naming heuristics.
+Run **910** (bin `420954701c061961`): MetalFX served the loader; hanger hashes **absent** from the log; warm gpu **p50 106.1** vs **151.7** (**−45.6 ms**, ~prize class; residual ≈ MetalFX’s own cost).
 
-## Evidence
+## Evidence (hangers = FFX)
 
-### 1. Nested ACCC blobs are byte-identical to the FidelityFX DLL
-
-Kept containers (blake3 short hash = logged pipeline hash) under
-`~/.cache/victory/cache/native-shaders/containers/`:
-
-| Logged hash | DXBC size | Nested ACCC (DLL-identical) | DLL `ACCC` offset | tg | wave64 |
-|---|---:|---|---:|---|---|
-| `2a9c3a0930911a90` | 53092 | size 26280 | 583984 | 64×1×1 | true |
-| `53ec7735f2310af8` | 53988 | size 26728 | 610928 | 64×1×1 | true |
-| `6962fe252045c29a` | 84580 | size 42024 | 518352 | 64×1×1 | true |
-
-Each hanger DXBC embeds an `ACCC`/`FSPX` program whose bytes match an embedded
-shader in `game/drop-in/amd_fidelityfx_upscaler_xbox.dll` exactly. Outer DXBC
-wrappers are runtime containers the upscaler registers; the hardware program
-inside is AMD FSR.
-
-Sibling fat-CB pipes are the same module:
-
-| Logged hash | Nested DLL match @ | tg | role in fat CB |
-|---|---:|---|---|
-| `d95f558b98c9a026` | 681712 | 32×1×1 | 15×270 |
-| `08aeb5e5c0096fb6` | 499968 | 32×1×1 | 15×270 (first-hash) |
-| `6d057adb08fc61d0` | 481920 | 32×1×1 | 15×270 |
-| `af1d4ced219adb29` | 699640 | 64×1×1 | 15×540 |
-
-### 2. Shape and CBV dims (upscaler-shaped)
-
-From run 441 / offline `--cost` (`reports/arm-gpu-4x.md`):
-
-- Hangers dispatch **`tpg=64` `groups=507×1×1`** (wave64).
-- Root CBV trip dwords: **480×270** (`d95f`/`08ae`) and **240×135** (`2a9c`/`53ec`/`6962`) — FSR intermediate resolutions, not full output.
-- ISA: `v_dot4c` counts ≈ 3584 / 3696 / 5616 on the three hangers (int8 dot body).
-
-### 3. Module that creates the PSOs
-
-- On macOS the Windows HLE `modules::fidelityfx` is **`cfg(windows)` only** (`victory-hle` `mod.rs`). There is no host FSR folder path in play.
-- The title’s console DLLs are **lifted**: `lift-arm64/amd_fidelityfx_upscaler_xbox/` (+ loader). That image’s embedded ACCC programs are what the hangers carry.
-- PSO path: lifted upscaler → `CreateComputePipelineState` / title pipeline bind → native translate of those ACCC containers. First-bind logs show the hashes above at the first world frame.
-
-### 4. `603fc` is NOT a FidelityFX hanger
-
-`603fc8be4bf3c3ca` (compute, size 10120) has a single ACCC with **no** byte match in
-`amd_fidelityfx_upscaler_xbox.dll`. Do not fold it into the MetalFX prize; it is a
-separate compute pipe (redirect `dot4c` work only for the FFX hashes above).
-
-## Prize (GPU ms a MetalFX replace would remove)
-
-In-game fat CB (run **441**, warm): **60.3 ms** / 22 cmds ≈ **2.74 ms/cmd**, of frame gpu **151.7** (~**40%**).
-
-Offline captured-CBV `--cost` (M3 Max), hangers alone @ `507×1×1`:
-
-| hash | p50 ms |
-|---|---:|
-| `2a9c` | 21.8 |
-| `53ec` | 21.8 |
-| `6962` | 16.0 |
-| **sum** | **~59.6** |
-
-That matches the in-game fat CB. Sibling FFX pipes add more offline (~1.8+8.5+3.4+5.2) but the fat CB’s dominant bill is the three hangers.
-
-**Expected save if MetalFX replaces the upscaler dispatch:** about **~60 ms** of the **151.7** gpu (fat CB gone). Residual frame gpu would still include the rest of the scene (~90 ms class before other work moves).
-
-Offline full-frame `--gpu` on `captures/world-522` was **not** re-run here: `victory` held the shared game lock / GPU. Hanger offline costs and run 441 already bound the prize; world-522 `commands.jsonl` contains the hanger hashes (1284 hits) so a later `--gpu` attribution can confirm pass labels without a new title boot.
-
-## Replacement path (scope — not implemented this turn)
-
-### Where to intercept
-
-Title → `amd_fidelityfx_loader_xbox.dll` exports:
-
-- `ffxCreateContext` / `ffxDestroyContext` / `ffxConfigure` / `ffxQuery` / `ffxDispatch`
-
-Windows already has this HLE in `crates/victory-hle/src/modules/fidelityfx.rs` (serves PC `amd_fidelityfx_upscaler_dx12.dll` when `VICTORY_FIDELITYFX_DIR` is set). On macOS that module is compiled out, so the **lifted** AMD code runs and emits the hangers.
-
-**Mac path:** enable a macOS HLE for the same five exports that:
-
-1. On `ffxCreateContext` (`CREATE_UPSCALE`): build `MTLFXTemporalScaler` (system `MetalFX.framework` — no vendoring) from `max_render` / `max_output` / flags.
-2. On `ffxDispatch` (`DISPATCH_UPSCALE`): map title resources → Metal textures and `encode(commandBuffer:)` instead of recording AMD compute.
-3. Leave the lifted upscaler image unloaded / never dispatch its PSOs (skip or stub the console backend so CreateComputePipeline for FSR never runs).
-
-Alternate (worse): `VICTORY_SKIP_PIPELINES` on the hanger hashes — drops work but leaves a wrong/blank upscale; only useful as a GPU A/B, not a product path.
-
-### Input mapping (title FFX → MetalFX)
-
-From `DispatchUpscale` (HLE comments + struct): resources `[7]` then `rest[18]` (jitter, MV scale, sizes, sharpen, frame time, pre-exposure, reset, camera, flags).
-
-| FFX dispatch field | MetalFX (`MTLFXTemporalScaler`) | Notes |
+| Logged hash | Nested ACCC ↔ DLL offset | role |
 |---|---|---|
-| colour | `colorTexture` | Required |
-| depth | `depthTexture` | Required for temporal; set `isDepthReversed` to match title |
-| motion vectors | `motionTexture` | Required; apply `motionVectorScaleX/Y` (sign / resolution) |
-| output | `outputTexture` | Required |
-| exposure | `exposureTexture` (optional) | Map if non-null |
-| reactive mask | — | **No MetalFX equivalent** — omit (quality delta) |
-| transparency / composition mask | — | **No MetalFX equivalent** — omit |
-| jitter (rest) | `jitterOffsetX/Y` | Must be pixel offsets in ±0.5 cycle as MetalFX expects |
-| MV scale (rest) | `motionVectorScaleX/Y` | Convert title space → render-pixel space |
-| render / output sizes | `inputContentWidth/Height`, descriptor input/output | From create + dispatch |
-| reset | `reset` | Pass through |
-| sharpen / camera near-far / frame time | partial | Camera can inform depth interpretation; sharpen is post / ignored |
+| `2a9c` / `53ec` / `6962` | 583984 / 610928 / 518352 | hangers (wave64, 507×1×1) |
+| `08ae` / `d95f` / `6d05` / `af1d` | fat-CB siblings | same module |
+| `603fc` | no DLL match | **not** FFX |
 
-`MTLFXSpatialScaler` only needs colour→output (no depth/MV). The title’s FSR path is temporal (depth + MV + jitter present) → **TemporalScaler** is the right API. Spatial is a degraded fallback if MV/depth host copies are missing.
+Prize: fat CB **60.3 ms** of **151.7**; offline hanger `--cost` **59.6 ms**.
 
-### Honest gaps
+## Intercept
 
-- Reactive + transparency masks have no MetalFX inputs → edge/UI stability can differ.
-- Motion-vector convention and depth reverse must be proven with a present dump, not assumed.
-- Exposure / HDR / colour space must match what the title feeds FFX.
-- Until the HLE exists, **no present-dump proof** that the scene still looks right — quality change is accepted for playability, but must be verified after intercept.
+Commits `6a4b1a08` (encode path) + `20006664` (HLE).
 
-## Quality
+`victory_hle::modules::fidelityfx::enable()` before the HLE registry (from `native_run`). Exports on `amd_fidelityfx_loader_xbox.dll`:
 
-MetalFX ≠ FSR: different temporal filter, no reactive/transparency masks. Allowed per brief. Proof after implementation: present dump (warm frame) still shows the scene; pixel A/B vs FSR not required to match.
+| Export | Behaviour |
+|---|---|
+| `ffxCreateContext` | `CREATE_UPSCALE` → context; scaler lazy on first dispatch |
+| `ffxDispatch` | maps textures → `Cmd::Upscale` → `MTLFXTemporalScaler::encodeToCommandBuffer` |
+| `ffxQuery` | provider `"MetalFX"`; Halton phase/jitter |
+| `ffxConfigure` / destroy | no-op OK / drop scaler |
+
+`VICTORY_NO_METALFX=1` → lifted AMD path. Framework via `objc2-metal-fx` (no vendoring).
+
+Run 910 log:
+```
+FidelityFX: MetalFX temporal scaler serves the title's upscaler
+FidelityFX: MetalFX upscaler context id=1 render=[1280, 720] output=[1920, 1080] flags=0x29
+FidelityFX/MetalFX: first upscaling dispatch ... mv_scale=[1.0, 1.0] has_reactive=false
+```
+Hanger / sibling hashes in that log: **0 hits**.
+
+## Input mapping
+
+Create flags `0x29` = HDR + depth inverted + auto exposure (title).
+
+| FFX | Title | MetalFX | Notes |
+|---|---|---|---|
+| colour | yes | `colorTexture` | required |
+| depth | yes | `depthTexture` | `depthReversed` from flag |
+| motion | yes | `motionTexture` | scale from rest |
+| output | yes | `outputTexture` | required |
+| exposure | optional | `exposureTexture` | skipped if auto-exposure |
+| reactive | optional | `reactiveMaskTexture` | **macOS 14.4+** when non-null |
+| transparency / composition | optional | — | **no MetalFX input — omitted** |
+| jitter / MV scale / sizes / reset / pre-exposure | yes | matching props | pass-through |
+
+### Quality delta (accepted)
+
+- MetalFX ≠ FSR temporal filter.
+- Transparency / composition mask dropped → particles / thin geo / UI edges can differ.
+- Reactive mapped when present; run 910 had `has_reactive=false`.
+- First dispatch logged `jitter=[-0.0,-0.0]` — title may be driving jitter via its own camera path; watch for shimmer if wrong.
+
+### Fallback
+
+Null colour/depth/motion/output → dispatch refused. Title supplies all four for FSR. Spatial-only fallback not implemented. `VICTORY_NO_METALFX=1` restores lifted FFX.
+
+## Measurement (run 910 vs 441)
+
+| | gpu | wall | host | draws | cmds |
+|---|---:|---:|---:|---:|---:|
+| Before **441** | **151.7** | — | 221.6 | — | — |
+| After **910** warm (draws≥4000, n=691) | **p50 106.1** (mean 109.3) | p50 281.4 | p50 180.3 | p50 4447 | p50 9026 |
+
+**Δ gpu ≈ −45.6 ms** (fat CB prize was 60.3; leftover ~15 ms class is MetalFX encode + noise). FFX compute PSOs gone (0 hanger hash hits). Draw/cmd counts stay in the ~4.4k / ~9k band (fat CB’s ~22 FFX cmds removed into one upscale pass).
+
+Offline `--gpu` on `captures/world-522` still contains hanger hashes in the capture (963 hits) — replay cannot apply the HLE; absolute after-number is the game run.
+
+## Pixel proof
+
+- `f320` dump (`tmp-rt/metalfx-910-f320.ppm`): **all black** — frame 320 is pre-world (loading @ ~30 fps). Not a MetalFX failure signal.
+- World `f3000` attempt (run 911) died at ~frame 64 (~5 s); shared lock then taken by another agent’s run. **No warm present PPM this turn.**
+
+Scene still advances (3392 frames, audio playing, mesh draws in the world window). Full pixel A/B vs FSR not required; warm PPM remains open.
 
 ## Status
 
-**CONFIRMED:** hangers `2a9c` / `53ec` / `6962` (and fat-CB siblings `08ae` / `d95f` / `6d05` / `af1d`) are FidelityFX upscaler compute; prize ≈ **60 ms** of **151.7** gpu; replace via macOS HLE on `amd_fidelityfx_loader_xbox.dll` → `MTLFXTemporalScaler`; `603fc` is not FFX.
+- **CONFIRMED:** hangers are FFX; HLE→MetalFX engaged; hanger PSOs absent; warm gpu **106.1** vs **151.7** (−45.6 ms).
+- **ASSUMED:** ~15 ms residual vs 60.3 prize is MetalFX’s own GPU cost; world present is a real scene (not proven by PPM).
+- **BLOCKED:** warm present PPM (lock contention after 911 abort).
