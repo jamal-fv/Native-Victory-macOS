@@ -331,9 +331,10 @@ fn replay(
         });
     }
     if let Some(x) = pipe_exclude {
-        dispatch_cmds.retain(|c| !c.pipe.contains(x));
+        let parts: Vec<&str> = x.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        dispatch_cmds.retain(|c| !parts.iter().any(|p| c.pipe.contains(p)));
         trace.retain(|c| match c {
-            TraceCmd::Dispatch(d) => !d.pipe.contains(x),
+            TraceCmd::Dispatch(d) => !parts.iter().any(|p| d.pipe.contains(p)),
             _ => true,
         });
     }
