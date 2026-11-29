@@ -66,7 +66,7 @@ Reasons:
 
 Risks of C: undefined behaviour must be avoided (shifts, signed overflow; the lifter masks and uses unsigned arithmetic), and LLVM may delete NaN fix-ups written as floating-point selects. The runtime does those on bit patterns (see SSE).
 
-Model: guest registers are C locals (`r0..r15` as `u64`, `x0..x15` as 128-bit unions). Locals are loaded at entry and spilled around calls and returns, so a callee sees the caller's registers through `Cpu`. Guest pointers are host pointers: the image is mapped at `IMG` with relocations applied, and rip-relative operands become `IMG + rva`. The guest stack is a real memory region. `call` pushes a return address, so `[rsp+n]` argument accesses and unwinding still work. `ret` pops it and returns from the C function.
+Model: guest registers are C locals (`r0..r15` as `u64`, `x0..x15` as 128-bit unions). A function loads and spills only the GPRs and XMM/YMM lanes it uses; unused `Cpu` fields stay as the last writer left them, so a callee still sees the architectural file. A full `SPILL()` of r0..r15+x0..x15 made 32 locals live at every call and is what filled the hottest title frames with `ldr`/`str`/`ldp`/`stp`. Guest pointers are host pointers: the image is mapped at `IMG` with relocations applied, and rip-relative operands become `IMG + rva`. The guest stack is a real memory region. `call` pushes a return address, so `[rsp+n]` argument accesses and unwinding still work. `ret` pops it and returns from the C function.
 
 ### Code discovery
 
