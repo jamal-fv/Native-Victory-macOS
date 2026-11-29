@@ -1190,8 +1190,9 @@ impl<'a> Lower<'a> {
             if host32 {
                 // Paired form (`lower/paired.rs`): one host wave per console wave, two console
                 // lanes a thread. Lockstep (any wave count) and LDS-free console flow;
-                // console flow with LDS keeps halves until EXEC-narrowing + LDS gather is proved
-                // under twin-lane fences. Synchronized / communicating stay on halves.
+                // console flow with LDS keeps halves. Synchronized / communicating stay on
+                // halves. LDS-free programs with no console_cf/lockstep (froxel-class tpg=64)
+                // stay unpaired for now: broadening to all LDS-free broke split_wave ballots.
                 // Descriptor-as-data twin-lane gaps fall back to halves in `emit_kept`.
                 let lds_free = s.lds_dwords == 0;
                 paired = x.paired_waves
