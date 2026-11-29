@@ -423,12 +423,13 @@ pub fn run(
                     std::thread::sleep(std::time::Duration::from_secs(secs));
                 }
                 FrameDumpWhen::AtFrame(target) => {
-                    while victory_gpu::native::frames_presented() < target {
+                    // hud().0 is queue::presented (atomic) — no TITLE takes while waiting.
+                    while victory_gpu::native::hud().0 < target {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                 }
             }
-            let frames = victory_gpu::native::frames_presented();
+            let frames = victory_gpu::native::hud().0;
             tracing::warn!(
                 frames,
                 shaders = ?victory_gpu::native::shader_stats(),
