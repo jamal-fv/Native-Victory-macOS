@@ -2,6 +2,7 @@
 //! scope ends; GPU work is attributed when its completion handler runs. Relaxed swaps give
 //! approximate interval boundaries across threads, not an atomic snapshot of the whole host.
 
+use std::ffi::{CStr, c_char};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -52,6 +53,11 @@ metrics! {
     GuestMax => ("guest_max", Ms),
     GuestHost => ("guest_host", Ms),
     Guests => ("guests", Count),
+    // import / import_max / import_wait: outermost import_call (sum / hottest / Wait*-class).
+    Import => ("import", Ms),
+    ImportMax => ("import_max", Ms),
+    ImportWait => ("import_wait", Ms),
+    Imports => ("imports", Count),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
@@ -319,6 +325,7 @@ thread_local! {
     // import_call nesting: pauses pure guest so HLE waits do not echo wall into guest_max.
     static GUEST_IMPORT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static GUEST_OPEN_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static IMPORT_OPEN_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 // Open pure-guest clocks for report(); None in a reserved slot = paused (import/TITLE).
@@ -463,38 +470,208 @@ fn guest_host_leave(hold_ns: u64) {
     sync_guest_pure();
 }
 
+/// Optional: resolve the current import name (`rt_current_import`). Set from the arm64 host.
+static IMPORT_NAME_FN: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Install a `rt_current_import`-style getter so import attribution can name sites.
+pub fn set_import_name_fn(f: unsafe extern "C" fn() -> *const c_char) {
+    IMPORT_NAME_FN.store(f as *mut (), Relaxed);
+}
+
+fn current_import_name() -> &'static str {
+    let f = IMPORT_NAME_FN.load(Relaxed);
+    if f.is_null() {
+        return "?";
+    }
+    let f: unsafe extern "C" fn() -> *const c_char =
+        // SAFETY: installed only with a matching C getter.
+        unsafe { std::mem::transmute(f) };
+    let raw = unsafe { f() };
+    if raw.is_null() {
+        return "?";
+    }
+    // SAFETY: runtime returns a permanent strdup or null.
+    let Ok(s) = unsafe { CStr::from_ptr(raw) }.to_str() else {
+        return "?";
+    };
+    if s.is_empty() {
+        return "?";
+    }
+    // SAFETY: pointer lives for process life.
+    unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(raw.cast(), s.len())) }
+}
+
+fn import_is_wait(name: &str) -> bool {
+    let base = name.rsplit(['!', '/']).next().unwrap_or(name);
+    base.starts_with("Wait")
+        || base.starts_with("Sleep")
+        || base.starts_with("NtWait")
+        || base == "WaitOnAddress"
+        || base == "RtlWaitOnAddress"
+}
+
+type ImportOpen = Option<(Instant, &'static str)>;
+
+fn open_imports() -> &'static Mutex<Vec<ImportOpen>> {
+    static OPEN: OnceLock<Mutex<Vec<ImportOpen>>> = OnceLock::new();
+    OPEN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+type ImportSiteStats = [u64; 4]; // n, sum_ns, max_ns, wait_ns
+
+fn import_sites() -> &'static Mutex<std::collections::HashMap<&'static str, ImportSiteStats>> {
+    static SITES: OnceLock<Mutex<std::collections::HashMap<&'static str, ImportSiteStats>>> =
+        OnceLock::new();
+    SITES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn charge_import_ns(name: &'static str, ns: u64) {
+    if ns == 0 {
+        return;
+    }
+    TOTAL.add(Metric::Import, ns);
+    TOTAL.max(Metric::ImportMax, ns);
+    TOTAL.add(Metric::Imports, 1);
+    let wait = import_is_wait(name);
+    if wait {
+        TOTAL.add(Metric::ImportWait, ns);
+    }
+    let mut sites = import_sites().lock().unwrap_or_else(|e| e.into_inner());
+    let s = sites.entry(name).or_insert([0; 4]);
+    s[0] = s[0].saturating_add(1);
+    s[1] = s[1].saturating_add(ns);
+    s[2] = s[2].max(ns);
+    if wait {
+        s[3] = s[3].saturating_add(ns);
+    }
+}
+
+fn start_import_open(name: &'static str) {
+    let now = Instant::now();
+    let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = IMPORT_OPEN_SLOT.get() {
+        open[slot] = Some((now, name));
+        return;
+    }
+    let slot = open.iter().position(|e| e.is_none()).unwrap_or_else(|| {
+        open.push(None);
+        open.len() - 1
+    });
+    open[slot] = Some((now, name));
+    IMPORT_OPEN_SLOT.set(Some(slot));
+}
+
+fn flush_import_open() {
+    let Some(slot) = IMPORT_OPEN_SLOT.get() else {
+        return;
+    };
+    let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((started, name)) = open[slot].take() {
+        charge_import_ns(name, nanos(started.elapsed()));
+    }
+}
+
+fn charge_open_imports(since_last: Duration) {
+    let now = Instant::now();
+    let cap = nanos(since_last);
+    let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
+    let mut max_ns = 0u64;
+    for slot in open.iter_mut() {
+        if let Some((started, name)) = *slot {
+            let ns = nanos(now.duration_since(started)).min(cap);
+            if ns > 0 {
+                TOTAL.add(Metric::Import, ns);
+                max_ns = max_ns.max(ns);
+                if import_is_wait(name) {
+                    TOTAL.add(Metric::ImportWait, ns);
+                }
+                let mut sites = import_sites().lock().unwrap_or_else(|e| e.into_inner());
+                let s = sites.entry(name).or_insert([0; 4]);
+                // Open-interval charge: do not bump n (call still in flight).
+                s[1] = s[1].saturating_add(ns);
+                s[2] = s[2].max(ns);
+                if import_is_wait(name) {
+                    s[3] = s[3].saturating_add(ns);
+                }
+            }
+            *slot = Some((now, name));
+        }
+    }
+    if max_ns > 0 {
+        TOTAL.max(Metric::ImportMax, max_ns);
+    }
+}
+
+fn format_import_sites(rows: &[(&'static str, ImportSiteStats)]) -> String {
+    rows.iter()
+        .map(|(name, s)| {
+            format!(
+                "{name} n={} ms={:.1} max={:.1} wait={:.1}",
+                s[0],
+                s[1] as f64 / 1e6,
+                s[2] as f64 / 1e6,
+                s[3] as f64 / 1e6
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn take_import_site_lines() -> Option<String> {
+    let mut sites = import_sites().lock().unwrap_or_else(|e| e.into_inner());
+    if sites.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<_> = sites.drain().collect();
+    rows.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
+    rows.truncate(8);
+    Some(format_import_sites(&rows))
+}
+
 /// Lifted code entered a host import (`import_call`).
-pub fn guest_import_enter() {
+pub fn guest_import_enter(name: &'static str) {
     if !enabled() || GUEST_DEPTH.get() == 0 {
         return;
     }
-    GUEST_IMPORT_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    let n = GUEST_IMPORT_DEPTH.get().saturating_add(1);
+    GUEST_IMPORT_DEPTH.set(n);
+    if n == 1 {
+        start_import_open(name);
+    }
     sync_guest_pure();
 }
 
 /// Matching leave for [`guest_import_enter`].
-pub fn guest_import_leave() {
+pub fn guest_import_leave(_name: &'static str) {
     if !enabled() {
         return;
     }
-    GUEST_IMPORT_DEPTH.with(|d| {
-        let n = d.get();
-        if n == 0 {
-            return;
+    let n = GUEST_IMPORT_DEPTH.get();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        flush_import_open();
+        if let Some(slot) = IMPORT_OPEN_SLOT.take() {
+            let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
+            if slot < open.len() {
+                open[slot] = None;
+            }
         }
-        d.set(n - 1);
-    });
+    }
+    GUEST_IMPORT_DEPTH.set(n - 1);
     sync_guest_pure();
 }
 
 /// C-callable enter for `librt` `import_call`.
 pub unsafe extern "C" fn guest_import_enter_c() {
-    guest_import_enter();
+    guest_import_enter(current_import_name());
 }
 
 /// C-callable leave for [`guest_import_enter_c`].
 pub unsafe extern "C" fn guest_import_leave_c() {
-    guest_import_leave();
+    guest_import_leave(current_import_name());
 }
 
 type LockSiteKey = (&'static str, u32);
@@ -636,12 +813,17 @@ pub fn report() -> Option<FrameTimingSnap> {
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
     // Charge in-flight pure guest capped to this interval (else guest=0.0 on long-lived entries).
     charge_open_guest_pures(wall);
+    // Same for outermost imports that span presents (long Wait/Sleep).
+    charge_open_imports(wall);
     let snapshot = TOTAL.snapshot();
     let wall_ms = wall.as_secs_f64() * 1e3;
     tracing::warn!("frame time: wall={wall_ms:.1}{snapshot}");
     if let Some((waits, takes)) = take_lock_site_lines() {
         tracing::warn!("frame lock waits: {waits}");
         tracing::warn!("frame lock takes: {takes}");
+    }
+    if let Some(imports) = take_import_site_lines() {
+        tracing::warn!("frame imports: {imports}");
     }
     let guest = snapshot.values[Metric::Guest as usize] as f64 / 1e6;
     let guest_max = snapshot.values[Metric::GuestMax as usize] as f64 / 1e6;
@@ -652,13 +834,18 @@ pub fn report() -> Option<FrameTimingSnap> {
     let present = snapshot.values[Metric::Present as usize] as f64 / 1e6;
     let drawable = snapshot.values[Metric::Drawable as usize] as f64 / 1e6;
     let gpu = snapshot.values[Metric::Gpu as usize] as f64 / 1e6;
+    let import = snapshot.values[Metric::Import as usize] as f64 / 1e6;
+    let import_max = snapshot.values[Metric::ImportMax as usize] as f64 / 1e6;
+    let import_wait = snapshot.values[Metric::ImportWait as usize] as f64 / 1e6;
     // guest = sum of pure guest CPU across threads (can exceed wall); guest_max = hottest thread.
     // guest_host overlaps lock_held. lock_wait is summed over threads.
+    // import/import_wait are summed over threads (can exceed residual); import_max is hottest.
     let cpu = guest_max + lock_held;
     let residual = wall_ms - cpu;
     tracing::warn!(
         "frame account: guest={guest:.1} guest_max={guest_max:.1} guest_host={guest_host:.1} lock_held={lock_held:.1} \
          lock_wait={lock_wait:.1} fence_wait={fence_wait:.1} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
+         import={import:.1} import_max={import_max:.1} import_wait={import_wait:.1} \
          cpu_guest_plus_held={cpu:.1} residual_wall_minus_cpu={residual:.1}"
     );
     Some(FrameTimingSnap {
@@ -758,6 +945,14 @@ mod tests {
                 open[slot] = None;
             }
         }
+        flush_import_open();
+        if let Some(slot) = IMPORT_OPEN_SLOT.take() {
+            let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
+            if slot < open.len() {
+                open[slot] = None;
+            }
+        }
+        let _ = import_sites().lock().unwrap_or_else(|e| e.into_inner()).drain();
         GUEST_DEPTH.set(0);
         GUEST_HOST_DEPTH.set(0);
         GUEST_IMPORT_DEPTH.set(0);
@@ -816,7 +1011,7 @@ mod tests {
         clear_open_slot();
         reset_guest_metrics();
         guest_enter();
-        guest_import_enter();
+        guest_import_enter("WaitForSingleObject");
         std::thread::sleep(Duration::from_millis(8));
         charge_open_guest_pures(Duration::from_millis(8));
         let max = TOTAL.values[Metric::GuestMax as usize].load(Relaxed);
@@ -825,7 +1020,42 @@ mod tests {
             max < 2_000_000 && sum < 2_000_000,
             "paused open guest must not charge ~wall; guest_max={max} guest={sum}"
         );
-        guest_import_leave();
+        guest_import_leave("WaitForSingleObject");
+        guest_leave();
+        clear_open_slot();
+        reset_guest_metrics();
+    }
+
+    #[test]
+    fn import_wait_ranks_and_charges_open_interval() {
+        let _lock = guest_test_lock();
+        force_frame_time_on();
+        clear_open_slot();
+        let _ = TOTAL.values[Metric::Import as usize].swap(0, Relaxed);
+        let _ = TOTAL.values[Metric::ImportMax as usize].swap(0, Relaxed);
+        let _ = TOTAL.values[Metric::ImportWait as usize].swap(0, Relaxed);
+        let _ = TOTAL.values[Metric::Imports as usize].swap(0, Relaxed);
+        guest_enter();
+        guest_import_enter("WaitForSingleObject");
+        std::thread::sleep(Duration::from_millis(5));
+        charge_open_imports(Duration::from_millis(100));
+        let import = TOTAL.values[Metric::Import as usize].load(Relaxed);
+        let wait = TOTAL.values[Metric::ImportWait as usize].load(Relaxed);
+        let max = TOTAL.values[Metric::ImportMax as usize].load(Relaxed);
+        assert!(
+            import >= 4_000_000 && wait >= 4_000_000 && max >= 4_000_000,
+            "open wait import must charge; import={import} wait={wait} max={max}"
+        );
+        guest_import_leave("WaitForSingleObject");
+        guest_import_enter("QueryPerformanceCounter");
+        std::thread::sleep(Duration::from_millis(1));
+        guest_import_leave("QueryPerformanceCounter");
+        let line = take_import_site_lines().expect("sites");
+        assert!(
+            line.starts_with("WaitForSingleObject "),
+            "wait should rank first: {line}"
+        );
+        assert!(line.contains("QueryPerformanceCounter "), "{line}");
         guest_leave();
         clear_open_slot();
         reset_guest_metrics();

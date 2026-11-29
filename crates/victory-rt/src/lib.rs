@@ -411,6 +411,16 @@ pub fn install_guest_import_hooks(
     unsafe { (rt.set_guest_import_hooks)(Some(enter), Some(leave)) };
 }
 
+/// Name of the import this thread is inside (`rt_current_import`), or null.
+pub unsafe extern "C" fn current_import_ptr() -> *const c_char {
+    let Some(rt) = RT.get() else {
+        return std::ptr::null();
+    };
+    // SAFETY: runtime returns a permanent strdup or null.
+    unsafe { (rt.cur_import)() }
+}
+
+
 /// Publishes watched `[start, end)` ranges to the lift store hook (no `mprotect`). `page` is the OS page size.
 /// Returns false when the runtime refused the arm (empty after filter, bad page, or capacity).
 pub fn store_hook_arm(ranges: &[(usize, usize)], page: usize) -> bool {

@@ -116,6 +116,11 @@ pub extern "system" fn GetTickCount() -> u32 {
 }
 
 pub extern "system" fn Sleep(ms: u32) {
+    // Win32 Sleep(0) yields the time slice; std::thread::sleep(0) may return without yielding.
+    if ms == 0 {
+        std::thread::yield_now();
+        return;
+    }
     thread::sleep(Duration::from_millis(u64::from(ms)));
 }
 
@@ -1558,5 +1563,18 @@ mod memory_tests {
         assert_eq!(CloseHandle(auto_ev), 1);
         assert_eq!(CloseHandle(other_ev), 1);
         assert_eq!(CloseHandle(never_ev), 1);
+    }
+
+    #[test]
+    fn sleep_zero_yields_without_sleeping_a_millisecond() {
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            Sleep(0);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "Sleep(0)×10k must be yield-cheap, took {elapsed:?}"
+        );
     }
 }
