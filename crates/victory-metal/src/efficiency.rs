@@ -335,6 +335,14 @@ fn occupancy_dxil(dev: &Dev, path: &Path) {
             return;
         }
     };
+    // Host PSV0 threads (paired halves console 64 → 32); console tpg under-counts slots.
+    let host_tpg = psv0_threads(&translated.dxil).unwrap_or(tpg);
+    let host_n = host_tpg[0] as usize * host_tpg[1] as usize * host_tpg[2] as usize;
+    let paired = host_n * 2 == tpg_n && tpg_n >= 64;
+    println!(
+        "  host_tpg={}x{}x{} ({} threads) paired={}",
+        host_tpg[0], host_tpg[1], host_tpg[2], host_n, paired
+    );
     let msc = crate::msc::Msc::open_default();
     let (_, lib) = match msc.convert(&translated.dxil, None) {
         Ok(r) => r,
@@ -375,20 +383,27 @@ fn occupancy_dxil(dev: &Dev, path: &Path) {
             let max_t = p.maxTotalThreadsPerThreadgroup();
             let width = p.threadExecutionWidth();
             let tg = p.staticThreadgroupMemoryLength();
-            let slots = if tpg_n == 0 {
-                0
-            } else {
-                max_t / tpg_n.max(1)
-            };
+            let denom = host_n.max(1);
+            let slots = max_t / denom;
             println!(
-                "  Metal PSO: maxTotalThreads={max_t} threadExecutionWidth={width} staticTG={tg} occupancy_slots≈{slots} (maxTotal/tpg)"
+                "  Metal PSO: maxTotalThreads={max_t} threadExecutionWidth={width} staticTG={tg} occupancy_slots≈{slots} (maxTotal/host_tpg)"
             );
-            if max_t < tpg_n {
-                println!("  WARN: maxTotal < tpg — dispatch would be illegal / clamped");
+            if max_t < host_n {
+                println!("  WARN: maxTotal < host_tpg — dispatch would be illegal / clamped");
             }
         }
         Err(e) => println!("  PSO FAILED: {e}"),
     }
+}
+
+fn psv0_threads(dxil: &[u8]) -> Option<[u32; 3]> {
+    let c = victory_shader::Container::parse(dxil).ok()?;
+    let part = c.part(victory_shader::FourCC::PSV0)?;
+    let d = part.data.get(40..52)?;
+    let n = |k: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(d.get(k * 4..(k * 4 + 4))?.try_into().ok()?))
+    };
+    Some([n(0)?, n(1)?, n(2)?])
 }
 
 /// `victory-metal --efficiency [dxil...]`

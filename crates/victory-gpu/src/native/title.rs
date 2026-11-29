@@ -670,23 +670,51 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.held.is_empty() {
             return false;
         }
-        // Feed-ahead: re-promote between piece commits under TITLE so the next
+        // Feed-ahead: re-promote between piece encodes under TITLE so the next
         // CB can queue while the producer's GPU still runs. Segment-per-execute
         // flush is separate (`VICTORY_FEED_FLUSH_SEGMENTS`) — default off so
         // pieces stay fat enough for the GPU to hold its clock.
+        // Prep-ahead (`VICTORY_PREP_AHEAD`): commit the first ready piece so the GPU
+        // starts, defer the rest, then burst-flush so the queue does not gap.
         if !super::feed_ahead::feed_ahead() {
             self.promote_waits();
             let flush = super::frame_depth::frame_depth() >= 2;
             return self.pump_held(max_pieces, flush);
         }
         let flush = super::feed_ahead::flush_each_segment();
+        let burst = super::feed_ahead::prep_ahead();
+        if burst {
+            self.host.backend.begin_commit_burst();
+        }
         let mut any = false;
         loop {
+            let stall = std::time::Instant::now();
             self.promote_waits();
-            if !self.pump_held(Some(1), flush) {
-                break;
+            if self.pump_held(Some(1), flush) {
+                any = true;
+                continue;
             }
-            any = true;
+            // Stalled on a CPU-polled wait: flush deferred CBs so the GPU can
+            // produce the bottom-of-pipe write, then promote and retry once.
+            if burst && self.host.backend.flush_commit_burst() {
+                self.promote_waits();
+                if self.pump_held(Some(1), flush) {
+                    any = true;
+                    self.host.backend.begin_commit_burst();
+                    continue;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if !self.held.is_empty() {
+                victory_metal::frame_time::count(
+                    victory_metal::frame_time::Metric::DepStall,
+                    stall.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                );
+            }
+            break;
+        }
+        if burst {
+            self.host.backend.end_commit_burst();
         }
         any
     }

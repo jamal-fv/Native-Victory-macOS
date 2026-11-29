@@ -156,8 +156,12 @@ impl Lower<'_> {
     /// Console flow: whether `m` holds in some lane of the console wave.
     fn any_lane(&mut self, m: Bool) -> Result<V, Why> {
         let c = self.cur;
-        let bit = self.boolean(m, c)?;
-        let (lo, hi) = self.wide_ballot(c, self.cur_ir, bit)?;
+        let (lo, hi) = if self.paired {
+            self.paired_ballot(c, |l| l.boolean(m, c))?
+        } else {
+            let bit = self.boolean(m, c)?;
+            self.wide_ballot(c, self.cur_ir, bit)?
+        };
         let or = self.s.m.bin(c, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(c, pred::NE, or, z))

@@ -890,6 +890,15 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
+    /// Start deferring CB commits so several encodes can finish before any commit
+    /// (`VICTORY_PREP_AHEAD`). Default: no-op.
+    fn begin_commit_burst(&self) {}
+    /// Commit deferred CBs but keep deferring; true if any were flushed. Default: no-op.
+    fn flush_commit_burst(&self) -> bool {
+        false
+    }
+    /// Commit every CB deferred since [`Self::begin_commit_burst`] and stop deferring.
+    fn end_commit_burst(&self) {}
     /// Names a render pipeline for diagnostics (`VICTORY_TRACE_GPU_FAILS`); the default does nothing.
     fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}
     /// Whether `p` was made for no colour and no depth target and the backend can run its draws

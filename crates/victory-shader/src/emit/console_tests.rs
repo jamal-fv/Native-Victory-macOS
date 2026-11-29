@@ -340,6 +340,36 @@ fn lds_free_exec_bounds_without_cross_lane_ops_pair() {
     assert!(!h.paired && h.threads == Some([64, 1, 1]));
 }
 
+/// LDS-free acyclic v_cndmask of a lane-mask pairs (if-conversion joins when branched).
+#[test]
+fn lds_free_acyclic_cndmask_of_mask_pairs_via_joins() {
+    let body = [
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xD501_0002, 0x01A9_0280, // v_cndmask_b32 v2, 0, 1, vcc
+    ];
+    let on = super::Options { paired_waves: true, ..Default::default() };
+    let l = lower_body_options(&body, 64, 0, on).unwrap();
+    assert!(l.paired && !l.exchanges, "cndmask-of-mask takes alu_free+joins");
+    assert_eq!(l.threads, Some([32, 1, 1]));
+}
+
+/// LDS + EXEC narrow stays unpaired: twin fences cannot schedule the gather (`tile_wave`).
+#[test]
+fn lds_with_exec_bounds_stays_unpaired_without_lockstep() {
+    let body = [
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        0xBF88_0002, // s_cbranch_execz +2 (ds_write is two dwords)
+        0xD834_0000,
+        0x0000_0202, // ds_write_b32 v2, v2
+        0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+    ];
+    let on = super::Options { paired_waves: true, ..Default::default() };
+    let l = lower_body_options(&body, 64, 512, on).unwrap();
+    assert!(!l.paired, "EXEC-narrow LDS needs lockstep / twin fence schedule");
+    assert_eq!(l.threads, Some([64, 1, 1]));
+}
+
 /// Ballot-as-number without console_cf keeps halves under paired_waves (not froxel clause).
 #[test]
 fn lds_free_ballot_without_console_cf_stays_on_halves_when_paired() {
@@ -465,6 +495,8 @@ fn froxel_corpus_containers_pair_host_threads() {
     if path.is_file() {
         let hs = super::translate_with(&std::fs::read(&path).unwrap(), on).unwrap();
         assert_eq!(psv0_threads(&hs.dxil), [8, 8, 1], "cndmask blocks ALU-free pair");
+    // v_cndmask of a mask SGPR: paired via if-conversion joins (acyclic).
+        assert_eq!(psv0_threads(&hs.dxil), [32, 1, 1], "cndmask-of-mask pairs via joins");
     }
     // Multi-wave LDS-free ALU (no cross-lane / cndmask): pairs to half flat host threads.
     let path = dir.join("compute_9b7421243fe7a738.bin");
