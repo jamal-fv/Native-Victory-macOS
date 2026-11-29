@@ -251,6 +251,50 @@ impl<S> Held<S> {
         })
     }
 
+    /// Clear memory waits on segment heads when `promote` returns Some(payload).
+    pub(crate) fn take_promotable_segment_waits<T>(
+        &mut self,
+        mut promote: impl FnMut(&[ValueWait]) -> Option<T>,
+    ) -> Vec<(usize, T)> {
+        let mut out = Vec::new();
+        for (q, items) in &mut self.queues {
+            let Some((Item::Segment(_, waits), _, _)) = items.front_mut() else {
+                continue;
+            };
+            if waits.is_empty() {
+                continue;
+            }
+            let Some(payload) = promote(waits) else {
+                continue;
+            };
+            waits.clear();
+            out.push((*q, payload));
+        }
+        out
+    }
+
+    /// Pop fence-wait heads that `want(token, value)` accepts.
+    pub(crate) fn take_promotable_fence_waits(
+        &mut self,
+        mut want: impl FnMut(usize, u64) -> bool,
+    ) -> Vec<(usize, usize, u64)> {
+        let mut out = Vec::new();
+        for (q, items) in &mut self.queues {
+            let Some((Item::FenceWait(token, value), _, _)) = items.front() else {
+                continue;
+            };
+            if !want(*token, *value) {
+                continue;
+            }
+            let Some((Item::FenceWait(token, value), _, _)) = items.pop_front() else {
+                continue;
+            };
+            out.push((*q, token, value));
+        }
+        self.queues.retain(|(_, items)| !items.is_empty());
+        out
+    }
+
     /// Releases work held longer than `limit` at the heads of blocked
     /// queues, as if its waits held: the count of segments forced.
     // shortcut: a safety valve against waits nothing will satisfy (a write
@@ -578,5 +622,39 @@ mod tests {
         assert_eq!(forced, [(2, vec![ge(0x100, 1)])]);
         pump(&mut held, &fake);
         assert_eq!(fake.borrow().log, ["q2: stuck"]);
+    }
+
+    #[test]
+    fn take_promotable_fence_waits_pops_only_matching_heads() {
+        let mut held = Held::<()>::new();
+        held.push(1, Item::FenceWait(10, 3));
+        held.push(1, Item::FenceWait(11, 1));
+        held.push(2, Item::FenceWait(20, 5));
+        let taken = held.take_promotable_fence_waits(|token, _| token == 10 || token == 20);
+        assert_eq!(taken, [(1, 10, 3), (2, 20, 5)]);
+        assert!(held.holds_work(1));
+        assert!(!held.holds_work(2));
+        assert_eq!(held.head_kind(1), Some("fence_wait"));
+    }
+
+    #[test]
+    fn take_promotable_segment_waits_clears_waits_without_dropping_the_segment() {
+        let eq = ValueWait {
+            address: 0x100,
+            bytes: 4,
+            comparison: 3,
+            reference: 7,
+            mask: u64::MAX,
+        };
+        let mut held = Held::new();
+        held.push(3, Item::Segment("frame", vec![eq.clone()]));
+        held.push(3, Item::Signal(1, 1));
+        let taken = held.take_promotable_segment_waits(|waits| {
+            (waits.len() == 1 && waits[0].address == 0x100).then_some(42u32)
+        });
+        assert_eq!(taken, [(3, 42)]);
+        let fake = RefCell::new(Fake::default());
+        pump(&mut held, &fake);
+        assert_eq!(fake.borrow().log, ["q3: frame", "signal 1 1"]);
     }
 }

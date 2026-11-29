@@ -1339,6 +1339,12 @@ pub(crate) fn present(queue: This, planes: &[This]) {
             }
         }
     }
+    if frame_time::enabled() {
+        frame_time::count(
+            Metric::FrameDepth,
+            super::frame_depth::frame_depth() as u64,
+        );
+    }
     let timing = frame_time::report();
     if let Some(snap) = timing {
         crate::native::frame_trace::on_present(
