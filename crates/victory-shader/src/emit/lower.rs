@@ -409,6 +409,8 @@ struct Lower<'a> {
     /// Values (missing in `vals`) whose high 16 bits are known: a `v_fma_mixhi_f16` written over a
     /// value with no DXIL form, kept for a `v_fma_mixlo_f16` that replaces the low half.
     high16: Map<Value, V>,
+    /// Sign-extended byte `k` of a packed dword in the current DXIL block.
+    i8_sext: HashMap<(usize, V, u8), V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -1270,6 +1272,7 @@ impl<'a> Lower<'a> {
             floats: Map::default(),
             low16: Map::default(),
             high16: Map::default(),
+            i8_sext: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: Map::default(),
@@ -3510,16 +3513,45 @@ impl<'a> Lower<'a> {
     /// Bits `sel` (0-3 a byte, 4-5 a word) of `x`, extended.
     fn select_bits(&mut self, x: V, sel: u8, sext: bool) -> V {
         let c = self.cur;
-        let (width, at) = if sel < 4 {
-            (8, 8 * sel)
+        let (width, at): (u32, u32) = if sel < 4 {
+            (8, 8 * u32::from(sel))
         } else {
-            (16, 16 * (sel - 4))
+            (16, 16 * u32::from(sel - 4))
         };
-        let left = self.s.m.i32(u32::from(32 - width - at));
-        let t = self.s.m.bin(c, Bin::Shl, x, left);
-        let right = self.s.m.i32(32 - u32::from(width));
+        let left = 32 - width - at;
+        let t = if left == 0 {
+            x
+        } else {
+            let k = self.s.m.i32(left);
+            self.s.m.bin(c, Bin::Shl, x, k)
+        };
+        let right = self.s.m.i32(32 - width);
         let op = if sext { Bin::AShr } else { Bin::LShr };
         self.s.m.bin(c, op, t, right)
+    }
+
+    /// Sign-extended byte `k` of `x`, cached per DXIL block for `v_dot4c`.
+    fn sext_i8_byte(&mut self, x: V, k: u8) -> V {
+        let key = (self.cur, x, k);
+        if let Some(&v) = self.i8_sext.get(&key) {
+            return v;
+        }
+        let v = self.select_bits(x, k, true);
+        self.i8_sext.insert(key, v);
+        v
+    }
+
+    /// `acc + Σ sext(a.byte[k]) * sext(b.byte[k])` for k in 0..4, wrapping.
+    fn dot4_add_i8(&mut self, acc: V, a: V, b: V) -> V {
+        let c = self.cur;
+        let mut sum = acc;
+        for k in 0..4u8 {
+            let ak = self.sext_i8_byte(a, k);
+            let bk = self.sext_i8_byte(b, k);
+            let p = self.s.m.bin(c, Bin::Mul, ak, bk);
+            sum = self.s.m.bin(c, Bin::Add, sum, p);
+        }
+        sum
     }
 
     /// A float source with its abs/neg modifiers.
@@ -9597,22 +9629,13 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_dot4c_i32_i8" => {
-                // D += the dot product of four signed bytes, wrapping: DXIL's
-                // Dot4AddI8Packed.
+                // Not Dot4AddI8Packed: MSC expands that to ~40 non-CSE'd AIR ops.
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an accumulator");
                 };
                 let acc = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let i32_ty = self.s.t.i32;
-                let r = self.s.op(
-                    c,
-                    "dot4AddPacked.i32",
-                    Attr::ReadNone,
-                    i32_ty,
-                    163,
-                    &[acc, a, bb],
-                );
+                let r = self.dot4_add_i8(acc, a, bb);
                 int(self, r)
             }
             "v_dot4_i32_i8" => {
@@ -9640,15 +9663,7 @@ impl<'a> Lower<'a> {
                     xs.push(self.s.m.bin(c, Bin::Or, if lo { top } else { bottom }, hi));
                 }
                 let acc = s(self, 2)?;
-                let i32_ty = self.s.t.i32;
-                let r = self.s.op(
-                    c,
-                    "dot4AddPacked.i32",
-                    Attr::ReadNone,
-                    i32_ty,
-                    163,
-                    &[acc, xs[0], xs[1]],
-                );
+                let r = self.dot4_add_i8(acc, xs[0], xs[1]);
                 int(self, r)
             }
             "v_mov_b32" => {
