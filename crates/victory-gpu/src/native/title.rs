@@ -658,22 +658,39 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.held.is_empty() {
             return false;
         }
-        // Feed-ahead: re-promote between piece commits under TITLE so the next
+        // Feed-ahead: re-promote between piece encodes under TITLE so the next
         // CB can queue while the producer's GPU still runs. Segment-per-execute
         // flush is separate (`VICTORY_FEED_FLUSH_SEGMENTS`) — default off so
         // pieces stay fat enough for the GPU to hold its clock.
+        // Prep-ahead (`VICTORY_PREP_AHEAD`): encode all ready pieces with commits
+        // deferred, then burst-commit so the Metal queue never gaps between CBs.
         if !super::feed_ahead::feed_ahead() {
             self.promote_waits();
             return self.pump_held(None, false);
         }
         let flush = super::feed_ahead::flush_each_segment();
+        let burst = super::feed_ahead::prep_ahead();
+        if burst {
+            self.host.backend.begin_commit_burst();
+        }
         let mut any = false;
         loop {
+            let stall = std::time::Instant::now();
             self.promote_waits();
             if !self.pump_held(Some(1), flush) {
+                #[cfg(target_os = "macos")]
+                if !self.held.is_empty() {
+                    victory_metal::frame_time::count(
+                        victory_metal::frame_time::Metric::DepStall,
+                        stall.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                    );
+                }
                 break;
             }
             any = true;
+        }
+        if burst {
+            self.host.backend.end_commit_burst();
         }
         any
     }

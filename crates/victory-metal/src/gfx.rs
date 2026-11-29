@@ -1987,6 +1987,22 @@ fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>) -> Strin
 impl GraphicsBackend for Metal {
     type RenderPipeline = RenderPipeline;
 
+    fn begin_commit_burst(&self) {
+        self.defer_commits.set(true);
+    }
+
+    fn end_commit_burst(&self) {
+        self.defer_commits.set(false);
+        let pending = std::mem::take(&mut *self.pending_commits.borrow_mut());
+        if pending.is_empty() {
+            return;
+        }
+        frame_time::count(Metric::BurstCbs, pending.len() as u64);
+        for (cb, stamp) in pending {
+            self.commit_retained(cb, stamp);
+        }
+    }
+
     fn create_render_pipeline(&self, d: &RenderPipelineDesc<'_>) -> Result<RenderPipeline, String> {
         let (pso, mesh) = self.compiler()?.render(d)?;
         self.finish_render(d, pso, mesh)
@@ -2180,7 +2196,7 @@ impl GraphicsBackend for Metal {
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
                 let pass_ids = std::mem::take(&mut cb_passes);
-                let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo, pass_ids);
+                let piece_owed = self.commit_piece(queue, cb, owed, piece, tinfo, pass_ids);
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
                     Ok(cb) => cb,
@@ -2303,13 +2319,7 @@ impl GraphicsBackend for Metal {
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
-        let commit = Timer::counted(Metric::Commit, Metric::Cbs);
-        if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
-        }
-        crate::metal::residency_timed("cb_commit", None, || cb.commit());
-        drop(commit);
-        self.committed.set(self.committed.get() + 1);
+        self.finish_commit(cb, committed);
         match first_error {
             Some(e) => Err(SubmitFailure {
                 committed: true,
@@ -2436,7 +2446,7 @@ impl Metal {
     fn commit_piece(
         &self,
         queue: &Queue,
-        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        mut cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
         owed: Owed,
         piece: u64,
         tinfo: Option<(String, Vec<(String, usize, usize)>)>,
@@ -2453,13 +2463,9 @@ impl Metal {
             let _ = piece;
             false
         };
-        let empty;
-        let cb = if dropped {
-            empty = self.new_command_buffer(queue).expect("a command buffer");
-            &*empty
-        } else {
-            cb
-        };
+        if dropped {
+            cb = self.new_command_buffer(queue).expect("a command buffer");
+        }
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
         self.trace_commit(serial, queue_id, &format!("piece {piece}"));
         gpu_passes::attach(serial, &pass_ids);
@@ -2525,14 +2531,43 @@ impl Metal {
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        self.finish_commit(cb, committed);
+        owed
+    }
+
+    /// Queue or immediately commit an encoded command buffer (prep-ahead defers until burst flush).
+    fn finish_commit(
+        &self,
+        cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        stamp: Option<std::sync::Arc<std::sync::OnceLock<std::time::Instant>>>,
+    ) {
+        if self.defer_commits.get() {
+            self.pending_commits.borrow_mut().push((cb, stamp));
+            return;
+        }
+        self.commit_retained(cb, stamp);
+    }
+
+    fn commit_retained(
+        &self,
+        cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        stamp: Option<std::sync::Arc<std::sync::OnceLock<std::time::Instant>>>,
+    ) {
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.last_commit_at.get() {
+            frame_time::count(
+                Metric::FeedGap,
+                now.saturating_duration_since(prev).as_nanos().min(u128::from(u64::MAX)) as u64,
+            );
+        }
+        self.last_commit_at.set(Some(now));
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
-        if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
+        if let (Some(stamp), Some(started)) = (&stamp, commit.started()) {
             let _ = stamp.set(started);
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
-        owed
     }
 
     /// The pipeline of a compiled state `pso`: what the passes set beside it.
@@ -5584,6 +5619,56 @@ mod owed_tests {
     use super::*;
     use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
+
+    /// Prep-ahead: encodes under `begin_commit_burst` do not commit until `end_commit_burst`.
+    #[test]
+    fn commit_burst_defers_until_flush() {
+        let m = Metal::new().unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let passes = [
+            Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(0)), len: 8, value: 1 }]),
+            Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(8)), len: 8, value: 2 }]),
+        ];
+        let before = m.command_buffers();
+        m.begin_commit_burst();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes[..1],
+                signals: &[],
+            },
+        )
+        .unwrap();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes[1..],
+                signals: &[(&fence, 1)],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            m.command_buffers(),
+            before,
+            "deferred encodes must not commit yet"
+        );
+        assert_eq!(m.pending_commits.borrow().len(), 2);
+        m.end_commit_burst();
+        assert_eq!(m.command_buffers() - before, 2);
+        assert!(m.pending_commits.borrow().is_empty());
+        assert!(m.wait(&fence, 1, 5000));
+        // SAFETY: GPU done.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 16) };
+        assert_eq!(&bytes[..8], &[1; 8]);
+        assert_eq!(&bytes[8..], &[2; 8]);
+    }
 
     /// A submission of more passes than a command buffer takes goes in several, in order: every
     /// pass runs and the fence is signalled once the last has.

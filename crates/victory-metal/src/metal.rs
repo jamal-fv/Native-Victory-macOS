@@ -8,8 +8,6 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_metal::*;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 pub struct Metal {
@@ -50,6 +48,18 @@ pub struct Metal {
     pub(crate) gate_batch: bool,
     /// Command buffers `submit_passes` committed.
     pub(crate) committed: std::cell::Cell<u64>,
+    /// When set, encoded CBs wait in [`Self::pending_commits`] until [`GraphicsBackend::end_commit_burst`].
+    pub(crate) defer_commits: std::cell::Cell<bool>,
+    /// Encoded command buffers waiting for a burst flush (retain + optional latency stamp).
+    #[allow(clippy::type_complexity)]
+    pub(crate) pending_commits: std::cell::RefCell<
+        Vec<(
+            Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+            Option<std::sync::Arc<std::sync::OnceLock<std::time::Instant>>>,
+        )>,
+    >,
+    /// Wall time of the last real `commit()` (for `feed_gap`).
+    pub(crate) last_commit_at: std::cell::Cell<Option<std::time::Instant>>,
     /// Pipeline state pointer to name, kept only when tracing.
     pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
@@ -515,6 +525,9 @@ impl Metal {
             // keeps one gate and one small buffer per record (the pre-batch behaviour).
             gate_batch: std::env::var("VICTORY_GATE_BATCH").map_or(true, |v| v.trim() != "0"),
             committed: Default::default(),
+            defer_commits: Default::default(),
+            pending_commits: Default::default(),
+            last_commit_at: Default::default(),
             pipe_names: Default::default(),
             trace_enc: Default::default(),
             trace_args: Default::default(),

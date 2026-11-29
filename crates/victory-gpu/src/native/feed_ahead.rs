@@ -1,4 +1,5 @@
-//! Feed-ahead (`VICTORY_FEED_AHEAD`, default on) and optional segment flush.
+//! Feed-ahead (`VICTORY_FEED_AHEAD`, default on), optional segment flush, and prep-ahead
+//! burst commit (`VICTORY_PREP_AHEAD`, default on).
 
 use std::sync::OnceLock;
 
@@ -27,6 +28,20 @@ pub fn flush_each_segment() -> bool {
     want && feed_ahead() && super::frame_depth::frame_depth() >= 2
 }
 
+/// Prep every ready piece, then burst-commit their command buffers (`VICTORY_PREP_AHEAD`).
+/// Default on with feed-ahead: closes host gaps between piece commits so the GPU holds boost
+/// (`reports/prep-ahead.md`). `=0` restores encode-then-commit per piece.
+pub fn prep_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let want = *ON.get_or_init(|| {
+        std::env::var("VICTORY_PREP_AHEAD")
+            .ok()
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    });
+    want && feed_ahead()
+}
+
 /// Parse helpers for tests (no process-global OnceLock).
 fn parse_feed_ahead(v: Option<&str>) -> bool {
     v.map(|s| s != "0").unwrap_or(true)
@@ -34,6 +49,10 @@ fn parse_feed_ahead(v: Option<&str>) -> bool {
 
 fn parse_flush_segments(v: Option<&str>) -> bool {
     v.map(|s| s == "1").unwrap_or(false)
+}
+
+fn parse_prep_ahead(v: Option<&str>) -> bool {
+    v.map(|s| s != "0").unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -53,6 +72,13 @@ mod tests {
         assert!(!parse_flush_segments(Some("0")));
         assert!(parse_flush_segments(Some("1")));
         assert!(!parse_flush_segments(Some("yes")));
+    }
+
+    #[test]
+    fn prep_ahead_defaults_on_unless_exact_zero() {
+        assert!(parse_prep_ahead(None));
+        assert!(parse_prep_ahead(Some("1")));
+        assert!(!parse_prep_ahead(Some("0")));
     }
 
     #[test]
