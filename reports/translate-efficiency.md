@@ -78,7 +78,8 @@ Plain statement: after removing false stalls and the wide-load dead end, the res
 ## Offline correctness
 
 - Unit: `console_tests`, `wave_cost_tests` green.
-- Corpus sweep / replay present 320/320: **pending** (build-then-run quarantine; victory in flight on another worktree).
+- Hanger probe sweep (`/tmp/trans-occ-{before,after}.tsv`, 6 containers): **0 regressions**; 4 output hashes changed (`2a9c`, `53ec`, `6962`, `603fc`) — expected (half-slot `xchg` IR + `any_mask` ballot sites). `08ae`/`983e` unchanged.
+- Replay present 320/320 + relative `--gpu`: **pending** (GPU held).
 
 ## Commits
 
