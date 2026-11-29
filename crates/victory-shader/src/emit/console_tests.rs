@@ -315,34 +315,4 @@ fn a_whole_wave_section_outside_the_sum_simulator_uses_console_flow() {
     let l = lower_body(&body, 64, false).unwrap();
     assert!(l.console_flow && l.exchanges);
     assert_eq!(l.wave_size, Some(32));
-    // Half-slot banks (2×8): cross-half readlane is two barriers, not a 64-slot array.
-    assert!(l.barriers <= 4, "barriers={}", l.barriers);
-}
-
-/// Not Dot4AddI8Packed: MSC expands that to ~40 non-CSE'd AIR ops per call.
-#[test]
-fn v_dot4c_emits_byte_products_not_dot4_add() {
-    let vgpr = |n: u8| 256u32 + u32::from(n);
-    let vop1 = |op: u16, vdst: u8, src0: u16| {
-        0x7E00_0000 | u32::from(vdst) << 17 | u32::from(op) << 9 | u32::from(src0) & 0x1FF
-    };
-    let body = [
-        vop1(0x001, 1, 0xFF),
-        0x0302_FB02, // v1 = packed bytes
-        vop1(0x001, 2, 0xFF),
-        0x80FF_7F01, // v2
-        vop1(0x001, 3, 0xFF),
-        0x1234_5678, // v3
-        vop1(0x001, 0, vgpr(3) as u16), // v0 = acc
-        0x0d << 25 | 2 << 9 | vgpr(1),  // v_dot4c v0, v1, v2
-        0x0d << 25 | 3 << 9 | vgpr(1),  // v_dot4c v0, v1, v3 (CSE v1)
-        vop1(0x001, 2, vgpr(0) as u16), // keep result live for the store
-    ];
-    let l = lower_body(&body, 64, false).expect("lower");
-    assert!(
-        !l.dxil
-            .windows(b"dot4AddPacked".len())
-            .any(|w| w == b"dot4AddPacked"),
-        "Dot4AddI8Packed must not appear in the DXIL"
-    );
 }

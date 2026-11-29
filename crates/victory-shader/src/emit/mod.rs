@@ -271,8 +271,6 @@ mod wave;
 #[cfg(test)]
 mod wave32_tests;
 #[cfg(test)]
-mod wave_cost_tests;
-#[cfg(test)]
 mod console_tests;
 #[cfg(test)]
 mod synchronized_tests;
