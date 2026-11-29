@@ -497,6 +497,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
     pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        self.hold_segments(queue, segments);
+        self.pump();
+    }
+
+    /// Push segments onto the held FIFO without pumping (for TITLE release between pieces).
+    pub fn hold_segments(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
@@ -507,7 +513,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.stats.segments += 1;
             self.held.push(queue, Item::Segment(Rc::new(copies), Vec::new()));
         }
-        self.pump();
     }
 
     /// `ID3D12CommandQueue::Signal`: retain the action at its queue's head
@@ -649,6 +654,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Runs the heads of held queues that may run, until none can.
     /// Returns whether any piece ran or fence-wait retired (for the timer's backoff).
     pub fn pump(&mut self) -> bool {
+        self.pump_budget(None)
+    }
+
+    /// Like [`Self::pump`], but stops after `max_pieces` host executes when set.
+    /// Callers that release TITLE between pieces use `Some(1)` so recording can continue
+    /// while the GPU runs the piece just committed.
+    pub fn pump_budget(&mut self, max_pieces: Option<u32>) -> bool {
         #[cfg(target_os = "macos")]
         if super::BLOCK_TITLE_PUMP.load(std::sync::atomic::Ordering::Acquire) {
             return false;
@@ -765,11 +777,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             actions.remove(&n);
             true
         };
+        // Depth ≥ 2: one segment per execute so prep of the next overlaps GPU of the last.
+        let depth = super::frame_depth::frame_depth();
         let done = held.pump(&mut World {
             read: &read,
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
+            flush_each_segment: depth >= 2,
+            max_pieces,
         });
         stats.waited += done.waited.len() as u64;
         for token in done.retired_waits {
