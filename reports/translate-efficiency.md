@@ -65,31 +65,46 @@ Static barrier *count* on hangers stays high (unique EXEC masks); the win is **4
 | Halves-local same-half readlane | ~0 on hangers | Helps other shaders |
 | Console-flow half-slot TGSM (this) | small | Concurrent residency; maxThreads still 64 |
 | Barrier count on hangers (22) | moderate if sites drop | Unique-mask ballots; needs CFG-level coalesce |
-| Translated int8-dot ISA / MSC regs | **majority of hanger ms** | `v_dot4c`×thousands at 0.7 GB/s — **compiler project** |
+| Translated int8-dot ISA / MSC regs | **majority of hanger ms** | Fix 4 below |
 
-Plain statement: after removing false stalls and the wide-load dead end, the residual **~4.6× is mostly the translated hanger ISA (dot4c body) under latency-bound Metal execution**. Cutting TGSM 256→64 is real but does not raise `maxTotalThreadsPerThreadgroup`. Closing the console gap needs register/occupancy work inside MSC or better dot/SMEM lowering — a **compiler project**.
+Plain statement: after removing false stalls and the wide-load dead end, the residual **~4.6× is mostly the translated hanger ISA (dot4c body) under latency-bound Metal execution**. Cutting TGSM 256→64 is real but does not raise `maxTotalThreadsPerThreadgroup`.
+
+## Fix 4 — `v_dot4c` byte-product lowering (`3ad6c604`)
+
+**Class:** one instruction family (`v_dot4c_i32_i8` / `v_dot4_i32_i8`).
+
+**Before (DXIL `Dot4AddI8Packed` → MSC AIR on `2a9c`, 3584 dots):**
+per call MSC expands to scalar `lshr+and+trunc+sext` ×8 + `mul`×4 + `add`×4 ≈ **N=40 AIR ops**, no CSE across shared packs (same VGPR re-extracted on the next dot). No `<4 x i8>` / `air.dot` / native int8 DP4A — Apple exposes no integer `dot()`; MoltenVK reports `integerDotProduct4x8BitPackedSignedAccelerated=false`.
+
+**After (emit `shl`/`ashr` extracts + `mul`/`add`, cache sext bytes per DXIL block):**
+on `2a9c` AIR: `ashr` 15776, nonzero-`shl` 11832, `mul` 14858 → ≈ **M=16 ops/dot** (CSE reuses shared packed operands; `shl 0` elided). Metallib 661672→444088 (−33%); AIR lines 192273→100969.
+
+**Prediction:** M/N = 16/40 = **0.40** → hangers offline ms ×0.40 if the body is ~100% dots (quoted `--cost` p50 **23.1 ms** → **~9.2 ms**). Relative A/B queued behind overlap victory (`game.lock`).
+
+**Change:** `Lower::dot4_add_i8` + `i8_sext` cache; test `console_tests::v_dot4c_emits_byte_products_not_dot4_add`.
 
 ## In-game whole-frame / pixel
 
-- Baseline: run **441** wall 360.8 gpu 151.7 (quoted).
-- After fix: **pending** quarantined `arm-fast.sh` + frame-index dump A/B (GPU held by `wt-overlap` victory at profile time).
+- Baseline: run **441** wall 360.8 gpu 151.7 (quoted). Run **404** gpu 151.
+- After fix 4: **pending** quarantined `arm-fast.sh` (overlap holds `…/gta6-as-compat/game.lock`).
 - Bar: gpu+wall down, draws/cmds/passes unchanged, pixel-identical.
 
 ## Offline correctness
 
-- Unit: `console_tests`, `wave_cost_tests` green.
-- Hanger probe sweep (`/tmp/trans-occ-{before,after}.tsv`, 6 containers): **0 regressions**; 4 output hashes changed (`2a9c`, `53ec`, `6962`, `603fc`) — expected (half-slot `xchg` IR + `any_mask` ballot sites). `08ae`/`983e` unchanged.
-- Replay present 320/320 + relative `--gpu`: **pending** (GPU held).
+- Unit: `console_tests` (incl. new `v_dot4c_emits_byte_products_not_dot4_add`) green.
+- Hanger probe vs half-slot baseline (`/tmp/trans-occ-after.tsv` → `/tmp/dot4-sweep-after.tsv`): **0 regressions**; 4 output hashes changed (`08ae`, `2a9c`, `53ec`, `6962`) — expected (dot IR). `603fc`/`983e` unchanged.
+- First-binds corpus sweep (4128) + present 320/320: **pending** (GPU / replay).
 
 ## Commits
 
 1. `metal: --cost replay captured CBV words and table buf-fill`
 2. `shader: batch s_buffer_load_dwordxN…` then **reverted**
 3. `shader: skip cross-half xchg for constant same-half readlanes`
-4. `shader: half-slot console-flow exchanges + mask ballot cache` (this)
+4. `shader: half-slot console-flow exchanges + mask ballot cache`
+5. `shader: expand v_dot4c as CSE'd byte products, not Dot4Add` (fix 4)
 
 ## Status
 
-- **CONFIRMED:** hanger profile (vgpr=64, console_flow, barriers 18–22, TGSM 256→64, maxThreads=64); wide-load Metal regression; PSO TGSM=64 after this fix on `2a9c`.
-- **ASSUMED:** 983e/603fc remain dispatch-floor dominated; ICB still the bulk lever; TGSM cut may help concurrent groups without moving maxThreads.
-- **BLOCKED:** relative `--gpu` A/B and absolute game ladder — `pgrep -x victory` held by wt-overlap (`target-overlap/release/victory`, etime ~4h). Exact: quarantine forbids dual-run. Replay lives on `perf/frame-trace-replay` (wt-trace2); cherry-pick of `e598d1ff` conflicted in `halves.rs` / missing `wave_cost_tests.rs` — needs a clean merge before replay A/B.
+- **CONFIRMED:** MSC Dot4Add = ~40 scalar AIR ops/dot, no native int8 DP4A; after fix M≈16 (M/N=0.40); hanger probe 0 regressions; metallib −33% on `2a9c`.
+- **ASSUMED:** hangers ms will track M/N once quarantined `--cost` lands; residual gap vs console remains HW ISA (1 op vs ~16).
+- **BLOCKED:** quarantined `--cost` A/B + game `gpu`/`wall` + present 320/320 — overlap victory holds `…/gta6-as-compat/game.lock` (not `/tmp/victory-game.lock`). Cost waiter polls `pgrep -x victory`.
