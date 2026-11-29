@@ -84,12 +84,16 @@ Behaviour-neutral: same lookup result, skip hash on repeat targets. Needs **libr
 
 ## 5. Whole-frame before / after
 
-| | guest_max | wall | notes |
-|---|---:|---:|---|
-| Before (run 700, menu) | ~33 (implied) | 33.3 | sum guest ~1710; world not reached |
-| After (dispatch IC) | TBD | TBD | **BLOCKED** — shared `game.lock` held by another agent’s world ladder; librt not yet installed/remeasured |
+| | guest_max | guest sum | wall | gpu | notes |
+|---|---:|---:|---:|---:|---|
+| Before (run **700**, menu) | ~33 (implied) | ~1710 | **33.3** | — | max draws=11; world not reached |
+| After (run **701**, menu, +dispatch IC + `guest_max`) | **33.3** | **1762.9** | **33.3** | 3.4 | n=12425; max draws=11; world not reached |
+
+Menu is **30 fps cadence-locked**: `guest_max == wall` before and after. The TLS IC does not move that window (expected if the hot thread is filling / waiting out the present interval). World before/after still **BLOCKED** (neither run left draws≤11 in 330–420 s).
 
 Quoted prior world (not re-measured): 441 wall 360.8 / 600 wall 284 gpu 100.
+
+After sample (`runs/guest-cpu-701/sample-after.txt`) was too thin to re-rank `rt_dispatch` (process mostly present-idle at sample time).
 
 ## 6. Tests
 
@@ -98,6 +102,6 @@ Dispatch IC: no new unit test in C runtime; correctness = same resolve path on m
 
 ## Verdict
 
-- **CONFIRMED:** guest=0.0 was unflushed open clocks; real critical-path guest on the measured window is ~33 ms; hottest title symbol `f_2215ea0` is spill-heavy; `rt_dispatch` is a top runtime hotspot; TLS IC commit landed.
-- **ASSUMED:** dispatch IC cuts guest_max / wall once librt is rebuilt and a world window is scored; HLE share of the 33 ms is small on menu.
-- **BLOCKED:** world `guest_max` / wall before–after (run 700 never left draws≤11; lock busy for after-run).
+- **CONFIRMED:** guest=0.0 was unflushed open clocks; `guest_max` on menu is **33.3 ms** (= wall); hottest title symbol `f_2215ea0` is spill-heavy (ldr/str/ldp/stp, not TSO); `rt_dispatch` was a top runtime hotspot on the before sample; TLS IC + librt rebuild shipped; menu wall unchanged after IC (cadence-locked).
+- **ASSUMED:** on a compute-bound world frame (wall ≫ 33), dispatch IC and/or a hot-`tu` recompile without sink/misched disables would cut `guest_max`; HLE share of menu 33 ms may include Wait inside pure guest.
+- **BLOCKED:** world `guest_max` / wall before–after (runs 700/701 never exceeded draws=11).
