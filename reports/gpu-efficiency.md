@@ -88,15 +88,30 @@ This returns depth≥2 toward the ~2 ms/CB regime. It does **not** close host ga
 | `feed_ahead` unit tests | **3 ok** |
 | `split_wave_tests::` | **84 ok** / 0 fail / 1 ignored |
 | Offline clock + occupancy probe | **CONFIRMED** (numbers above) |
-| full `victory-gpu` / corpus / present 320 | suite + offline present queued on tip |
-| Warm `gpu` vs 600/95.5 | measure run queued (lock free after mactex); quote 994 gpu 111.9 / idle 0.80 as before |
+| Offline present (`--replay --memory` f3807) | **320/320** |
+| full `victory-gpu` | re-run after game (suite SIGSEGV'd when concurrent with run 1010) |
+| corpus | not swept this tip (no translator change) |
+
+### Live run **1010** (depth 2, flush default off, ~4 min, crashed `addr.rs` assert ~f2048+)
+
+World filter `draws≥1500`, `wall<2000` (n=348; last half n=174):
+
+| | 994 (flush on) | **1010** (flush off) |
+|---|---:|---:|
+| gpu med | 111.9 | **101.7** (last **102.1**) |
+| cbs_done med | 239 | **57** |
+| gpu/cb med | 0.46 | **1.79** |
+| idle/span med | 0.80 | **0.70** (last **0.65**) |
+| wall med | 538.6 | **356.8** (last **309**) |
+
+CB duration restored to the ~2 ms class; idle fraction and wall fall. `gpu` moves 111.9→101.7 (toward quoted 600/95.5), not yet to 33.
 
 ## 5. Honest floor
 
-With clean occupancy and the wave tax accounted for, busy `gpu` is still inflated when the host feeds ~0.5–2 ms CBs with multi-ms gaps: the GPU does not hold boost. Closing the residual toward 33 needs **prep-ahead / dense CB queue** (feed-rate's named dependency), not another occupancy or translator pass. Silicon ALU/BW headroom is real; the software feed starves clocks.
+With clean occupancy and the wave tax accounted for, busy `gpu` is still inflated when the host feeds short CBs with multi-ms gaps: the GPU does not hold boost. Segment-flush off removes the depth-2 fragmentation tax. Closing the rest toward 33 needs **prep-ahead / dense CB queue** (feed-rate's named dependency). Silicon ALU/BW headroom is real; remaining software feed still starves clocks (~0.65 idle fraction).
 
 ## Final line
 
-**CONFIRMED** residual factor = **clocks (DVFS)** under title-like CB gaps (probe tax 5.5–8.4×; run 994 gpu/cb 0.46 ms, idle/gap 1.84 ms); occupancy falsified on top pipes; segment-flush default off.  
-**ASSUMED** issued-work not primary; present 320/320 unchanged by this class.  
-**BLOCKED** quiet-box `gpu` toward 33 / full suite on this tip — `game.lock` held by mactex `victory`; remaining dependency is prep-ahead to eliminate gaps.
+**CONFIRMED** residual factor = **clocks (DVFS)** under title-like CB gaps (probe tax 5.5–8.4×; 994 gpu/cb 0.46 ms); occupancy falsified; flush default off → run **1010** cbs 57, gpu/cb 1.79, gpu **101.7**, idle_frac last **0.65**, present **320/320**.  
+**ASSUMED** issued-work not primary; corpus unchanged.  
+**BLOCKED** `gpu`→33 / quiet-box settle — prep-ahead still required; run 1010 died on `addr.rs` assert before quiet-box; full suite needs a solo re-run.
