@@ -40,6 +40,9 @@ void rt_trap(const char *why);
 typedef void (*RtFallback)(Cpu *c, u64 target);
 void rt_set_fallback(RtFallback f);
 u64 rt_unresolved_count(void); /* distinct unresolved targets seen so far */
+/* Optional: pause/resume the host's pure-guest frame-time clock around import_call. */
+typedef void (*RtGuestImportHook)(void);
+void rt_set_guest_import_hooks(RtGuestImportHook enter, RtGuestImportHook leave);
 /* Maps the table over an image already placed at `img` (size bytes): builds the lookup hash. */
 void rt_init(u8 *img, u64 size);
 

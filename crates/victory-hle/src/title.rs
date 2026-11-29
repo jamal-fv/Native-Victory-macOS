@@ -149,6 +149,10 @@ pub mod arm64 {
         victory_rt::install_fault_hook(on_fault);
         victory_rt::install_watch_hook(on_watch_fault);
         victory_rt::install_store_hook(on_store_dirty);
+        victory_rt::install_guest_import_hooks(
+            victory_gpu::frame_time::guest_import_enter_c,
+            victory_gpu::frame_time::guest_import_leave_c,
+        );
         victory_platform::watch::register_store_hook_bridge(victory_platform::watch::StoreHookBridge {
             arm: store_hook_arm,
             clear: store_hook_clear,
