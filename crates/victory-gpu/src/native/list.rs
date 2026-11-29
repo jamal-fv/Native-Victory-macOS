@@ -1619,6 +1619,9 @@ pub struct NativeList<B: GraphicsBackend> {
     /// Pass-trace lines (`VICTORY_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
+    /// Bottom-of-pipe value writes (`write_value`): address, value, byte width — for promoting
+    /// cross-queue memory waits to GPU fence waits under `VICTORY_FRAME_DEPTH`.
+    pub(super) value_writes: Vec<(u64, u64, u8)>,
     state: State<B>,
 }
 
@@ -1634,6 +1637,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
         NativeList {
             cmds: Vec::new(),
             notes: Vec::new(),
+            value_writes: Vec::new(),
             state: State {
                 compute: None,
                 graphics: None,
@@ -1696,6 +1700,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
             notes: std::mem::take(&mut self.notes),
+            value_writes: std::mem::take(&mut self.value_writes),
             ..NativeList::default()
         }
     }
@@ -1705,6 +1710,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: self.cmds.clone(),
             notes: self.notes.clone(),
+            value_writes: self.value_writes.clone(),
             ..NativeList::default()
         }
     }
@@ -1712,6 +1718,10 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// A write of `value`'s low `bytes` (little endian) at title address `at`, in order with the
     /// rest of the list on the GPU (bottom-of-pipe value writes): byte fills.
     pub fn write_value(&mut self, at: u64, value: u64, bytes: usize) {
+        let n = bytes.min(8) as u8;
+        if n > 0 {
+            self.value_writes.push((at, value, n));
+        }
         for (i, b) in value.to_le_bytes().iter().take(bytes).enumerate() {
             self.fill(at + i as u64, 1, *b);
         }

@@ -9,8 +9,9 @@
 //! visible to the CPU as they land, there is no copy); everything else goes to the GPU at once and
 //! is never waited for. Fence signals that need no CPU decision are encoded on the GPU
 //! (`MTLSharedEvent`); behind held work they are held too, so that they stay in order. Fence
-//! waits stay on the CPU until the backend reports completion. A committed producer can be
-//! delayed or fail asynchronously; submission is not proof that an event will be signalled.
+//! waits stay on the CPU until the backend reports completion (Metal's ~5 s event-wait limit).
+//! `VICTORY_FRAME_DEPTH`≥2 promotes a wait to a GPU event wait once its producer is in flight,
+//! so host prep of the waiter can overlap that GPU work.
 
 use super::host::NativeHost;
 use super::list::{Binding, ComputePso, NativeList};
@@ -315,6 +316,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) retired_epoch: u64,
     pub(super) queue_fences: HashMap<usize, (Rc<B::Fence>, u64)>,
     pub(super) pending_epochs: VecDeque<(u64, Vec<(Rc<B::Fence>, u64)>)>,
+    /// In-flight bottom-of-pipe value writes: address → (fence, fence_value, written, bytes).
+    pending_writes: HashMap<u64, Vec<(Rc<B::Fence>, u64, u64, u8)>>,
+    /// Per-queue GPU fence waits to attach to the next `host.execute` (`VICTORY_FRAME_DEPTH`).
+    pending_gpu_waits: HashMap<usize, Vec<(Rc<B::Fence>, u64)>>,
     /// When `VICTORY_TRACE_MEMORY` last logged ([`Self::trace_memory`]).
     pub(super) memory_logged: Option<std::time::Instant>,
     /// `VICTORY_PLACED_AGAIN=1`: a description placed again over other bytes than its copy holds
@@ -390,6 +395,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             retired_epoch: 0,
             queue_fences: HashMap::new(),
             pending_epochs: VecDeque::new(),
+            pending_writes: HashMap::new(),
+            pending_gpu_waits: HashMap::new(),
             memory_logged: None,
             reread_placed: std::env::var("VICTORY_PLACED_AGAIN").as_deref() == Ok("1"),
             stale: Default::default(),
@@ -532,6 +539,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Queue waits remain on the CPU until completion, including committed producers.
+    /// Depth ≥ 2 may promote a committed producer to a GPU wait in [`Self::promote_waits`].
     pub fn wait_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
         let Ok(f) = self.fence(fence, initial) else { return };
         if self.held.holds_work(queue) || self.host.backend.completed(&f) < value {
@@ -550,6 +558,97 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending()
     }
 
+    /// Drop completed value-write records so promotions do not wait on retired fences.
+    fn prune_pending_writes(&mut self) {
+        self.pending_writes.retain(|_, entries| {
+            entries.retain(|(f, v, _, _)| self.host.backend.completed(f) < *v);
+            !entries.is_empty()
+        });
+    }
+
+    /// Whether every memory wait can be ordered by an in-flight value-write fence.
+    fn memory_waits_promotable(
+        pending_writes: &HashMap<u64, Vec<(Rc<B::Fence>, u64, u64, u8)>>,
+        waits: &[ValueWait],
+    ) -> Option<Vec<(Rc<B::Fence>, u64)>> {
+        if waits.is_empty() {
+            return None;
+        }
+        const EQUAL: u32 = 3;
+        let mut out = Vec::new();
+        for w in waits {
+            if w.comparison != EQUAL {
+                return None;
+            }
+            let entries = pending_writes.get(&w.address)?;
+            let found = entries.iter().find(|(_, _, written, bytes)| {
+                *bytes == w.bytes && (*written & w.mask) == (w.reference & w.mask)
+            })?;
+            out.push((found.0.clone(), found.1));
+        }
+        Some(out)
+    }
+
+    /// Depth ≥ 2: turn CPU-held waits whose producers are in flight into GPU event waits.
+    fn promote_waits(&mut self) {
+        let depth = super::frame_depth::frame_depth();
+        if depth <= 1 || self.held.is_empty() {
+            return;
+        }
+        self.prune_pending_writes();
+
+        // Fence waits: producer Signal already submitted → empty CB that only waits.
+        let candidates: Vec<(usize, usize, u64)> = {
+            let waiting = &self.waiting;
+            let requested = &self.requested;
+            let fences = &self.fences;
+            let host = &self.host;
+            self.held
+                .take_promotable_fence_waits(|token, value| {
+                    let Some(f) = waiting.get(&token) else {
+                        return false;
+                    };
+                    if host.backend.completed(f) >= value {
+                        return false;
+                    }
+                    // Title fence key whose backend Rc is this wait's fence and whose Signal submitted.
+                    requested.iter().any(|(key, r)| {
+                        r.submitted
+                            && r.want >= value
+                            && fences.get(key).is_some_and(|tf| Rc::ptr_eq(tf, f))
+                    })
+                })
+        };
+        for (queue, token, value) in candidates {
+            let Some(f) = self.waiting.remove(&token) else {
+                continue;
+            };
+            let Some(q) = self.queues.get(&queue).cloned() else {
+                self.waiting.insert(token, f);
+                continue;
+            };
+            if let Err(e) = self.host.execute(&q, &[], &[(&*f, value)], &[]) {
+                tracing::warn!(error = %e, "frame-depth fence wait was not queued; retaining CPU hold");
+                self.waiting.insert(token, f);
+                self.held.push(queue, Item::FenceWait(token, value));
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            victory_metal::frame_time::count(victory_metal::frame_time::Metric::FencePromote, 1);
+        }
+
+        // Memory waits: each EQUAL wait matches an in-flight value write → clear waits, attach fences.
+        let pending_writes = &self.pending_writes;
+        let mem = self.held.take_promotable_segment_waits(|waits| {
+            Self::memory_waits_promotable(pending_writes, waits)
+        });
+        for (queue, fences) in mem {
+            self.pending_gpu_waits.entry(queue).or_default().extend(fences);
+            #[cfg(target_os = "macos")]
+            victory_metal::frame_time::count(victory_metal::frame_time::Metric::MemWaitPromote, 1);
+        }
+    }
+
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
         #[cfg(target_os = "macos")]
@@ -557,6 +656,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.held.is_empty() {
             return;
         }
+        self.promote_waits();
         let Title {
             host,
             queues,
@@ -569,6 +669,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             gpu_epoch,
             queue_fences,
             requested,
+            pending_gpu_waits,
+            pending_writes,
             ..
         } = self;
         let memory = host.memory();
@@ -578,6 +680,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 .get(&f)
                 .map_or(0, |fence| host.backend.completed(fence))
         };
+        let track_epoch = budget.limit > 0 || super::frame_depth::frame_depth() >= 2;
         let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
             stats.pieces += 1;
             let Some(q) = queues.get(&queue).cloned() else {
@@ -585,7 +688,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
             let ours = back.next(host, queue);
-            let epoch_sig = if budget.limit > 0 {
+            let epoch_sig = if track_epoch {
                 let entry = match queue_fences.entry(queue) {
                     std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
                     std::collections::hash_map::Entry::Vacant(e) => {
@@ -603,11 +706,32 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
             }
-            if let Err(e) = host.execute(&q, &refs, &[], &signals) {
-                stats.refused += 1;
-                tracing::warn!(error = %e, "a piece of title work was refused");
+            let gpu_waits = pending_gpu_waits.remove(&queue).unwrap_or_default();
+            let wait_refs: Vec<(&B::Fence, u64)> =
+                gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
+            let ok = match host.execute(&q, &refs, &wait_refs, &signals) {
+                Err(e) => {
+                    stats.refused += 1;
+                    tracing::warn!(error = %e, "a piece of title work was refused");
+                    if let Some((f, v)) = &epoch_sig {
+                        host.backend.signal(f, *v);
+                    }
+                    false
+                }
+                Ok(()) => true,
+            };
+            if ok {
                 if let Some((f, v)) = &epoch_sig {
-                    host.backend.signal(f, *v);
+                    for list in &lists {
+                        for &(addr, written, bytes) in &list.value_writes {
+                            pending_writes.entry(addr).or_default().push((
+                                f.clone(),
+                                *v,
+                                written,
+                                bytes,
+                            ));
+                        }
+                    }
                 }
             }
             *gpu_epoch += 1;
@@ -848,6 +972,38 @@ mod scheduling_tests {
             title.pump();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn depth_two_promotes_committed_fence_wait_off_the_cpu() {
+        let Ok(metal) = Metal::new() else { return };
+        let _depth = crate::native::frame_depth::force_frame_depth(2);
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        let producer = title.queue(1).unwrap();
+        title.ensure_queue(2).unwrap();
+        // Stall producer on Metal so Signal(20)=7 is submitted but not completed.
+        let gate = title.fence(10, 0).unwrap();
+        title.host.execute(&producer, &[], &[(&*gate, 1)], &[]).unwrap();
+        title.signal_queue(1, 20, 0, 7);
+        title.wait_queue(2, 20, 0, 7);
+        let fence20 = title.fence(20, 0).unwrap();
+        assert!(
+            title.host.backend.completed(&fence20) < 7,
+            "producer still gated; fence 20 incomplete"
+        );
+        assert!(
+            !title.held.holds_work(2),
+            "depth 2 must promote the waiter off the CPU while the producer is in flight"
+        );
+        title.host.backend.signal(&gate, 1);
+        let start = std::time::Instant::now();
+        while title.host.backend.completed(&fence20) < 7
+            && start.elapsed() < std::time::Duration::from_secs(3)
+        {
+            title.pump();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(title.host.backend.completed(&fence20) >= 7);
     }
 
     #[test]
