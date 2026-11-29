@@ -68,14 +68,14 @@ cargo test -p victory-metal --lib --target-dir target-parenc-arm -- --test-threa
 
 ## Whole-frame measure
 
-Quarantine: wait until 1-min load &lt; 5 and no `cargo`/`victory`; `lockf` on shared `.../gta6-as-compat/game.lock`; run **1200**; arm64 `target-parenc-arm` sha16 `b0a1b8473ec7aca7` @ `bd1c0a54`; `VICTORY_PARALLEL_ENCODE=1` workers=12.
+Quarantine: wait until 1-min load &lt; 5 and no `cargo`/`victory`; `lockf` on shared `.../gta6-as-compat/game.lock`; run **1300** (1200 taken by host-translation); arm64 `target-parenc-arm` sha16 `b0a1b8473ec7aca7` @ `6c06f5d2`; `VICTORY_PARALLEL_ENCODE=1` workers=12.
 
 | leg | run | wall | host | hold_submit | enc_sum | backend | par_enc_workers | par_enc_pieces | gpu |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | quoted 1030 | 1030 | 268 | 158 | — | — | — | — | — | 100 |
 | quoted 994 | 994 | — | 182.9 | 125.1 | 13.1 | 19.6 | — | — | — |
 | quoted 600 | 600 | 282.5 | 224.3 | — | — | — | — | — | 95.5 |
-| after | 1200 | TBD | TBD | TBD | TBD | TBD | 12 | TBD | TBD |
+| after | 1300 | TBD | TBD | TBD | TBD | TBD | 12 | TBD | TBD |
 
 ### Pixel proof
 
@@ -83,10 +83,10 @@ Offline present 320/320 cited from prior suite (not re-captured). Game frame: `V
 
 | pair | sha256 | byte_diffs |
 |---|---|---|
-| 940 vs 1200 f250 | TBD | TBD |
+| 940 vs 1300 f250 | TBD | TBD |
 
 ## Status
 
 - **CONFIRMED:** 994 encode vs bookkeeping split; ~345 independent passes; parallel piece encode + ordered-commit unit test; metal lib green; arm64 release binary; docs switch.
 - **ASSUMED:** warm-world `enc_*` falls with 12 workers (toward ~2–5 ms); `hold_submit` falls by a similar amount; follow+prep floor remains ~90+ ms under TITLE.
-- **BLOCKED:** run 1200 numbers + f250 pixel — queued behind quiet box (`runs/1200/queue.sh`).
+- **BLOCKED:** run 1300 numbers + f250 pixel — queued behind quiet box (`runs/1300/queue.sh`).
