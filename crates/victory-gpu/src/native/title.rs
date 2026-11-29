@@ -567,6 +567,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Whether every memory wait can be ordered by an in-flight value-write fence.
+    /// GTA's frame-word waits are `GREATER_EQUAL` on a bottom-of-pipe write; EQUAL is rarer.
     fn memory_waits_promotable(
         pending_writes: &HashMap<u64, Vec<(Rc<B::Fence>, u64, u64, u8)>>,
         waits: &[ValueWait],
@@ -574,16 +575,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if waits.is_empty() {
             return None;
         }
-        const EQUAL: u32 = 3;
         let mut out = Vec::new();
         for w in waits {
-            if w.comparison != EQUAL {
-                return None;
-            }
             let entries = pending_writes.get(&w.address)?;
-            let found = entries.iter().find(|(_, _, written, bytes)| {
-                *bytes == w.bytes && (*written & w.mask) == (w.reference & w.mask)
-            })?;
+            let found = entries
+                .iter()
+                .find(|(_, _, written, bytes)| write_satisfies_wait(*written, *bytes, w))?;
             out.push((found.0.clone(), found.1));
         }
         Some(out)
@@ -892,6 +889,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 }
 
+/// Whether an in-flight bottom-of-pipe write satisfies a title memory wait (for GPU promote).
+fn write_satisfies_wait(written: u64, bytes: u8, w: &ValueWait) -> bool {
+    const EQUAL: u32 = 3;
+    const GREATER_EQUAL: u32 = 7;
+    if bytes != w.bytes || (w.comparison != EQUAL && w.comparison != GREATER_EQUAL) {
+        return false;
+    }
+    let got = written & w.mask;
+    let want = w.reference & w.mask;
+    match w.comparison {
+        EQUAL => got == want,
+        GREATER_EQUAL => got >= want,
+        _ => false,
+    }
+}
+
 /// The value a wait tests: from the pool when the address lies in one, else read from the
 /// process's own memory (which may fault-free fail: the read is checked by the kernel).
 fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
@@ -902,6 +915,37 @@ fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     };
     let mut v = [0u8; 8];
     crate::native::safe_read(at, &mut v[..n]).then(|| u64::from_le_bytes(v))
+}
+
+#[cfg(test)]
+mod promote_match_tests {
+    use super::*;
+
+    fn wait(comparison: u32, reference: u64) -> ValueWait {
+        ValueWait {
+            address: 0x100,
+            bytes: 4,
+            comparison,
+            reference,
+            mask: 0xffff_ffff,
+        }
+    }
+
+    #[test]
+    fn greater_equal_frame_word_matches_an_in_flight_write() {
+        const GE: u32 = 7;
+        assert!(write_satisfies_wait(7, 4, &wait(GE, 7)));
+        assert!(write_satisfies_wait(8, 4, &wait(GE, 7)));
+        assert!(!write_satisfies_wait(6, 4, &wait(GE, 7)));
+        assert!(!write_satisfies_wait(7, 8, &wait(GE, 7)));
+    }
+
+    #[test]
+    fn equal_wait_still_requires_an_exact_value() {
+        const EQ: u32 = 3;
+        assert!(write_satisfies_wait(7, 4, &wait(EQ, 7)));
+        assert!(!write_satisfies_wait(8, 4, &wait(EQ, 7)));
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
