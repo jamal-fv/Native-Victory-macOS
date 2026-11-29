@@ -128,6 +128,7 @@ fn run(body: &[u32]) -> Option<Vec<[[u32; 4]; 64]>> {
     let Pipe::Compute(pso) = t.compute_pipe(&cs, "tiles") else {
         panic!("not made: {:?}", t.shaders)
     };
+    // These programs use LDS, so paired stays off and the host group matches the console's 8×8.
     assert_eq!(pso.threads, [8, 8, 1]);
     let mut l = NativeList::default();
     l.set_heaps(Some(&heap), None);

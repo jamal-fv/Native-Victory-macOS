@@ -1189,12 +1189,17 @@ impl<'a> Lower<'a> {
             let fits = x.narrow_waves && (synced || lanes <= 32);
             if host32 {
                 // Paired form (`lower/paired.rs`): one host wave per console wave, two console
-                // lanes a thread. Covers lockstep (one- or multi-wave), console flow, and the
-                // st.paired flag. Synchronized / communicating keep the halves model.
+                // lanes a thread. Lockstep (any wave count) and LDS-free console flow; console
+                // flow with LDS keeps halves until EXEC-narrowing + LDS gather is proved under
+                // twin-lane fences (tile_wave switch/gather). Synchronized / communicating stay
+                // on halves.
+                let lds_free = s.lds_dwords == 0;
                 paired = x.paired_waves
                     && lanes.is_multiple_of(64)
                     && !synchronized
-                    && (x.st.paired || console_cf || x.st.lockstep);
+                    && (x.st.paired
+                        || x.st.lockstep
+                        || (console_cf && lds_free));
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
                 }
