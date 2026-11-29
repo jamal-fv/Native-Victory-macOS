@@ -258,6 +258,10 @@ impl Lower<'_> {
     /// The console's ballot of `on` in DXIL block `at` (IR block `ir`): the
     /// low and high dwords.
     pub(super) fn wide_ballot(&mut self, at: usize, ir: usize, on: V) -> Result<(V, V), Why> {
+        if self.paired {
+            // `on` is only the current twin's bit; ballot both halves.
+            return Err("a paired ballot needs both twins");
+        }
         let start = self.s.m.exchange_start(at);
         let (x, y) = self.host_ballot(at, on);
         if !self.halves {

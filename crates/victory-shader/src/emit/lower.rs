@@ -519,6 +519,12 @@ struct Lower<'a> {
     upper: bool,
     /// In the paired form, the other lane's per-lane state.
     twin: Option<Box<paired::Twin>>,
+    /// Paired if-conversion for divergent mask joins (`lower/paired.rs`): edge predicates.
+    join_edges: Map<(usize, usize), V>,
+    /// Paired if-conversion: whether the current twin reaches the current block.
+    block_on: Option<V>,
+    /// Use paired if-conversion (linear CFG + per-twin join selects) instead of CondBr.
+    paired_joins: bool,
     /// In the paired form, whether the last LDS access was a write (fences before the next).
     lds_last: Option<bool>,
     /// Why the program cannot run on a 32-lane host.
@@ -1132,6 +1138,7 @@ impl<'a> Lower<'a> {
         let mut console_lanes = console || console_cf;
         let (mut host32, mut halves, mut once, mut refuse) = (false, false, Vec::new(), None);
         let mut paired = false;
+        let mut paired_joins = false;
         let mut split_barriers = Set::default();
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -1202,21 +1209,25 @@ impl<'a> Lower<'a> {
             let fits = x.narrow_waves && (synced || lanes <= 32);
             if host32 {
                 // Paired form (`lower/paired.rs`): one host wave per console wave, two console
-                // lanes a thread. Lockstep; LDS-free console flow; and LDS-free EXEC+ALU with
-                // no console-lane ops, no mask-as-lane-data, and no atomics (any wave count /
-                // group shape; host_threads flatten to [lanes/2,1,1]). Floors: `v_cndmask_b32`
-                // of a lane-mask SGPR (three split_wave mask-join failures); buffer/LDS
-                // atomics in multi-wave groups (heap append counts halved when paired).
-                // Ballot-as-number (`s_bcnt`) sets `console_lanes` → halves. LDS /
-                // synchronized / communicating stay on halves. Descriptor gaps fall back in
-                // `emit_kept`.
+                // lanes a thread. Lockstep; LDS-free console flow; LDS-free EXEC+ALU (any group
+                // shape); and LDS-free `v_cndmask` of a lane-mask SGPR via if-conversion joins
+                // (`paired_joins`: CondBr would follow only the lower twin). Floors: buffer/LDS
+                // atomics (append counts); LDS without lockstep; cyclic mask-join programs
+                // (paired_joins is acyclic). Ballot-as-number (`s_bcnt`) → halves.
                 let lds_free = s.lds_dwords == 0;
                 let mask_lane_data = insts().any(|i| reads_mask_as_data_with(x.st, i, true));
                 let atomics = insts().any(|i| {
                     let n = i.name();
                     n.contains("atomic") || matches!(n, "ds_append" | "ds_consume")
                 });
-                let alu_free = lds_free && !console_lanes && !mask_lane_data && !atomics;
+                // One-wave only: multi-wave if-conversion needs exchange barriers.
+                let mask_joins_ok = mask_lane_data
+                    && lds_free
+                    && !atomics
+                    && one_wave
+                    && !predicate::cyclic(p);
+                let alu_free = lds_free && !console_lanes && !atomics
+                    && (!mask_lane_data || mask_joins_ok);
                 paired = x.paired_waves
                     && lanes.is_multiple_of(64)
                     && !synchronized
@@ -1226,6 +1237,9 @@ impl<'a> Lower<'a> {
                         || alu_free);
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
+                    if mask_joins_ok {
+                        paired_joins = true;
+                    }
                 }
                 // Whole-wave sections are reductions over the console's
                 // 64 lanes (`halves.rs`).
@@ -1386,6 +1400,9 @@ impl<'a> Lower<'a> {
             paired,
             upper: false,
             twin: paired.then(Box::default),
+            join_edges: Map::default(),
+            block_on: None,
+            paired_joins,
             lds_last: None,
             console_flat: None,
             refuse,
@@ -2161,6 +2178,8 @@ impl<'a> Lower<'a> {
             self.lower_synchronized(&order)?;
         } else if self.predication.is_some() {
             self.lower_predicated(&order)?;
+        } else if self.paired_joins {
+            self.lower_paired_joins(&order)?;
         } else if let Some(vid_val) = self.rect_vertex_id() {
             self.run_rect_by_id(&order, vid_val)?;
         } else {
@@ -4258,6 +4277,9 @@ impl<'a> Lower<'a> {
                 }
                 if self.predication.is_some() {
                     return self.predicate_mask_phi(id);
+                }
+                if self.paired_joins {
+                    return self.paired_mask_phi(id);
                 }
                 let &(b, i) = self
                     .phi_at
@@ -16414,6 +16436,7 @@ impl<'a> Lower<'a> {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
             let mut incoming = Vec::new();
+            let mut paired_in = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
@@ -16481,8 +16504,17 @@ impl<'a> Lower<'a> {
                     _ => self.s.m.i32(0),
                 };
                 incoming.push((x, qb));
+                paired_in.push((x, q));
             }
-            self.s.m.set_phi(v, incoming);
+            if self.paired_joins {
+                let sel = self
+                    .paired_join_select(b, &paired_in)
+                    .map_err(|w| unsupported(p.blocks[b].offset, w))?;
+                // CFG phi was allocated at the join; feed it a single dominating value.
+                self.s.m.set_phi(v, vec![(sel, self.block[b].unwrap())]);
+            } else {
+                self.s.m.set_phi(v, incoming);
+            }
         }
         if !retry.is_empty() {
             return Err(Stop::Retry(retry));

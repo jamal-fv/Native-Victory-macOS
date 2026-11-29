@@ -17,6 +17,11 @@
 //! once, its results copied to the other lane ([`Lower::mirror`]); the instructions that read other
 //! lanes take both lanes' values at once ([`Lower::paired_cross`]). A lane mask's number is the
 //! host ballot of the lower lanes' bits (bits 0-31) and of the upper lanes' (bits 32-63).
+//!
+//! Divergent mask joins (`v_cndmask` of a lane-mask SGPR across `s_cbranch_execz` arms) cannot use
+//! host CFG phis: one host thread's `CondBr` follows only the lower twin, so the upper twin's join
+//! would take the wrong edge. [`Lower::lower_paired_joins`] linearises the CFG (every block runs;
+//! EXEC/guards still hide inactive work) and selects joins per twin from edge predicates.
 
 use super::*;
 
@@ -40,6 +45,10 @@ pub(super) struct Twin {
     entry_handles: Map<((usize, u32), u8, bool, u32), V>,
     join_handles: Map<(String, bool, u32), V>,
     console_flat: Option<V>,
+    /// Edge predicates for [`Lower::lower_paired_joins`]: (pred, succ) → this twin takes the edge.
+    join_edges: Map<(usize, usize), V>,
+    /// Whether this twin reaches the current block under paired joins.
+    block_on: Option<V>,
 }
 
 impl Lower<'_> {
@@ -65,7 +74,164 @@ impl Lower<'_> {
         std::mem::swap(&mut self.entry_handles, &mut t.entry_handles);
         std::mem::swap(&mut self.join_handles, &mut t.join_handles);
         std::mem::swap(&mut self.console_flat, &mut t.console_flat);
+        std::mem::swap(&mut self.join_edges, &mut t.join_edges);
+        std::mem::swap(&mut self.block_on, &mut t.block_on);
         self.upper = !self.upper;
+    }
+
+    /// Linearise one-wave paired programs so divergent mask joins select per twin.
+    /// Every IR block runs in RPO; `s_cbranch_execz` arms become edge predicates, not CondBr.
+    pub(super) fn lower_paired_joins(&mut self, order: &[usize]) -> Result<(), Stop> {
+        for (n, &b) in order.iter().enumerate() {
+            self.block[b] = Some(if n == 0 {
+                self.s.entry
+            } else {
+                self.s.m.new_block()
+            });
+        }
+        self.cur = self.s.entry;
+        self.each_lane(|l| {
+            l.inputs()?;
+            if l.x.p.thread_counts {
+                l.launched();
+            }
+            Ok(())
+        })?;
+        for (n, &b) in order.iter().enumerate() {
+            self.cur_ir = b;
+            self.cur = self.block[b].expect("reachable");
+            self.each_lane(|l| {
+                let mut on = l.s.m.bool(b == 0);
+                for &q in &l.x.p.blocks[b].preds {
+                    if let Some(&edge) = l.join_edges.get(&(q, b)) {
+                        on = l.s.m.bin(l.cur, Bin::Or, on, edge);
+                    }
+                }
+                l.block_on = Some(on);
+                for (i, phi) in l.x.p.blocks[b].phis.iter().enumerate() {
+                    let val = match phi.reg {
+                        Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
+                        _ if l.bad.contains_key(&phi.value) => Val::Missing(l.bad[&phi.value]),
+                        Reg::Scc => {
+                            let v = l.s.m.phi(l.cur, l.s.t.i1);
+                            l.data_phis.push((v, b, i));
+                            Val::Bit(v)
+                        }
+                        _ => {
+                            let v = l.s.m.phi(l.cur, l.s.t.i32);
+                            l.data_phis.push((v, b, i));
+                            Val::I32(v)
+                        }
+                    };
+                    l.vals.insert(phi.value, val);
+                }
+                Ok(())
+            })?;
+            self.mode16 = self.round16[b];
+            for i in 0..self.x.p.blocks[b].insts.len() {
+                self.paired_inst(b, i)?;
+                self.mode16 = round16_after(&self.x.p.blocks[b].insts[i], self.mode16);
+            }
+            self.mask_ok = self.mask_data == MaskData::Console;
+            self.tail[b] = Some(self.cur);
+            self.each_lane(|l| {
+                let on = l.block_on.expect("block reach");
+                match l.x.st.exits[b] {
+                    LaneExit::Jump(q) => {
+                        l.join_edges.insert((b, q), on);
+                    }
+                    LaneExit::Branch {
+                        when,
+                        taken,
+                        not_taken,
+                    } => {
+                        let bit = l
+                            .boolean(when, l.cur)
+                            .map_err(|w| unsupported(l.x.p.blocks[b].offset, w))?;
+                        let yes = l.s.m.bin(l.cur, Bin::And, on, bit);
+                        let t = l.s.m.bool(true);
+                        let no = l.s.m.bin(l.cur, Bin::Xor, bit, t);
+                        let no = l.s.m.bin(l.cur, Bin::And, on, no);
+                        l.join_edges.insert((b, taken), yes);
+                        l.join_edges.insert((b, not_taken), no);
+                    }
+                    LaneExit::End | LaneExit::Indirect => {}
+                }
+                Ok(())
+            })?;
+            let term = order
+                .get(n + 1)
+                .map_or(Term::Ret, |&q| Term::Br(self.block[q].unwrap()));
+            self.s.m.terminate(self.cur, term);
+        }
+        self.each_lane(|l| l.fill_phis())?;
+        if !self.s.m.values_dominate_uses() {
+            return Err(unsupported(0, "a value outside its paired-join definition"));
+        }
+        Ok(())
+    }
+
+    /// Select a join's incoming values on this twin's edge predicates.
+    pub(super) fn paired_join_select(&mut self, b: usize, incoming: &[(V, usize)]) -> Result<V, Why> {
+        let mut out = incoming.first().ok_or("an empty paired join")?.0;
+        let at = self.block[b].ok_or("an unreachable paired join")?;
+        for &(x, q) in incoming {
+            let &on = self
+                .join_edges
+                .get(&(q, b))
+                .ok_or("a paired join from a later block")?;
+            out = self.s.m.select(at, on, x, out);
+        }
+        Ok(out)
+    }
+
+    /// Mask join under paired if-conversion: select each edge's bit by this twin's predicate.
+    pub(super) fn paired_mask_phi(&mut self, v: Value) -> Result<V, Why> {
+        let &(b, i) = self
+            .phi_at
+            .get(&v)
+            .ok_or("a lane-mask join without a phi")?;
+        let phi = &self.x.p.blocks[b].phis[i];
+        let high = self
+            .pair_high(v)
+            .and_then(|h| self.phi_at.get(&h))
+            .map(|&(b, i)| &self.x.p.blocks[b].phis[i]);
+        let at = self.block[b].ok_or("an unreachable paired join")?;
+        let (here, ir) = (self.cur, self.cur_ir);
+        (self.cur, self.cur_ir) = (at, b);
+        let result = (|| {
+            let mut incoming = Vec::new();
+            for (n, (&q, &a)) in self.x.p.blocks[b].preds.iter().zip(&phi.args).enumerate() {
+                if self.block[q].is_none() {
+                    continue;
+                }
+                let bit = if self.unneeded_edges().contains(&(v, n)) {
+                    self.s.m.bool(false)
+                } else if let Some(&mask) = self.x.st.masks.get(&a) {
+                    self.boolean(mask, at)?
+                } else if let Some(&mask) = self.x.st.other.get(&a) {
+                    self.boolean(mask, at)?
+                } else if let Some(&Val::I32(word)) = self.vals.get(&a) {
+                    let hi = if self.x.native.wave64 {
+                        match high.and_then(|h| self.vals.get(&h.args[n])) {
+                            Some(&Val::I32(hi)) => Some(hi),
+                            _ => return Err("a paired mask join without its high dword"),
+                        }
+                    } else {
+                        None
+                    };
+                    self.lane_bit(at, word, hi)
+                } else {
+                    return Err("a paired mask join of an untracked mask");
+                };
+                incoming.push((bit, q));
+            }
+            self.paired_join_select(b, &incoming)
+        })();
+        (self.cur, self.cur_ir) = (here, ir);
+        let x = result?;
+        self.mask_phis.insert(v, x);
+        Ok(x)
     }
 
     /// `f` for the lower lane, then for the upper one; the lane being lowered is the same after.

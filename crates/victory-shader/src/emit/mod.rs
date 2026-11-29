@@ -500,8 +500,8 @@ pub struct Options {
     pub wave32_host: bool,
     /// Wave64 compute in the paired form: each host thread runs two console lanes (n and n + 32),
     /// so a console wave is one host simdgroup (host threads = console lanes / 2). Covers lockstep,
-    /// LDS-free console flow, and LDS-free EXEC+ALU without cross-lane ops, mask-as-lane-data, or
-    /// atomics (any wave count / group shape; #376; after TaynanGT/Vice-Tay 5e588e8). Native host
+    /// LDS-free console flow, LDS-free EXEC+ALU without atomics (any wave count / group shape), and
+    /// one-wave acyclic `v_cndmask` of a lane-mask SGPR via if-conversion joins. Native host
     /// default on; `VICTORY_NO_PAIRED_WAVES=1` restores the split-half model. A twin-lane
     /// descriptor-as-data refusal retries once with this off (`emit_kept`).
     pub paired_waves: bool,
