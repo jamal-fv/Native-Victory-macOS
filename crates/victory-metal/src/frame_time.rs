@@ -402,16 +402,8 @@ pub fn note_lock_site(file: &'static str, line: u32, wait: Duration, hold: Durat
     s[3] = s[3].max(wait_ns);
 }
 
-fn take_lock_wait_line() -> Option<String> {
-    let mut sites = lock_sites().lock().unwrap_or_else(|e| e.into_inner());
-    if sites.is_empty() {
-        return None;
-    }
-    let mut rows: Vec<_> = sites.drain().collect();
-    rows.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
-    let top: Vec<String> = rows
-        .into_iter()
-        .take(8)
+fn format_lock_sites(rows: &[(LockSiteKey, LockSiteStats)]) -> String {
+    rows.iter()
         .map(|((file, line), s)| {
             let file = file.rsplit('/').next().unwrap_or(file);
             format!(
@@ -422,8 +414,22 @@ fn take_lock_wait_line() -> Option<String> {
                 s[3] as f64 / 1e6
             )
         })
-        .collect();
-    Some(top.join("; "))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn take_lock_site_lines() -> Option<(String, String)> {
+    let mut sites = lock_sites().lock().unwrap_or_else(|e| e.into_inner());
+    if sites.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<_> = sites.drain().collect();
+    let mut by_wait = rows.clone();
+    by_wait.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
+    by_wait.truncate(8);
+    rows.sort_by_key(|(_, s)| std::cmp::Reverse(s[0]));
+    rows.truncate(8);
+    Some((format_lock_sites(&by_wait), format_lock_sites(&rows)))
 }
 
 /// Only called by an enabled completion handler. Metal timestamps are seconds in one
@@ -515,8 +521,9 @@ pub fn report() -> Option<FrameTimingSnap> {
     let snapshot = TOTAL.snapshot();
     let wall_ms = wall.as_secs_f64() * 1e3;
     tracing::warn!("frame time: wall={wall_ms:.1}{snapshot}");
-    if let Some(waits) = take_lock_wait_line() {
+    if let Some((waits, takes)) = take_lock_site_lines() {
         tracing::warn!("frame lock waits: {waits}");
+        tracing::warn!("frame lock takes: {takes}");
     }
     let guest = snapshot.values[Metric::Guest as usize] as f64 / 1e6;
     let guest_host = snapshot.values[Metric::GuestHost as usize] as f64 / 1e6;
@@ -595,9 +602,11 @@ mod tests {
         note_lock_site("a.rs", 1, Duration::from_millis(1), Duration::from_millis(2));
         note_lock_site("b.rs", 2, Duration::from_millis(5), Duration::from_millis(1));
         note_lock_site("a.rs", 1, Duration::from_millis(1), Duration::from_millis(1));
-        let line = take_lock_wait_line().expect("sites");
-        assert!(line.starts_with("b.rs:2 "), "{line}");
-        assert!(line.contains("a.rs:1 "), "{line}");
-        assert!(take_lock_wait_line().is_none());
+        let (waits, takes) = take_lock_site_lines().expect("sites");
+        assert!(waits.starts_with("b.rs:2 "), "{waits}");
+        assert!(waits.contains("a.rs:1 "), "{waits}");
+        // a.rs:1 has n=2; b.rs:2 has n=1 → take-rank leads with a.
+        assert!(takes.starts_with("a.rs:1 "), "{takes}");
+        assert!(take_lock_site_lines().is_none());
     }
 }

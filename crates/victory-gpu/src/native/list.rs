@@ -1286,6 +1286,8 @@ pub enum Root<B: GraphicsBackend> {
     View(u64),
     /// A descriptor table: heap and the index of its first entry.
     Table(Rc<NativeHeap<B>>, usize),
+    /// `Set*RootDescriptorTable` handle; resolved to [`Root::Table`] under TITLE before use.
+    PendingTable(u64),
 }
 
 impl<B: GraphicsBackend> Clone for Root<B> {
@@ -1294,6 +1296,7 @@ impl<B: GraphicsBackend> Clone for Root<B> {
             Root::Constants(c) => Root::Constants(c.clone()),
             Root::View(a) => Root::View(*a),
             Root::Table(h, i) => Root::Table(h.clone(), *i),
+            Root::PendingTable(h) => Root::PendingTable(*h),
         }
     }
 }
@@ -1679,6 +1682,27 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub(super) fn plain_root(&self, compute: bool, slot: usize) -> bool {
         let roots = if compute { &self.state.compute_root } else { &self.state.graphics_root };
         !matches!(roots.get(slot), Some(Some(Root::Table(..))))
+    }
+
+    /// True when any root slot still holds a [`Root::PendingTable`].
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_pending_tables(&self) -> bool {
+        self.state
+            .graphics_root
+            .iter()
+            .chain(self.state.compute_root.iter())
+            .any(|r| matches!(r, Some(Root::PendingTable(_))))
+    }
+
+    /// `Set*RootDescriptorTable` without resolving the heap (no TITLE).
+    #[cfg(target_os = "macos")]
+    pub fn set_root_pending_table(&mut self, compute: bool, slot: usize, handle: u64) {
+        let roots = if compute {
+            &mut self.state.compute_root
+        } else {
+            &mut self.state.graphics_root
+        };
+        set(roots, slot, Root::PendingTable(handle));
     }
 
     /// `Reset`: forget everything recorded and set.

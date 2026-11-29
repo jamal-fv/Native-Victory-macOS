@@ -3764,6 +3764,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     args.address(gpu)
                 }
                 Root::Table(h, at) => args.address(self.backend.heap_address(&h.heap, *at)),
+                Root::PendingTable(_) => {
+                    return Err(format!("root parameter {i} still pending"));
+                }
             };
         }
         Ok(())
@@ -3965,6 +3968,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             None => {}
                         }
                     }
+                }
+                Some(Root::PendingTable(h)) => {
+                    tracing::info!(slot = i, handle = format!("{h:#x}"), "draw root table still pending")
                 }
                 None => {}
             }
@@ -4272,6 +4278,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(Root::Constants(w)) => format!("constants{w:?}"),
                 Some(Root::View(a)) => format!("view{a:#x}"),
                 Some(Root::Table(_, at)) => format!("table@{at}"),
+                Some(Root::PendingTable(h)) => format!("pending{h:#x}"),
                 None => "unset".into(),
             })
             .collect();
