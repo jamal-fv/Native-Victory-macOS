@@ -316,14 +316,19 @@ pub fn lock_released(held: Instant, kind: Metric) {
 thread_local! {
     static GUEST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static GUEST_HOST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    // Index into open_guest_pure() while this thread is in pure guest.
+    // import_call nesting: pauses pure guest so HLE waits do not echo wall into guest_max.
+    static GUEST_IMPORT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static GUEST_OPEN_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-// Cross-thread open pure-guest clocks so report() can charge in-flight guest=0.0 gaps.
+// Open pure-guest clocks for report(); None in a reserved slot = paused (import/TITLE).
 fn open_guest_pure() -> &'static Mutex<Vec<Option<Instant>>> {
     static OPEN: OnceLock<Mutex<Vec<Option<Instant>>>> = OnceLock::new();
     OPEN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn guest_pure_should_run() -> bool {
+    GUEST_DEPTH.get() > 0 && GUEST_HOST_DEPTH.get() == 0 && GUEST_IMPORT_DEPTH.get() == 0
 }
 
 fn start_guest_pure() {
@@ -347,17 +352,31 @@ fn flush_guest_pure() {
     };
     let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(started) = open[slot].take() {
-        if GUEST_HOST_DEPTH.get() == 0 {
-            let ns = nanos(started.elapsed());
-            TOTAL.add(Metric::Guest, ns);
-            TOTAL.max(Metric::GuestMax, ns);
+        let ns = nanos(started.elapsed());
+        TOTAL.add(Metric::Guest, ns);
+        TOTAL.max(Metric::GuestMax, ns);
+    }
+}
+
+fn sync_guest_pure() {
+    if !enabled() {
+        return;
+    }
+    if guest_pure_should_run() {
+        let running = GUEST_OPEN_SLOT.get().is_some_and(|slot| {
+            let open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+            open.get(slot).and_then(|e| e.as_ref()).is_some()
+        });
+        if !running {
+            start_guest_pure();
         }
+    } else {
+        flush_guest_pure();
     }
 }
 
 fn charge_open_guest_pures(since_last: Duration) {
     let now = Instant::now();
-    // Cap to the present interval: open clocks may predate the last report (load, catch-up).
     let cap = nanos(since_last);
     let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
     let mut max_ns = 0u64;
@@ -374,6 +393,11 @@ fn charge_open_guest_pures(since_last: Duration) {
     }
 }
 
+/// This thread's outermost guest nesting depth (0 = no open entry).
+pub fn guest_depth() -> u32 {
+    GUEST_DEPTH.get()
+}
+
 /// Outermost entry into lifted title code (`rt_call_guest` / bridge `call_win64`).
 pub fn guest_enter() {
     if !enabled() {
@@ -383,10 +407,10 @@ pub fn guest_enter() {
         let n = d.get().saturating_add(1);
         d.set(n);
         if n == 1 {
-            start_guest_pure();
             TOTAL.add(Metric::Guests, 1);
         }
     });
+    sync_guest_pure();
 }
 
 /// Matching leave for [`guest_enter`].
@@ -410,6 +434,9 @@ pub fn guest_leave() {
         }
         d.set(n - 1);
     });
+    if GUEST_DEPTH.get() > 0 {
+        sync_guest_pure();
+    }
 }
 
 fn guest_host_enter() {
@@ -417,12 +444,9 @@ fn guest_host_enter() {
         return;
     }
     GUEST_HOST_DEPTH.with(|h| {
-        let n = h.get().saturating_add(1);
-        h.set(n);
-        if n == 1 {
-            flush_guest_pure();
-        }
+        h.set(h.get().saturating_add(1));
     });
+    sync_guest_pure();
 }
 
 fn guest_host_leave(hold_ns: u64) {
@@ -433,12 +457,44 @@ fn guest_host_leave(hold_ns: u64) {
         }
         if n == 1 {
             TOTAL.add(Metric::GuestHost, hold_ns);
-            if GUEST_DEPTH.get() > 0 {
-                start_guest_pure();
-            }
         }
         h.set(n - 1);
     });
+    sync_guest_pure();
+}
+
+/// Lifted code entered a host import (`import_call`).
+pub fn guest_import_enter() {
+    if !enabled() || GUEST_DEPTH.get() == 0 {
+        return;
+    }
+    GUEST_IMPORT_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    sync_guest_pure();
+}
+
+/// Matching leave for [`guest_import_enter`].
+pub fn guest_import_leave() {
+    if !enabled() {
+        return;
+    }
+    GUEST_IMPORT_DEPTH.with(|d| {
+        let n = d.get();
+        if n == 0 {
+            return;
+        }
+        d.set(n - 1);
+    });
+    sync_guest_pure();
+}
+
+/// C-callable enter for `librt` `import_call`.
+pub unsafe extern "C" fn guest_import_enter_c() {
+    guest_import_enter();
+}
+
+/// C-callable leave for [`guest_import_enter_c`].
+pub unsafe extern "C" fn guest_import_leave_c() {
+    guest_import_leave();
 }
 
 type LockSiteKey = (&'static str, u32);
@@ -674,9 +730,44 @@ mod tests {
         assert!(take_lock_site_lines().is_none());
     }
 
+    fn guest_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reset_guest_metrics() {
+        let _ = TOTAL.values[Metric::Guest as usize].swap(0, Relaxed);
+        let _ = TOTAL.values[Metric::GuestMax as usize].swap(0, Relaxed);
+        let _ = TOTAL.values[Metric::Guests as usize].swap(0, Relaxed);
+        let _ = TOTAL.values[Metric::GuestHost as usize].swap(0, Relaxed);
+    }
+
+    fn force_frame_time_on() {
+        // Must set the env before the first enabled() in the process (OnceLock).
+        // SAFETY: test-only.
+        unsafe { std::env::set_var("VICTORY_TRACE_FRAME_TIME", "1") };
+        let _ = ORIGIN.set(Instant::now());
+        assert!(enabled(), "frame-time switch must be on for guest tests");
+    }
+
+    fn clear_open_slot() {
+        flush_guest_pure();
+        if let Some(slot) = GUEST_OPEN_SLOT.take() {
+            let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+            if slot < open.len() {
+                open[slot] = None;
+            }
+        }
+        GUEST_DEPTH.set(0);
+        GUEST_HOST_DEPTH.set(0);
+        GUEST_IMPORT_DEPTH.set(0);
+    }
+
     #[test]
     fn charge_open_guest_pures_moves_in_flight_time_into_guest() {
-        // Simulate the world-frame bug: guest entered, never left, never took TITLE.
+        let _lock = guest_test_lock();
+        clear_open_slot();
+        reset_guest_metrics();
         start_guest_pure();
         std::thread::sleep(Duration::from_millis(5));
         let before = TOTAL.values[Metric::Guest as usize].load(Relaxed);
@@ -689,26 +780,54 @@ mod tests {
         );
         let max = TOTAL.values[Metric::GuestMax as usize].load(Relaxed);
         assert!(max >= 4_000_000, "guest_max {max}");
-        // Cap: a long-lived open clock must not charge more than since_last.
         start_guest_pure();
         std::thread::sleep(Duration::from_millis(5));
-        let before = TOTAL.values[Metric::Guest as usize].swap(0, Relaxed);
-        let _ = before;
-        TOTAL.values[Metric::GuestMax as usize].store(0, Relaxed);
+        reset_guest_metrics();
         charge_open_guest_pures(Duration::from_millis(1));
         let capped = TOTAL.values[Metric::Guest as usize].load(Relaxed);
         assert!(
             capped <= 1_500_000,
             "expected cap ~1ms, got {capped} ns"
         );
-        flush_guest_pure();
-        if let Some(slot) = GUEST_OPEN_SLOT.take() {
-            let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
-            if slot < open.len() {
-                open[slot] = None;
-            }
-        }
-        let _ = TOTAL.values[Metric::Guest as usize].swap(0, Relaxed);
-        let _ = TOTAL.values[Metric::GuestMax as usize].swap(0, Relaxed);
+        clear_open_slot();
+        reset_guest_metrics();
+    }
+
+    #[test]
+    fn open_guest_entry_without_leave_is_detected() {
+        let _lock = guest_test_lock();
+        force_frame_time_on();
+        clear_open_slot();
+        assert_eq!(guest_depth(), 0, "precondition: no open guest");
+        guest_enter();
+        assert!(
+            guest_depth() > 0,
+            "guest entry left open: depth must be > 0 after enter"
+        );
+        guest_leave();
+        assert_eq!(guest_depth(), 0, "leave must close the entry");
+        reset_guest_metrics();
+    }
+
+    #[test]
+    fn guest_max_does_not_echo_wall_while_paused_in_import() {
+        let _lock = guest_test_lock();
+        force_frame_time_on();
+        clear_open_slot();
+        reset_guest_metrics();
+        guest_enter();
+        guest_import_enter();
+        std::thread::sleep(Duration::from_millis(8));
+        charge_open_guest_pures(Duration::from_millis(8));
+        let max = TOTAL.values[Metric::GuestMax as usize].load(Relaxed);
+        let sum = TOTAL.values[Metric::Guest as usize].load(Relaxed);
+        assert!(
+            max < 2_000_000 && sum < 2_000_000,
+            "paused open guest must not charge ~wall; guest_max={max} guest={sum}"
+        );
+        guest_import_leave();
+        guest_leave();
+        clear_open_slot();
+        reset_guest_metrics();
     }
 }

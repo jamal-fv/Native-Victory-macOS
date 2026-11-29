@@ -116,6 +116,7 @@ struct Rt {
     call_guest: CallGuest,
     thread_init: ThreadInit,
     set_fallback: SetFallback,
+    set_guest_import_hooks: SetGuestImportHooks,
     unresolved_count: UnresolvedCount,
     cpuid: Cpuid,
     bind: Bind,
@@ -150,6 +151,8 @@ type Bind = unsafe extern "C" fn(*const RtImport) -> u64;
 type CallGuest = unsafe extern "C" fn(u64, *const u64, u32, u32, *mut u64) -> u64;
 type ThreadInit = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8);
 type SetFallback = unsafe extern "C" fn(unsafe extern "C" fn(*mut Cpu, u64));
+type SetGuestImportHooks =
+    unsafe extern "C" fn(Option<unsafe extern "C" fn()>, Option<unsafe extern "C" fn()>);
 type UnresolvedCount = unsafe extern "C" fn() -> u64;
 type Cpuid = unsafe extern "C" fn(u32, u32, *mut u32, *mut u32, *mut u32, *mut u32);
 
@@ -284,6 +287,9 @@ pub fn open(dylib: &Path) -> Result<()> {
             call_guest: std::mem::transmute::<*mut c_void, CallGuest>(sym("rt_call_guest")?),
             thread_init: std::mem::transmute::<*mut c_void, ThreadInit>(sym("rt_thread_init")?),
             set_fallback: std::mem::transmute::<*mut c_void, SetFallback>(sym("rt_set_fallback")?),
+            set_guest_import_hooks: std::mem::transmute::<*mut c_void, SetGuestImportHooks>(sym(
+                "rt_set_guest_import_hooks",
+            )?),
             unresolved_count: std::mem::transmute::<*mut c_void, UnresolvedCount>(sym(
                 "rt_unresolved_count",
             )?),
@@ -393,6 +399,16 @@ pub fn install_store_hook(dirty: unsafe extern "C" fn(u64)) {
     let rt = RT.get().expect("no host loaded");
     // SAFETY: forwarded.
     unsafe { (rt.store_hook_install)(dirty) };
+}
+
+/// Pauses the host pure-guest frame-time clock around each `import_call`. Needs a loaded host.
+pub fn install_guest_import_hooks(
+    enter: unsafe extern "C" fn(),
+    leave: unsafe extern "C" fn(),
+) {
+    let rt = RT.get().expect("no host loaded");
+    // SAFETY: forwarded.
+    unsafe { (rt.set_guest_import_hooks)(Some(enter), Some(leave)) };
 }
 
 /// Publishes watched `[start, end)` ranges to the lift store hook (no `mprotect`). `page` is the OS page size.
