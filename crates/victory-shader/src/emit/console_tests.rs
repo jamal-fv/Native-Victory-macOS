@@ -464,6 +464,12 @@ fn froxel_corpus_containers_pair_host_threads() {
     let path = dir.join("compute_5a9b8ff14bb89281.bin");
     if path.is_file() {
         let hs = super::translate_with(&std::fs::read(&path).unwrap(), on).unwrap();
-        assert_eq!(psv0_threads(&hs.dxil), [8, 8, 1], "cndmask blocks one-wave-ALU pair");
+        assert_eq!(psv0_threads(&hs.dxil), [8, 8, 1], "cndmask blocks ALU-free pair");
+    }
+    // Multi-wave LDS-free ALU (no cross-lane / cndmask): pairs to half flat host threads.
+    let path = dir.join("compute_9b7421243fe7a738.bin");
+    if path.is_file() {
+        let hs = super::translate_with(&std::fs::read(&path).unwrap(), on).unwrap();
+        assert_eq!(psv0_threads(&hs.dxil), [128, 1, 1], "multi-wave ALU-free pairs");
     }
 }
