@@ -277,6 +277,11 @@ impl TextureSkip {
         }
     }
 
+    /// Write-watch oracle is live (armed, not overflowed).
+    pub(crate) fn active(&self) -> bool {
+        self.ok
+    }
+
     /// Whether an already-uploaded texture may be left alone this submission.
     /// False when inert, unarmed, or a staging page is dirty. Empty dirty + armed → skip, no walk.
     pub(crate) fn skip_clean(&self, key: usize, base: usize, size: usize) -> bool {

@@ -676,6 +676,110 @@ fn is_all_zero(bytes: &[u8]) -> bool {
     chunks.iter().all(|&c| c == [0u8; 64]) && tail.iter().all(|&b| b == 0)
 }
 
+/// `VICTORY_GPU_DETILE=0`: CPU `Layout::detile` + `replaceRegion`. Default on: plan
+/// [`Layout::runs`] and let the backend copy from wrapped title pages.
+fn gpu_detile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_GPU_DETILE").as_deref() != Ok("0"))
+}
+
+/// `VICTORY_TEXTURE_DIRTY=0`: probe every hot/blank key. Default on: skip probes whose
+/// title range is outside [`PoolTable`] dirty ranges (and write-watch clean when armed).
+fn texture_dirty_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_DIRTY").as_deref() != Ok("0"))
+}
+
+/// Whether a probe must read this texture: pool dirty overlaps, or write-watch says dirty /
+/// unarmed. Pool-clean + write-clean (or no write oracle) ⇒ skip — scanner covers residual
+/// in-place writes when the write oracle is off.
+fn probe_needed(
+    dirty: &super::memory::DirtyRanges,
+    skip: &super::change_proportional::TextureSkip,
+    key: usize,
+    base: usize,
+    size: usize,
+) -> bool {
+    if !texture_dirty_on() {
+        return true;
+    }
+    let end = base.saturating_add(size);
+    if dirty.overlaps(base, end) {
+        return true;
+    }
+    if skip.active() {
+        return !skip.skip_clean(key, base, size);
+    }
+    false
+}
+
+/// One mip/slice to copy from a wrapped tiled buffer (`Layout::runs`).
+struct GpuLevel {
+    mip: usize,
+    slice: usize,
+    runs: Vec<(usize, usize, usize)>,
+    row: usize,
+    slice_pitch: usize,
+    linear_len: usize,
+}
+
+fn detile_gpu_plan(
+    layout: &Layout,
+    dimension: Dimension,
+    tiled_len: usize,
+    _uploaded_mips: u32,
+    skip: usize,
+) -> (Vec<GpuLevel>, u32, Result<(), String>) {
+    if !layout.addressable() {
+        return (
+            Vec::new(),
+            0,
+            Err(format!(
+                "detile mip 0 slice 0: {:?}",
+                victory_formats::texture::Error::Unsupported
+            )),
+        );
+    }
+    let slices = if dimension == Dimension::Tex3d { 1 } else { layout.slices };
+    let n = layout.desc.element_bytes as usize;
+    let mut levels = Vec::new();
+    let mut detiled_mips = 0u32;
+    for mip in skip as u32..layout.mips.len() as u32 {
+        let bit = if mip < 32 { 1u32 << mip } else { 0 };
+        let m = &layout.mips[mip as usize];
+        let row = m.width as usize * n;
+        let slice_pitch = row * m.height as usize;
+        let depth = layout.subresource_depth(mip).max(1) as usize;
+        let linear_len = slice_pitch * depth;
+        for slice in 0..slices {
+            match layout.runs(mip, slice, linear_len, row, slice_pitch) {
+                Ok(runs) => {
+                    if runs.iter().any(|&(t, _, len)| t.saturating_add(len) > tiled_len) {
+                        return (
+                            levels,
+                            detiled_mips,
+                            Err(format!("detile mip {mip} slice {slice}: tiled run past size")),
+                        );
+                    }
+                    levels.push(GpuLevel {
+                        mip: mip as usize - skip,
+                        slice: slice as usize,
+                        runs,
+                        row,
+                        slice_pitch,
+                        linear_len,
+                    });
+                }
+                Err(e) => {
+                    return (levels, detiled_mips, Err(format!("detile mip {mip} slice {slice}: {e:?}")));
+                }
+            }
+        }
+        detiled_mips |= bit;
+    }
+    (levels, detiled_mips, Ok(()))
+}
+
 /// Detiles the mips of `tiled` needed to bring a host texture up to date. Mips whose bit in
 /// `uploaded_mips` (`mip < 32`) is still clear sit at zero in the fresh host texture, so non-tail
 /// mips whose tiled bytes are all zero (unmapped fine mips of a streamed texture) skip staging
@@ -1496,6 +1600,8 @@ fn probe_round<B: ResourceBackend>(
     // Bytes of the textures to be read whole, and of those among them read so only now and then.
     let mut whole = 0;
     let mut spare = 0;
+    let pool_dirty = texture_dirty_on().then(|| memory.dirty());
+    let write_skip = texture_dirty_on().then(super::change_proportional::TextureSkip::capture);
     loop {
         if !wrapped && idx >= keys.len() {
             idx = 0;
@@ -1522,8 +1628,14 @@ fn probe_round<B: ResourceBackend>(
             remove(keys, idx, &mut start, wrapped);
             continue;
         }
-        probed += 1;
         let at = t.info.memory as usize;
+        if let (Some(pool_dirty), Some(skip)) = (&pool_dirty, &write_skip) {
+            if !probe_needed(pool_dirty, skip, key, at, t.info.size) {
+                idx += 1;
+                continue;
+            }
+        }
+        probed += 1;
         let sample = if hot_serial.is_some() {
             ProbeSample::Hot(probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), false, t.partial, scratch))
         } else { ProbeSample::Blank(probe_nonzero(at, t.info.size, &t.info.layout, scratch)) };
@@ -3061,13 +3173,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             t.hot_until != 0
         });
         self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory()));
+        let pool_dirty = self.host.memory().dirty();
+        let write_skip = super::change_proportional::TextureSkip::capture();
         let snapshot = |keys: &[usize], cursor: usize| {
             keys.iter().cycle().skip(if keys.is_empty() { 0 } else { cursor % keys.len() })
                 .take(keys.len().min(PROBE_JOBS)).filter_map(|key| {
                     let t = self.textures.get(key)?;
+                    let at = t.info.memory as usize;
+                    if !probe_needed(&pool_dirty, &write_skip, *key, at, t.info.size) {
+                        return None;
+                    }
                     Some(ProbeJob {
                         key: *key, serial: t.serial, last: t.last, uploads: t.uploads,
-                        at: t.info.memory as usize, size: t.info.size, layout: t.info.layout.clone(), partial: t.partial,
+                        at, size: t.info.size, layout: t.info.layout.clone(), partial: t.partial,
                     })
                 }).collect()
         };
@@ -3242,7 +3360,37 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // content again (a texture's first probe used to, and that was a whole read wasted).
             let sampled = t.probe.replace(r.probe);
             // `last` again: a copy back into title memory may have moved it meanwhile.
-            let Some((levels, detiled_mips, detiled)) = r.levels.filter(|_| t.last != Some(r.hash)) else {
+            let changed = t.last != Some(r.hash);
+            let cpu = r.levels.filter(|_| changed);
+            let gpu = r.gpu.filter(|_| changed);
+            let applied = match (cpu, gpu) {
+                (Some((levels, bits, result)), _) => {
+                    if !levels.is_empty() {
+                        pending.items.push((Rc::clone(&t.texture), levels));
+                    }
+                    Some((bits, result))
+                }
+                (_, Some((plan, bits, result))) => {
+                    if result.is_ok() {
+                        for l in &plan {
+                            host.backend.upload_texture_runs(
+                                &t.texture,
+                                l.mip,
+                                l.slice,
+                                r.memory as *const u8,
+                                r.bytes,
+                                &l.runs,
+                                l.row,
+                                l.slice_pitch,
+                                l.linear_len,
+                            );
+                        }
+                    }
+                    Some((bits, result))
+                }
+                _ => None,
+            };
+            let Some((detiled_mips, detiled)) = applied else {
                 // Nothing changed since the last upload: if its previous write missed the samples,
                 // this follow-up whole read has checked for an immediate next write, and further
                 // checks return to `WHOLE_EVERY` within `WHOLE_SPARE` with backoff.
@@ -3280,7 +3428,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if super::pass_on() && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0) {
                 eprintln!("PASSUPLOAD key={key:#x} fmt={} {}x{} at={:#x} rt={} uav={} uploads={} blank={} unreadable={}", t.info.format, t.info.width, t.info.height, t.info.memory as usize, t.info.render_target(), t.info.flags & UNORDERED_ACCESS != 0, t.uploads, r.blank, r.unreadable);
             }
-            let tex = Rc::clone(&t.texture);
             t.last = Some(r.hash);
             match detiled {
                 Ok(()) => {
@@ -3295,13 +3442,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     tracing::warn!(texture = key, error = %e, "a title texture was not detiled");
                 }
             }
-            if !levels.is_empty() {
-                pending.items.push((tex, levels));
-            }
             if !t.kept_from_memory() {
                 read.push((key, entry, r.hash, r.unreadable));
             }
         }
+        host.backend.flush_texture_uploads();
         let pools = host.memory();
         watch(|w| {
             for (key, entry, hash, unreadable) in read {
@@ -3340,6 +3485,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 }
 
 /// Detiled levels claimed under TITLE; [`Self::run`] / [`Self::run_offlock`] write them.
+/// GPU detile runs under TITLE in [`Title::sync_apply_bookkeep`] (one flush per apply).
 pub(super) struct PendingUploads<B: ResourceBackend> {
     items: Vec<(Rc<B::Texture>, Vec<Level>)>,
 }
@@ -3523,6 +3669,8 @@ struct Ready {
     serial: u64,
     bytes: usize,
     hash: ContentHash,
+    /// Title address of the tiled bytes ([`Job::memory`]): GPU detile wraps this range.
+    memory: usize,
     /// What a sampled probe of that memory hashes to ([`probe_hash`]).
     probe: ContentHash,
     /// Some of it could not be read (and counts as zeros).
@@ -3532,6 +3680,8 @@ struct Ready {
     /// Detiled levels, bitmask of mips detiled, and how that went; `None` when the host texture
     /// holds this content already.
     levels: Option<(Vec<Level>, u32, Result<(), String>)>,
+    /// [`Layout::runs`] per mip/slice when `VICTORY_GPU_DETILE` (default on) skipped CPU staging.
+    gpu: Option<(Vec<GpuLevel>, u32, Result<(), String>)>,
     /// Time reading, hashing and detiling.
     cost: [std::time::Duration; 3],
 }
@@ -3587,25 +3737,49 @@ impl Job {
         let changed = self.last != Some(hash);
         let addressable = self.layout.addressable();
         let blank = changed && addressable && is_all_zero(tiled);
-        let levels = changed.then(|| {
-            if blank && self.uploaded_mips == 0 {
-                // Guess: fresh host textures start zeroed (`MTLStorageMode::Shared`; Metal does not
-                // document it, see docs/native-host.md), so a never-uploaded
-                // all-zero texture needs neither staging allocation, CPU detile, nor `replaceRegion`.
-                (Vec::new(), 0, Ok(()))
-            } else {
-                detile_changed(&self.layout, self.dimension, self.format, tiled, self.uploaded_mips, self.skip)
-            }
-        });
+        let wrap = self
+            .pools
+            .resolve(self.memory as u64, self.size as u64)
+            .map(|(_, ptr)| ptr as usize);
+        let (levels, gpu) = if !changed {
+            (None, None)
+        } else if blank && self.uploaded_mips == 0 {
+            (Some((Vec::new(), 0, Ok(()))), None)
+        } else if gpu_detile_on() && self.format != 115 && wrap.is_some() {
+            (
+                None,
+                Some(detile_gpu_plan(
+                    &self.layout,
+                    self.dimension,
+                    tiled.len(),
+                    self.uploaded_mips,
+                    self.skip,
+                )),
+            )
+        } else {
+            (
+                Some(detile_changed(
+                    &self.layout,
+                    self.dimension,
+                    self.format,
+                    tiled,
+                    self.uploaded_mips,
+                    self.skip,
+                )),
+                None,
+            )
+        };
         Ready {
             key: self.key,
             serial: self.serial,
             bytes: self.size,
             hash,
+            memory: wrap.unwrap_or(self.memory),
             probe,
             unreadable,
             blank,
             levels,
+            gpu,
             cost: [read, hashed - read, started.elapsed() - hashed],
         }
     }
@@ -4400,7 +4574,57 @@ pub type Textures<B> = HashMap<usize, Tracked<B>>;
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use victory_formats::texture::{Desc, Swizzle};
 
+    #[test]
+    fn gpu_detile_runs_match_cpu_detile() {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 40,
+            height: 9,
+            depth: 1,
+            mips: 3,
+            element_bytes: 2,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let tiled: Vec<u8> = (0..layout.size as usize).map(|i| (i % 251) as u8).collect();
+        let (cpu, cpu_bits, cpu_ok) = detile_changed(&layout, Dimension::Tex2d, 56, &tiled, 0, 0);
+        cpu_ok.unwrap();
+        let (gpu, gpu_bits, gpu_ok) = detile_gpu_plan(&layout, Dimension::Tex2d, tiled.len(), 0, 0);
+        gpu_ok.unwrap();
+        assert_eq!(cpu_bits, gpu_bits);
+        assert_eq!(cpu.len(), gpu.len());
+        let mut byte_diffs = 0usize;
+        for (c, g) in cpu.iter().zip(gpu.iter()) {
+            assert_eq!((c.mip, c.slice, c.row, c.slice_pitch), (g.mip, g.slice, g.row, g.slice_pitch));
+            let mut from_runs = vec![0u8; g.linear_len];
+            for &(t, l, n) in &g.runs {
+                from_runs[l..l + n].copy_from_slice(&tiled[t..t + n]);
+            }
+            if from_runs != c.texels {
+                byte_diffs += from_runs.iter().zip(c.texels.iter()).filter(|(a, b)| a != b).count();
+            }
+        }
+        assert_eq!(byte_diffs, 0);
+    }
+
+    #[test]
+    fn dirty_range_overlap_is_always_noticed() {
+        use super::super::memory::DirtyRanges;
+        let dirty = DirtyRanges::Ranges(vec![(0x1000, 0x2000), (0x8000, 0x9000)]);
+        let skip = super::super::change_proportional::TextureSkip::from_parts(vec![1, 2], vec![], 0x1000);
+        assert!(probe_needed(&dirty, &skip, 1, 0x1800, 0x100));
+        assert!(probe_needed(&dirty, &skip, 1, 0x1f00, 0x200));
+        let skip_clean = super::super::change_proportional::TextureSkip::from_parts(vec![2], vec![], 0x1000);
+        assert!(!probe_needed(&dirty, &skip_clean, 2, 0x3000, 0x100));
+        assert!(probe_needed(&DirtyRanges::Full, &skip_clean, 2, 0x3000, 0x100));
+        let skip_dirty =
+            super::super::change_proportional::TextureSkip::from_parts(vec![2], vec![0x3000], 0x1000);
+        assert!(probe_needed(&DirtyRanges::Ranges(vec![]), &skip_dirty, 2, 0x3000, 0x100));
+    }
 
     #[test]
     fn covered_clear_history_is_bounded_and_keeps_exemptions() {
