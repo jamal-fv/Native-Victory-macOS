@@ -48,25 +48,25 @@ Note: full `native::host::mirror_tests` serial run SIGSEGVs in `view_addresses_n
 
 ## Whole-frame measure
 
-Quarantine: `load` / `pgrep -x victory` / `pgrep -x cargo` clean; `lockf` on shared `game.lock`; high run id; arm64 `target-encreplay-arm`.
+Quarantine: `load` / `pgrep -x victory` / `pgrep -x cargo` clean; `lockf` on shared `/Users/jamalahmed/Desktop/Projects/gta6-as-compat/game.lock`; run **950**; arm64 `target-encreplay-arm` sha16 `31970eb52c5d7aa4` @ `8cd7a1e2`. Wait script requires 1-min load &lt; 5 and no cargo/victory before lockf.
 
 | leg | run | n | wall | host | execute/pump | gpu | draws | cmds | passes | overlap (wall vs host+gpu) | encode_replay / follow_skip |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
 | quoted 600 | 600 | | 282.5 | 224.3 | | 95.5 | | | | additive-ish | — |
-| quoted 830 | 830 | | 313 | 239 | | 251 | | | | wall < sum | — |
+| quoted 830 | 830 | | 313 | 239 | | 251 | | | | wall &lt; sum | — |
 | quoted 831 | 831 | | 362 | 160 | | 227 | | | | wall ≥ sum (lost) | — |
-| after | TBD | | | | | | | | | | |
+| after | 950 | | | | | | | | | | | queued |
 
 ### Pixel proof
 
-`VICTORY_FRAME_DUMP=f250,<ppm>` vs prior same-pose dump; offline present 320/320 cited from `reports/frame-trace-replay.md` (not re-captured).
+`VICTORY_FRAME_DUMP=f250,<ppm>` vs run 940 f250; offline present 320/320 cited from `reports/frame-trace-replay.md` (not re-captured).
 
 | pair | sha256 | byte_diffs |
 |---|---|---|
-| before vs after f250 | TBD | TBD |
+| 940 vs 950 f250 | TBD | TBD |
 
 ## Status
 
-- **CONFIRMED:** DirtyRanges + FOLLOW_CHANGED unit tests; encode-replay prep reuse unit test (pixel-identical GPU words); Metal same-PSO skip compiles; docs switches.
+- **CONFIRMED:** DirtyRanges + FOLLOW_CHANGED unit tests; encode-replay prep reuse unit test (pixel-identical GPU words); Metal same-PSO skip; docs switches; arm64 release binary.
 - **ASSUMED:** Warm world `follow_skip` ≫ `follow_check`; `encode_replay` nonzero on quiet/direct pieces; host ms falls with overlap preserved (wall ≤ host+gpu or improved).
-- **BLOCKED:** after numbers + f250 pixel — fill after quarantined world run.
+- **BLOCKED:** after numbers + f250 pixel — run 950 waiting for quiet box (machine load was 13–22 with other agents' `cargo`); will fill when lockf + 360s headless finishes.
