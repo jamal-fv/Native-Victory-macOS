@@ -243,6 +243,18 @@ fn live_masks(ins: &[Instruction]) -> (u16, u16, u16) {
             mark(m.base(), &mut gpr, &mut xmm, &mut xh);
             mark(m.index(), &mut gpr, &mut xmm, &mut xh);
         }
+        // VEX xmm writes zero the ymm high half (`xh{d} = xz()` in the emitter).
+        if i.code().encoding() == iced_x86::EncodingKind::VEX {
+            for ru in info.used_registers() {
+                let r = ru.register();
+                if r.is_xmm() {
+                    let n = r.number();
+                    if n < 16 {
+                        xh |= 1 << n;
+                    }
+                }
+            }
+        }
     }
     (gpr, xmm, xh)
 }
@@ -281,18 +293,16 @@ fn live_prologue(gpr: u16, xmm: u16, xh: u16) -> String {
         load_assigns(gpr, "r", "c->r"),
         load_assigns(xmm, "x", "c->x"),
     );
-    if xh != 0 {
-        let _ = writeln!(
-            o,
-            "#define SPILLY() do {{ SPILL(); {} }} while (0)",
-            store_assigns(xh, "c->xh", "xh"),
-        );
-        let _ = writeln!(
-            o,
-            "#define RELOADY() do {{ RELOAD(); {} }} while (0)",
-            load_assigns(xh, "xh", "c->xh"),
-        );
-    }
+    let _ = writeln!(
+        o,
+        "#define SPILLY() do {{ SPILL(); {} }} while (0)",
+        store_assigns(xh, "c->xh", "xh"),
+    );
+    let _ = writeln!(
+        o,
+        "#define RELOADY() do {{ RELOAD(); {} }} while (0)",
+        load_assigns(xh, "xh", "c->xh"),
+    );
     let mut locals = String::new();
     let mut gprs = Vec::new();
     for i in 0..16u32 {
