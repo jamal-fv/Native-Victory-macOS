@@ -1498,6 +1498,125 @@ fn emit_scoped_ranges(
     distinct
 }
 
+impl Metal {
+    fn blit_encoder(
+        &self,
+    ) -> Option<(
+        Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>,
+    )> {
+        if let Some((cb, e)) = self.blit_cb.borrow().as_ref() {
+            return Some((cb.clone(), e.clone()));
+        }
+        if self.blit_q.get().is_none() {
+            let q = self.dev.newCommandQueue()?;
+            let _ = self.blit_q.set(q);
+        }
+        let q = self.blit_q.get()?;
+        let cb = q.commandBuffer()?;
+        let e = cb.blitCommandEncoder()?;
+        *self.blit_cb.borrow_mut() = Some((cb.clone(), e.clone()));
+        Some((cb, e))
+    }
+
+    /// Wrap title tiled pages and blit `Layout::runs` into `tex`. False: caller gathers on the CPU.
+    /// Encodes into one open command buffer; [`Self::flush_texture_uploads`] waits once.
+    fn gpu_detile(
+        &self,
+        t: &Texture,
+        mip: usize,
+        slice: usize,
+        tiled: *const u8,
+        tiled_len: usize,
+        runs: &[(usize, usize, usize)],
+        row_pitch: usize,
+        slice_pitch: usize,
+        linear_len: usize,
+    ) -> bool {
+        const PAGE: usize = 16384;
+        if tiled.is_null() || tiled_len == 0 || linear_len == 0 || runs.is_empty() || runs.len() > 16_384 {
+            return false;
+        }
+        let (w, h, d) = (
+            (t.tex.width() >> mip).max(1),
+            (t.tex.height() >> mip).max(1),
+            (t.tex.depth() >> mip).max(1),
+        );
+        if !transfer_fits("upload_texture_runs", t, mip, [w, h, d], row_pitch, slice_pitch, linear_len) {
+            return false;
+        }
+        let ptr = tiled as usize;
+        let start = ptr & !(PAGE - 1);
+        let Some(end) = ptr.checked_add(tiled_len) else {
+            return false;
+        };
+        let end_al = end.saturating_add(PAGE - 1) & !(PAGE - 1);
+        let wrap_len = end_al.saturating_sub(start);
+        let tiled_off = ptr - start;
+        if wrap_len == 0 {
+            return false;
+        }
+        let Some((_, e)) = self.blit_encoder() else {
+            return false;
+        };
+        let p = NonNull::new(start as *mut std::ffi::c_void);
+        let Some(p) = p else {
+            return false;
+        };
+        // SAFETY: title texture memory stays mapped until flush_texture_uploads waits.
+        let src = unsafe {
+            self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
+                p,
+                wrap_len,
+                MTLResourceOptions::StorageModeShared,
+                None,
+            )
+        };
+        let Some(src) = src else {
+            return false;
+        };
+        let Some(linear) = self
+            .dev
+            .newBufferWithLength_options(linear_len.max(16), MTLResourceOptions::StorageModeShared)
+        else {
+            return false;
+        };
+        for &(t_off, l_off, n) in runs {
+            if n == 0 || t_off.saturating_add(n) > tiled_len || l_off.saturating_add(n) > linear_len {
+                return false;
+            }
+            // SAFETY: run offsets lie inside the wrapped tiled range and the linear buffer.
+            unsafe {
+                e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    &src,
+                    tiled_off + t_off,
+                    &linear,
+                    l_off,
+                    n,
+                );
+            }
+        }
+        let bytes_per_image = if d > 1 { slice_pitch } else { 0 };
+        unsafe {
+            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                &linear,
+                0,
+                row_pitch,
+                bytes_per_image,
+                size([w, h, d]),
+                &t.tex,
+                slice,
+                mip,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLBlitOption::empty(),
+            );
+        }
+        self.blit_keep.borrow_mut().push(src);
+        self.blit_keep.borrow_mut().push(linear);
+        true
+    }
+}
+
 impl ResourceBackend for Metal {
     type Texture = Texture;
     type Sampler = Sampler;
@@ -1898,6 +2017,44 @@ impl ResourceBackend for Metal {
         slice_pitch: usize,
     ) {
         t.write_level(mip, slice, data, row_pitch, slice_pitch);
+    }
+
+    fn upload_texture_runs(
+        &self,
+        t: &Texture,
+        mip: usize,
+        slice: usize,
+        tiled: *const u8,
+        tiled_len: usize,
+        runs: &[(usize, usize, usize)],
+        row_pitch: usize,
+        slice_pitch: usize,
+        linear_len: usize,
+    ) {
+        if self.gpu_detile(t, mip, slice, tiled, tiled_len, runs, row_pitch, slice_pitch, linear_len) {
+            return;
+        }
+        let mut linear = vec![0u8; linear_len];
+        for &(src, dst, n) in runs {
+            if src.saturating_add(n) > tiled_len || dst.saturating_add(n) > linear_len || n == 0 {
+                continue;
+            }
+            // SAFETY: tiled covers each run; linear is freshly allocated.
+            unsafe {
+                std::ptr::copy_nonoverlapping(tiled.add(src), linear.as_mut_ptr().add(dst), n);
+            }
+        }
+        self.upload_texture(t, mip, slice, &linear, row_pitch, slice_pitch);
+    }
+
+    fn flush_texture_uploads(&self) {
+        let Some((cb, e)) = self.blit_cb.borrow_mut().take() else {
+            return;
+        };
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        self.blit_keep.borrow_mut().clear();
     }
 
     fn read_texture(
