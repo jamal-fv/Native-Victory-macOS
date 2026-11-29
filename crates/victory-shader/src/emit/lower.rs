@@ -1189,10 +1189,10 @@ impl<'a> Lower<'a> {
             let fits = x.narrow_waves && (synced || lanes <= 32);
             if host32 {
                 // Paired form (`lower/paired.rs`): one host wave per console wave, two console
-                // lanes a thread. Lockstep (any wave count) and LDS-free console flow; console
-                // flow with LDS keeps halves until EXEC-narrowing + LDS gather is proved under
-                // twin-lane fences (tile_wave switch/gather). Synchronized / communicating stay
-                // on halves.
+                // lanes a thread. Lockstep (any wave count) and LDS-free console flow;
+                // console flow with LDS keeps halves until EXEC-narrowing + LDS gather is proved
+                // under twin-lane fences. Synchronized / communicating stay on halves.
+                // Descriptor-as-data twin-lane gaps fall back to halves in `emit_kept`.
                 let lds_free = s.lds_dwords == 0;
                 paired = x.paired_waves
                     && lanes.is_multiple_of(64)
