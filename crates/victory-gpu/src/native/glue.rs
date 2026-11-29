@@ -237,11 +237,15 @@ struct HeldRun {
     ops: usize,
 }
 
+/// Soft flush size for Create*View mirrors queued without holding TITLE between COM returns.
+const PENDING_MIRROR_FLUSH: usize = 64;
+
 thread_local! {
     static TITLE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LOCK_BATCH_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static HELD_RUN: std::cell::RefCell<Option<HeldRun>> = const { std::cell::RefCell::new(None) };
     static HELD_TITLE: std::cell::Cell<*mut MetalTitle> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    static PENDING_MIRRORS: std::cell::RefCell<Vec<MirrorPlan>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn ensure_title(guard: &mut TitleGuard) -> bool {
@@ -286,6 +290,9 @@ fn ensure_title(guard: &mut TitleGuard) -> bool {
 fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if FAILED.load(Ordering::Relaxed) {
         return None;
+    }
+    if !matches!(kind, Metric::HoldMirror) {
+        flush_pending_mirrors();
     }
     let live = HELD_TITLE.get();
     if !live.is_null() {
@@ -356,7 +363,8 @@ fn run_with_guard<R>(guard: &mut TitleGuard, f: impl FnOnce(&mut MetalTitle) -> 
 
 /// Apply `f` under TITLE. Reuses a held run of the same `kind` when one is open on this thread
 /// (explicit `with_held_run` / nested); otherwise one take for this call — never parks TITLE
-/// across a COM return (that idled the GPU: runs 389–393).
+/// across a COM return (that idled the GPU: runs 389–393). Pending Create*View mirrors flush
+/// first so a later list/submit take sees them without a per-view acquire.
 #[track_caller]
 fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if !lock_batch_on() {
@@ -364,6 +372,9 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
     }
     if FAILED.load(Ordering::Relaxed) {
         return None;
+    }
+    if !matches!(kind, RunKind::Mirror) {
+        flush_pending_mirrors();
     }
     let live = HELD_TITLE.get();
     if !live.is_null() {
@@ -443,6 +454,7 @@ fn with_held_run<R>(kind: RunKind, metric: Metric, f: impl FnOnce() -> R) -> Opt
         }
         *cell.borrow_mut() = Some(HeldRun { guard, kind, ops: 0 });
         let r = f();
+        flush_pending_mirrors();
         *cell.borrow_mut() = None;
         if site {
             let wait = got - asked;
@@ -655,6 +667,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if env_set!("VICTORY_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
+    // Apply queued Create*View mirrors first (reuses a held run if this thread still has one).
+    flush_pending_mirrors();
     // Ops already applied under held runs; release this thread's hold before submit takes TITLE.
     end_held_run();
     // One submission at a time, in the order they came: the lock below is let go while the
@@ -1641,12 +1655,58 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
     }
 }
 
+/// Apply queued Create*View mirrors under one TITLE take. Does not hold TITLE between COM calls
+/// (unlike parking, which blocked boot when Create*View was followed by Sleep).
+fn apply_mirror_batch(t: &mut MetalTitle, batch: Vec<MirrorPlan>) {
+    for plan in batch {
+        mirror_apply(t, plan);
+    }
+}
+
+fn flush_pending_mirrors() {
+    let batch = PENDING_MIRRORS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    if batch.is_empty() {
+        return;
+    }
+    frame_time::count(Metric::MirrorBatches, 1);
+    let live = HELD_TITLE.get();
+    if !live.is_null() {
+        // SAFETY: pointer set only for the duration of run_with_guard on this thread.
+        apply_mirror_batch(unsafe { &mut *live }, batch);
+        return;
+    }
+    // Same-thread held run already owns TITLE — must not lock() again (deadlock).
+    if let Some(mut held) = HELD_RUN.with(|cell| cell.borrow_mut().take()) {
+        held.guard.kind = Metric::HoldMirror;
+        let _ = run_with_guard(&mut held.guard, |t| apply_mirror_batch(t, batch));
+        HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
+        return;
+    }
+    // lock() directly — not with_title_kind — so callers that flush before taking TITLE cannot recurse.
+    let mut guard = lock().kind(Metric::HoldMirror);
+    if !ensure_title(&mut guard) {
+        return;
+    }
+    let _ = run_with_guard(&mut guard, |t| apply_mirror_batch(t, batch));
+}
+
 /// The title created a view (`placement`) or copied an existing descriptor to `handle`.
-/// `VICTORY_LOCK_BATCH` (default on) holds TITLE across consecutive mirrors and applies each immediately.
+/// With `VICTORY_LOCK_BATCH`, Create*View mirrors queue and flush in batches of
+/// [`PENDING_MIRROR_FLUSH`] (or sooner on list/submit TITLE takes) — one acquire per batch.
 pub(crate) fn mirror(handle: u64, placement: bool) {
     let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
     let plan = mirror_plan(handle, placement);
-    with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_apply(t, plan));
+    if !lock_batch_on() {
+        with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_apply(t, plan));
+        return;
+    }
+    let flush = PENDING_MIRRORS.with(|p| {
+        p.borrow_mut().push(plan);
+        p.borrow().len() >= PENDING_MIRROR_FLUSH
+    });
+    if flush {
+        flush_pending_mirrors();
+    }
 }
 
 /// One acquisition for every destination of one CopyDescriptors call. Byte copies themselves
@@ -4161,8 +4221,33 @@ pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
 }
 
 pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
-    // Store the handle only; heap_of runs under TITLE on the next with_list (draw/dispatch/…).
+    // Bound heaps already hold the Rc: resolve the index without TITLE.
+    // Otherwise store the handle only; heap_of runs under TITLE on the next with_list.
     with_plain_list(this, |l| {
+        let try_heap = |heap: &Rc<super::list::NativeHeap<Metal>>, step: u64| {
+            let end = heap.start.saturating_add(heap.count as u64 * step);
+            (heap.start..end).contains(&handle).then(|| ((handle - heap.start) / step) as usize)
+        };
+        if let Some(heap) = l.list.resource_heap().cloned()
+            && let Some(index) = try_heap(&heap, 32)
+        {
+            if compute {
+                l.list.set_compute_root_table(slot as usize, &heap, index);
+            } else {
+                l.list.set_graphics_root_table(slot as usize, &heap, index);
+            }
+            return;
+        }
+        if let Some(heap) = l.list.sampler_heap().cloned()
+            && let Some(index) = try_heap(&heap, 16)
+        {
+            if compute {
+                l.list.set_compute_root_table(slot as usize, &heap, index);
+            } else {
+                l.list.set_graphics_root_table(slot as usize, &heap, index);
+            }
+            return;
+        }
         l.list.set_root_pending_table(compute, slot as usize, handle);
     });
 }
@@ -4808,6 +4893,24 @@ mod lock_batch_tests {
         assert!(unbatched >= 64, "unbatched={unbatched}");
         one_run(batched);
         assert!(batched < unbatched);
+    }
+
+    #[test]
+    fn pending_mirrors_flush_one_title_take_per_batch() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let (_keep, handles) = recorded_handles(PENDING_MIRROR_FLUSH);
+        with_lock_batch(true, || {
+            end_held_run();
+            flush_pending_mirrors();
+            let before = title_lock_takes();
+            for &h in &handles {
+                mirror(h, true);
+            }
+            // Exact flush size triggers one take inside mirror(); no cross-COM TITLE park.
+            one_run(title_lock_takes() - before);
+        });
     }
 
     #[test]
