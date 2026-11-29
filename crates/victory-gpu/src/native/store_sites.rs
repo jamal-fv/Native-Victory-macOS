@@ -186,48 +186,48 @@ pub fn note_store(addr: u64, n: u64) {
     }
 }
 
-/// Told slot runs `(first, end)` exclusive, marks cleared. Empty if not the adopted heap.
-pub(crate) fn take(start: u64) -> Vec<(usize, usize)> {
+/// Told slot runs in `[at, end)`, marks in that span cleared. Slots outside the span stay marked.
+pub(crate) fn take_span(start: u64, at: usize, end: usize) -> Vec<(usize, usize)> {
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let Some(a) = adopted.as_ref().filter(|a| a.start == start) else {
         return Vec::new();
     };
+    let at = at.min(a.count);
+    let end = end.min(a.count);
+    if at >= end {
+        return Vec::new();
+    }
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (c, chunk) in a.chunks.iter().enumerate() {
-        if chunk.load(Relaxed) == 0 || chunk.swap(0, AcqRel) == 0 {
+    let chunk0 = at / CHUNK;
+    let chunk1 = (end - 1) / CHUNK;
+    for c in chunk0..=chunk1 {
+        let chunk = &a.chunks[c];
+        if chunk.load(Relaxed) == 0 {
             continue;
         }
         let first = c * CHUNK;
-        for (i, slot) in a.slots[first..(first + CHUNK).min(a.count)]
-            .iter()
-            .enumerate()
-        {
+        let chunk_end = (first + CHUNK).min(a.count);
+        let lo = first.max(at);
+        let hi = chunk_end.min(end);
+        for index in lo..hi {
+            let slot = &a.slots[index];
             if slot.load(Relaxed) == 0 {
                 continue;
             }
             if slot.swap(0, AcqRel) == 0 {
                 continue;
             }
-            let index = first + i;
             match runs.last_mut() {
-                Some((_, end)) if *end == index => *end = index + 1,
+                Some((_, e)) if *e == index => *e = index + 1,
                 _ => runs.push((index, index + 1)),
             }
         }
+        let left = (first..chunk_end).any(|i| a.slots[i].load(Relaxed) != 0);
+        if !left {
+            let _ = chunk.compare_exchange(1, 0, AcqRel, Relaxed);
+        }
     }
     runs
-}
-
-/// Intersect told runs with a bound table span.
-pub(crate) fn visit_runs(start: u64, at: usize, end: usize) -> Vec<(usize, usize)> {
-    take(start)
-        .into_iter()
-        .filter_map(|(a, b)| {
-            let lo = a.max(at);
-            let hi = b.min(end);
-            (lo < hi).then_some((lo, hi))
-        })
-        .collect()
 }
 
 /// Called once the lift store-hook slot symbol is installed.
@@ -260,13 +260,13 @@ mod tests {
         });
         note_store(start + 32 * 10, 32);
         note_store(start + 32 * 11, 64); // slots 11 and 12
-        let runs = take(start);
-        assert_eq!(runs, vec![(10, 13)]);
-        assert!(take(start).is_empty());
-        assert_eq!(visit_runs(start, 0, 256), Vec::<(usize, usize)>::new());
+        assert_eq!(take_span(start, 0, 256), vec![(10, 13)]);
+        assert!(take_span(start, 0, 256).is_empty());
         note_store(start + 32 * 5, 32);
         note_store(start + 32 * 100, 32);
-        assert_eq!(visit_runs(start, 0, 50), vec![(5, 6)]);
+        assert_eq!(take_span(start, 0, 50), vec![(5, 6)]);
+        // Slot 100 stayed marked.
+        assert_eq!(take_span(start, 50, 256), vec![(100, 101)]);
         MARKS.len.store(0, Release);
         *ADOPTED.write().unwrap() = None;
     }

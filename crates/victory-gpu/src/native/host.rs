@@ -3260,14 +3260,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let pool_gen = self.memory.generation();
         #[cfg(target_os = "macos")]
-        let store_marks: Option<std::collections::HashMap<u64, Vec<(usize, usize)>>> =
-            super::store_sites::use_marks().then(|| {
-                self.heaps
-                    .borrow()
-                    .iter()
-                    .map(|h| (h.start, super::store_sites::take(h.start)))
-                    .collect()
-            });
+        let use_store_marks = super::store_sites::use_marks();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let (mut checked, mut changed) = (0, 0);
@@ -3294,20 +3287,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             #[cfg(target_os = "macos")]
-            let (visit, dirty_only) = if let Some(ref marks) = store_marks {
-                let runs = marks
-                    .get(&h.start)
-                    .map(|r| {
-                        r.iter()
-                            .filter_map(|&(a, b)| {
-                                let lo = a.max(*at);
-                                let hi = b.min(end);
-                                (lo < hi).then_some((lo, hi))
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                // Empty: nothing told — full scan (missed writers or a quiet interval).
+            let (visit, dirty_only) = if use_store_marks {
+                let runs = super::store_sites::take_span(h.start, *at, end);
                 if runs.is_empty() {
                     self.remirror_visit_ranges(table, dependencies, h.start, step)
                 } else {
