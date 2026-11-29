@@ -37,6 +37,8 @@ pub(super) struct Twin {
     pending_spills: Vec<(V, usize, usize, u32)>,
     loaded_inputs: Map<(usize, u8), Val>,
     handles: Map<(usize, Site, u8, bool, u32), V>,
+    entry_handles: Map<((usize, u32), u8, bool, u32), V>,
+    join_handles: Map<(String, bool, u32), V>,
     console_flat: Option<V>,
 }
 
@@ -60,6 +62,8 @@ impl Lower<'_> {
         std::mem::swap(&mut self.pending_spills, &mut t.pending_spills);
         std::mem::swap(&mut self.loaded_inputs, &mut t.loaded_inputs);
         std::mem::swap(&mut self.handles, &mut t.handles);
+        std::mem::swap(&mut self.entry_handles, &mut t.entry_handles);
+        std::mem::swap(&mut self.join_handles, &mut t.join_handles);
         std::mem::swap(&mut self.console_flat, &mut t.console_flat);
         self.upper = !self.upper;
     }
