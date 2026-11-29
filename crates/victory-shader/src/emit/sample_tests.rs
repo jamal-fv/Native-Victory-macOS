@@ -144,6 +144,7 @@ fn lower(stage: HwStage, before: &[u32], image: [u32; 2]) -> Result<Lowered, Sha
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: true,
+        paired_waves: false,
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],

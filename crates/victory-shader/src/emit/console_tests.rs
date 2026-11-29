@@ -90,6 +90,7 @@ fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super:
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: true,
+        paired_waves: options.paired_waves,
         zero_copy_memory: true,
         rect_list: false,
         copy_params: [0; 32],

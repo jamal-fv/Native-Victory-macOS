@@ -498,6 +498,11 @@ pub struct Options {
     /// memory (module notes, "Wave64 on a 32-lane host"). Implies
     /// [`Self::narrow_waves`]. Off for D3D12.
     pub wave32_host: bool,
+    /// Wave64 compute in the paired form: each host thread runs two console lanes (n and n + 32),
+    /// so a console wave is one host simdgroup (host threads = console lanes / 2). Covers lockstep
+    /// and console-flow one-wave groups as well as multi-wave lockstep (#376; after TaynanGT/Vice-Tay
+    /// 5e588e8). Native host default on; `VICTORY_NO_PAIRED_WAVES=1` restores the split-half model.
+    pub paired_waves: bool,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
     /// the page table of "Title memory" to find the host view, but mark nothing, so the
@@ -834,6 +839,7 @@ fn emit_fast(
         bias_as_gradients: options.bias_as_gradients,
         narrow_waves: options.narrow_waves,
         wave32_host: options.wave32_host,
+        paired_waves: options.paired_waves,
         zero_copy_memory: options.zero_copy_memory,
         rect_list: options.rect_list,
         copy_params: options.copy_params,

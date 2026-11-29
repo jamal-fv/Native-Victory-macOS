@@ -137,7 +137,8 @@ fn guessed_pixel_computed_buffer_loads_use_title_memory() {
         0xBF81_0000,
     ];
     let container = |code: &[u32]| graphics::container(HwStage::Ps, &bytes_of(code), &meta).unwrap();
-    let options = Options { wave32_host: true, zero_copy_memory: true, ..Options::default() };
+    let options = Options { wave32_host: true,
+        paired_waves: false, zero_copy_memory: true, ..Options::default() };
     for flags in [0x0001_4FAC, 0x3001_4FAC] {
         let mut code = code;
         code[8] = flags;
@@ -188,7 +189,8 @@ fn guessed_vertex_computed_buffer_loads_use_title_memory() {
         0xBF81_0000,
     ];
     let container = graphics::container(HwStage::Vs, &bytes_of(&code), &meta).unwrap();
-    let options = Options { wave32_host: true, zero_copy_memory: true, ..Options::default() };
+    let options = Options { wave32_host: true,
+        paired_waves: false, zero_copy_memory: true, ..Options::default() };
     let shader = translate_with(&container, options).unwrap();
     assert!(shader.memory);
     assert!(!shader.memory_writes && !shader.heap);
@@ -288,7 +290,8 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         native: &native, p: &p, st: &st, io: &io, res: &res,
         inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
-        wave32_host: false, zero_copy_memory: true, view_marks: false,
+        wave32_host: false,
+        paired_waves: false, zero_copy_memory: true, view_marks: false,
         rect_list: false, copy_params: [0; 32], bvh_no_hit: false,
     }).unwrap();
     super::HostShader {
@@ -419,6 +422,7 @@ fn lower_vs(
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: false,
+        paired_waves: false,
         zero_copy_memory: false,
         view_marks: false,
         rect_list,
@@ -760,6 +764,7 @@ fn refusal1_split_exec_and_guessed_wave64_inference() {
         &container,
         Options {
             wave32_host: true,
+        paired_waves: false,
             ..Options::default()
         },
     )
@@ -1166,7 +1171,8 @@ fn lds_instructions_addressed_by_m0_translate() {
     ] {
         translate_with(&program(ds, true, 32), Options::default()).unwrap();
     }
-    let host32 = Options { wave32_host: true, ..Options::default() };
+    let host32 = Options { wave32_host: true,
+        paired_waves: false, ..Options::default() };
     translate_with(&program(append, false, 32), host32).unwrap();
     let err = translate_with(&program(append, false, 64), host32).err();
     assert!(
@@ -2034,6 +2040,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: false,
+        paired_waves: false,
         zero_copy_memory: false,
         view_marks: false,
         rect_list: false,
@@ -2291,7 +2298,8 @@ fn guessed_pixel_computed_samplers_and_short_images_remain_refused() {
         0x0706_0504, // exp mrt0 v4, v5, v6, v7 done vm
         0xBF81_0000,
     ];
-    let options = Options { wave32_host: true, zero_copy_memory: true, ..Options::default() };
+    let options = Options { wave32_host: true,
+        paired_waves: false, zero_copy_memory: true, ..Options::default() };
     let run = |mid: &[u32]| {
         let code: Vec<u32> = head.iter().chain(mid).chain(&tail).copied().collect();
         let c = graphics::container(HwStage::Ps, &bytes_of(&code), &meta).unwrap();
@@ -2494,6 +2502,7 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: false,
+        paired_waves: false,
         zero_copy_memory: computed,
         view_marks: false,
         rect_list: false,
@@ -2587,6 +2596,7 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: false,
+        paired_waves: false,
         zero_copy_memory: false,
         view_marks: false,
         rect_list: false,
@@ -3173,7 +3183,8 @@ fn emit_cs(words: &[u32], wave64: bool, threads: u32, lds: bool) -> Result<super
     empty.extend(32u32.to_le_bytes());
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty)?;
-    super::emit_with(&c, &native, &p, &st, &io, &res, Options { wave32_host: true, ..Options::default() })
+    super::emit_with(&c, &native, &p, &st, &io, &res, Options { wave32_host: true,
+        paired_waves: false, ..Options::default() })
 }
 
 /// Lanes below 40 read lane 35 and `exec_hi` as data behind an EXEC branch (`lockstep.rs`): the
@@ -3499,6 +3510,7 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: false,
+        paired_waves: false,
         zero_copy_memory: false,
         view_marks: false,
         rect_list: false,
