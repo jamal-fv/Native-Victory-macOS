@@ -479,8 +479,9 @@ fn run_batch(label: &str, forms: &[Form]) -> (Vec<Mismatch>, Vec<String>) {
                     let (hx, ha) = ((xw[k] >> sh) & mask, (aw[k] >> sh) & mask);
                     let sign = 1u64 << (w - 1);
                     if nan(hx) && nan(ha) && (hx & sign) == (ha & sign) {
-                        xw[k] = (xw[k] & !(mask << sh)) | ((hx & sign) << 0 | 0x7fc0_0000u64 >> (32 - w).min(31) & mask) << sh;
-                        aw[k] = (aw[k] & !(mask << sh)) | ((ha & sign) << 0 | 0x7fc0_0000u64 >> (32 - w).min(31) & mask) << sh;
+                        let shift = 32u32.saturating_sub(w).min(31);
+                        xw[k] = (xw[k] & !(mask << sh)) | ((hx & sign) << 0 | 0x7fc0_0000u64 >> shift & mask) << sh;
+                        aw[k] = (aw[k] & !(mask << sh)) | ((ha & sign) << 0 | 0x7fc0_0000u64 >> shift & mask) << sh;
                     }
                 }
             }
