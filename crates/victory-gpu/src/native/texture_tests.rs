@@ -3197,6 +3197,27 @@ fn a_texture_named_by_a_submission_in_flight_is_not_given_up_by_another() {
     drop((a, records));
 }
 
+/// `resources_named` (guest reads) then `keep_named_keys` matches in-lock `keep_named`.
+#[test]
+fn keep_named_offlock_scan_matches_locked_keep_named() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let named = budget_texture(&mut t, &pool, 0, 0, 0x66);
+    t.set_texture_budget(1);
+    let (a, _color, records) = sampling_list(&mut t, &pool, named);
+    assert!(t.names_wanted());
+    let held = t.held_named_lists();
+    let mut lists: Vec<&NativeList<victory_metal::metal::Metal>> = vec![&a];
+    lists.extend(held.iter().map(|l| &**l));
+    let keys = crate::native::host::NativeHost::<victory_metal::metal::Metal>::resources_named(lists.into_iter());
+    let offlock = t.keep_named_keys(keys);
+    t.let_named_go(offlock.clone());
+    let locked = t.keep_named(std::iter::once(&a));
+    assert_eq!(offlock, locked);
+    assert!(locked.contains(&named));
+    t.let_named_go(locked);
+    drop((a, records));
+}
+
 /// The budget counts a copy by its size in title memory, once per title texture: views of one
 /// object, in other formats or of other mips, name the object, and share its one host texture.
 #[test]

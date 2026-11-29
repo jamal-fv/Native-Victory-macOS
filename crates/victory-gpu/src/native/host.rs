@@ -2766,9 +2766,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The resources the records of the tables `lists`' draws and dispatches bind name now: the
     /// entries [`Self::remirror_tables`] mirrors when the lists are encoded, so a texture named
-    /// there must be made before (the texture budget).
+    /// there must be made before (the texture budget). Guest `safe_read` + view-table lookup only
+    /// — safe outside TITLE when the lists are owned snapshots.
     pub(crate) fn resources_named<'a>(
-        &self,
         lists: impl Iterator<Item = &'a NativeList<B>>,
     ) -> std::collections::HashSet<usize>
     where
