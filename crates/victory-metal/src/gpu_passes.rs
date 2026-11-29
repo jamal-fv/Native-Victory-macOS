@@ -367,13 +367,21 @@ pub fn label(kind: PassKind, cmds: u32, gates: u32, mesh_extra: u32) -> String {
     s
 }
 
-/// Pipeline share of a compute pass: hash name, cmds, `numthreads`, direct groups (or none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupsKind {
+    Direct([usize; 3]),
+    Indirect,
+    Mixed,
+}
+
+/// Pipeline share of a compute pass: hash name, cmds, `numthreads`, group shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputePipeShare {
     pub name: String,
     pub cmds: u32,
     pub threads_per_group: [usize; 3],
     pub groups: Option<[usize; 3]>,
+    pub groups_kind: GroupsKind,
 }
 
 /// Compute-pass label: shader hash(es), thread-group size, group counts (hashes/counts only).
@@ -398,14 +406,7 @@ pub fn compute_label(cmds: u32, gates: u32, pipes: &[ComputePipeShare]) -> Strin
             p.threads_per_group[1],
             p.threads_per_group[2]
         );
-        match p.groups {
-            Some(g) => {
-                let _ = write!(&mut s, " groups={}x{}x{}", g[0], g[1], g[2]);
-            }
-            None => {
-                let _ = write!(&mut s, " indirect");
-            }
-        }
+        append_groups(&mut s, p);
         return s;
     }
     let _ = write!(&mut s, " pipes={}", ranked.len());
@@ -418,6 +419,20 @@ pub fn compute_label(cmds: u32, gates: u32, pipes: &[ComputePipeShare]) -> Strin
     s
 }
 
+fn append_groups(s: &mut String, p: &ComputePipeShare) {
+    match p.groups_kind {
+        GroupsKind::Direct(g) => {
+            let _ = write!(s, " groups={}x{}x{}", g[0], g[1], g[2]);
+        }
+        GroupsKind::Indirect => {
+            let _ = write!(s, " indirect");
+        }
+        GroupsKind::Mixed => {
+            let _ = write!(s, " mixed");
+        }
+    }
+}
+
 fn append_pipe(s: &mut String, p: &ComputePipeShare) {
     let _ = write!(
         s,
@@ -428,14 +443,7 @@ fn append_pipe(s: &mut String, p: &ComputePipeShare) {
         p.threads_per_group[1],
         p.threads_per_group[2]
     );
-    match p.groups {
-        Some(g) => {
-            let _ = write!(s, " groups={}x{}x{}", g[0], g[1], g[2]);
-        }
-        None => {
-            let _ = write!(s, " indirect");
-        }
-    }
+    append_groups(s, p);
 }
 
 /// Uncapped list of every pipe in a multi-pipe compute pass (hashes/counts only).
@@ -529,6 +537,7 @@ mod tests {
             cmds: 15,
             threads_per_group: [8, 8, 1],
             groups: Some([64, 64, 1]),
+            groups_kind: GroupsKind::Direct([64, 64, 1]),
         }];
         let line = compute_label(15, 0, &pipes);
         assert_eq!(
@@ -546,29 +555,33 @@ mod tests {
                 cmds: 100,
                 threads_per_group: [64, 1, 1],
                 groups: Some([1, 1, 1]),
+                groups_kind: GroupsKind::Direct([1, 1, 1]),
             },
             ComputePipeShare {
                 name: "compute bbbbbbbbbbbbbbbb".into(),
                 cmds: 900,
                 threads_per_group: [64, 1, 1],
                 groups: None,
+                groups_kind: GroupsKind::Mixed,
             },
             ComputePipeShare {
                 name: "compute cccccccccccccccc".into(),
                 cmds: 50,
                 threads_per_group: [8, 8, 1],
                 groups: Some([4, 4, 1]),
+                groups_kind: GroupsKind::Direct([4, 4, 1]),
             },
             ComputePipeShare {
                 name: "compute dddddddddddddddd".into(),
                 cmds: 10,
                 threads_per_group: [64, 1, 1],
                 groups: Some([2, 1, 1]),
+                groups_kind: GroupsKind::Direct([2, 1, 1]),
             },
         ];
         let line = compute_label(1060, 3, &pipes);
         assert!(line.starts_with("compute cmds=1060 gates=3 pipes=4"), "{line}");
-        assert!(line.contains("bbbbbbbbbbbbbbbb×900 tpg=64x1x1 indirect"), "{line}");
+        assert!(line.contains("bbbbbbbbbbbbbbbb×900 tpg=64x1x1 mixed"), "{line}");
         assert!(line.contains("aaaaaaaaaaaaaaaa×100 tpg=64x1x1 groups=1x1x1"), "{line}");
         assert!(line.contains("cccccccccccccccc×50 tpg=8x8x1 groups=4x4x1"), "{line}");
         assert!(line.contains('…'), "{line}");
