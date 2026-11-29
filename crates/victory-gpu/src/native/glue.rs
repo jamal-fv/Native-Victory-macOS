@@ -704,13 +704,19 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("VICTORY_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
         let mut probes = None;
-        let mut jobs = with_title_kind(Metric::HoldSync, |t| {
+        named = with_title_kind(Metric::HoldSync, |t| {
             resolve_lists(t);
             if t.names_wanted() {
                 let snap = segments(t);
-                named = t.keep_named(snap.iter().map(|(l, _)| l));
+                let kept = t.keep_named(snap.iter().map(|(l, _)| l));
                 segs = Some(snap);
+                kept
+            } else {
+                Default::default()
             }
+        })
+        .unwrap_or_default();
+        let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
