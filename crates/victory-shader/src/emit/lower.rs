@@ -119,6 +119,9 @@ pub(crate) struct Lowered {
     /// those for narrow waves).
     #[cfg(test)]
     pub barriers: usize,
+    /// `dx.op.rawBufferLoad.f32` call sites written.
+    #[cfg(test)]
+    pub raw_buffer_loads: usize,
     /// Whether the DXIL holds the group-shared array host waves exchange in.
     #[cfg(test)]
     pub exchanges: bool,
@@ -2192,6 +2195,8 @@ impl<'a> Lower<'a> {
             wave_size: self.s.wave_size,
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
+            #[cfg(test)]
+            raw_buffer_loads: self.s.m.written_calls("dx.op.rawBufferLoad.f32"),
             #[cfg(test)]
             exchanges: self.s.xchg_used(),
             #[cfg(test)]
@@ -6900,23 +6905,10 @@ impl<'a> Lower<'a> {
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
-            let c = self.cur;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                let x = self.tail_pick(tail, k, x);
+            // Batch to ≤4 channels per rawBufferLoad (format_load already does).
+            let words = self.raw_dwords(h, addr, count);
+            for (k, x) in words.into_iter().enumerate() {
+                let x = self.tail_pick(tail, k as u32, x);
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -7472,22 +7464,36 @@ impl<'a> Lower<'a> {
 
     /// The dword at byte `at` of raw buffer `h`.
     fn raw_dword(&mut self, h: V, at: V) -> V {
+        self.raw_dwords(h, at, 1).remove(0)
+    }
+
+    /// `count` dwords from byte `at` of raw buffer `h`, in as few DXIL
+    /// `rawBufferLoad`s as the four-channel return allows (chunks of 1..4).
+    fn raw_dwords(&mut self, h: V, at: V, count: u32) -> Vec<V> {
         let c = self.cur;
-        let (u, mask, al) = (
-            self.s.m.undef(self.s.t.i32),
-            self.s.m.i8(1),
-            self.s.m.i32(4),
-        );
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, at, u, mask, al],
-        );
-        let x = self.s.m.extract(c, r, 0);
-        self.as_int(x)
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut out = Vec::with_capacity(count as usize);
+        let mut k = 0u32;
+        while k < count {
+            let n = (count - k).min(4);
+            let off = self.s.m.i32(4 * k);
+            let a = self.s.m.bin(c, Bin::Add, at, off);
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for j in 0..n {
+                let x = self.s.m.extract(c, r, j);
+                out.push(self.as_int(x));
+            }
+            k += n;
+        }
+        out
     }
 
     /// Marks the pages a write of `bytes` bytes at byte `x` of the unordered
@@ -14249,21 +14255,8 @@ impl<'a> Lower<'a> {
                     return Err("a buffer result");
                 };
                 let (h, byte) = self.raw_view(site, src, byte, 4 * count, (11, 0), false, guard)?;
-                for k in 0..count {
-                    let four = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, byte, four);
-                    let (mask, al) = (self.s.m.i8(1), self.s.m.i32(4));
-                    let u = self.s.m.undef(self.s.t.i32);
-                    let r = self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, a, u, mask, al],
-                    );
-                    let x = self.s.m.extract(c, r, 0);
-                    let x = self.as_int(x);
+                let words = self.raw_dwords(h, byte, count);
+                for (k, x) in words.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
                 return Ok(());
@@ -18740,5 +18733,115 @@ mod tests {
             "deep SGPR phi chain took {:?}",
             started.elapsed()
         );
+    }
+
+    /// `s_buffer_load_dwordx16` through a table SRV: four `rawBufferLoad`s, not sixteen.
+    #[test]
+    fn scalar_buffer_dwordx16_batches_to_four_wide_loads() {
+        // Table0: SRV; table1: UAV. Load 16 dwords from the SRV and store dword 0.
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBE8C_0301, // s_mov_b32 s12, s1
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF408_0406,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF430_0504,
+            0xFA00_0000, // s_buffer_load_dwordx16 s[20:35], s[8:11], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ];
+        let mut words = words.to_vec();
+        // SOP2 s_xor_b32 folds s21..s35 into s20 so all sixteen loads stay live.
+        for s in 21..=35u32 {
+            words.push(0x8000_0000 | 0x12 << 23 | 20 << 16 | s << 8 | 20);
+        }
+        words.extend([
+            0x7E00_0214, // v_mov_b32 v0, s20
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xE070_1000,
+            0x8004_0001, // buffer_store_dword v0, v1, s[16:19], 0 offen
+            S_ENDPGM,
+        ]);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 1,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 1,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [1, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let l = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: true,
+            zero_copy_memory: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            view_marks: false,
+        })
+        .expect("lower");
+        assert_eq!(l.raw_buffer_loads, 4, "dwordx16 must be four float4 loads");
     }
 }
