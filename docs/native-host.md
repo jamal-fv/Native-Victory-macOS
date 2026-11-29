@@ -3019,6 +3019,11 @@ that lane's value, its lane 0 stores the value and its lane 1 whether any lane w
 group barrier every thread takes the lower half's value if it had a lane on, else the upper half's
 (`mesh_first_lane`, `halves.rs`; the same exchange #302 proposes for compute). Elsewhere the read
 stays per host wave. Cost: two group barriers and 4 bytes of group-shared memory per thread.
+A constant named-lane read whose live reach (or, under console flow, constant EXEC) stays
+inside the source half needs no exchange: halves-local `WaveReadLaneAt` only
+(`wide_read_lane` / `lane_read_stays_in_half` in `halves.rs`; see `reports/wave64-cost.md`).
+One-wave console flow uses half-slot `xchg` banks (2×8) with `batch_exchanges` and the
+numeric-mask ballot cache (`any_mask`), so host TGSM on the fat hangers is 64 B not 256 B.
 Test: `export_tests::a_wave64_mesh_programs_first_lane_read_is_its_console_waves`. Over the
 21,579-shader corpus nothing is newly refused or newly translated, and the output of 6,959 vertex
 (mesh) programs changes. On an M3 Max (Series X, preview `b3c1a1b0`, `VICTORY_GUESS_GRAPHICS=1`),
