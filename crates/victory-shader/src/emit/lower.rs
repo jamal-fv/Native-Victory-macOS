@@ -123,6 +123,12 @@ pub(crate) struct Lowered {
     /// Whether the DXIL holds the group-shared array host waves exchange in.
     #[cfg(test)]
     pub exchanges: bool,
+    /// Lockstep's paired form: two console lanes a host thread (`lower/paired.rs`).
+    #[cfg(test)]
+    pub paired: bool,
+    /// Thread-group size declared for the host (`host_threads`, else console threads).
+    #[cfg(test)]
+    pub threads: Option<[u32; 3]>,
     /// The sample and gather calls, with their constant arguments.
     #[cfg(test)]
     pub texture_calls: Vec<(String, Vec<Option<i64>>)>,
@@ -732,6 +738,12 @@ pub(crate) fn debug_id_colour(code: &[u8]) -> [u8; 3] {
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
 fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
+    reads_mask_as_data_with(st, i, false)
+}
+
+/// As [`reads_mask_as_data`], and optionally `v_cndmask_b32` / carry-out VALU that take a mask
+/// SGPR (per-lane bit selects the fast path builds without `console_lanes`).
+fn reads_mask_as_data_with(st: &Structured, i: &Inst, cndmask: bool) -> bool {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let ops: Vec<&Operand> = match &i.fields {
         // A mask operation (its result a mask) is no data use.
@@ -744,7 +756,8 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
         }
         Fields::Sop { src, .. } => src.iter().collect(),
         Fields::Valu(v)
-            if !matches!(i.name(), "v_cndmask_b32") && !i.name().contains("_co_ci_") =>
+            if cndmask
+                || (!matches!(i.name(), "v_cndmask_b32") && !i.name().contains("_co_ci_")) =>
         {
             v.src.iter().collect()
         }
@@ -1189,18 +1202,27 @@ impl<'a> Lower<'a> {
             let fits = x.narrow_waves && (synced || lanes <= 32);
             if host32 {
                 // Paired form (`lower/paired.rs`): one host wave per console wave, two console
-                // lanes a thread. Lockstep (any wave count) and LDS-free console flow;
-                // console flow with LDS keeps halves. Synchronized / communicating stay on
-                // halves. LDS-free programs with no console_cf/lockstep (froxel-class tpg=64)
-                // stay unpaired for now: broadening to all LDS-free broke split_wave ballots.
-                // Descriptor-as-data twin-lane gaps fall back to halves in `emit_kept`.
+                // lanes a thread. Lockstep; LDS-free console flow; and the froxel class: one
+                // console wave, 1-D group, LDS-free, no console-lane ops, no mask-as-lane-data
+                // (EXEC bounds + ALU only). Broader LDS-free pairing breaks split_wave mask
+                // joins (`v_cndmask` of a mask is not `console_lanes` but twin scalar+mirror
+                // unifies them), 3-D groups ([4,4,4]→flat), and multi-wave atomics. Synchronized
+                // / communicating stay on halves. Descriptor gaps fall back in `emit_kept`.
                 let lds_free = s.lds_dwords == 0;
+                let mask_lane_data = insts().any(|i| reads_mask_as_data_with(x.st, i, true));
+                let froxel = lds_free
+                    && one_wave
+                    && cs.threads[1] == 1
+                    && cs.threads[2] == 1
+                    && !console_lanes
+                    && !mask_lane_data;
                 paired = x.paired_waves
                     && lanes.is_multiple_of(64)
                     && !synchronized
                     && (x.st.paired
                         || x.st.lockstep
-                        || (console_cf && lds_free));
+                        || (console_cf && lds_free)
+                        || froxel);
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
                 }
@@ -2231,6 +2253,10 @@ impl<'a> Lower<'a> {
             barriers: self.s.m.written_calls("dx.op.barrier"),
             #[cfg(test)]
             exchanges: self.s.xchg_used(),
+            #[cfg(test)]
+            paired: self.paired,
+            #[cfg(test)]
+            threads: self.s.host_threads.or(self.s.threads),
             #[cfg(test)]
             texture_calls: [
                 self.s.m.written_call_args("dx.op.sample"),

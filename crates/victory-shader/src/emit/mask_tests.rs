@@ -67,6 +67,7 @@ fn lowered(body: &[u32], lanes: u32, wave32_host: bool) -> Result<Lowered, crate
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host,
+        paired_waves: false,
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],

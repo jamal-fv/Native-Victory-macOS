@@ -378,6 +378,7 @@ fn lower_ps(
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host,
+        paired_waves: false,
         zero_copy_memory: false,
         view_marks: false,
         rect_list: false,
