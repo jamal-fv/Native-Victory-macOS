@@ -23,7 +23,13 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let Some(dir) = args.next().filter(|a| !a.starts_with('-')) else { usage() };
     let (mut jobs, mut list, mut show, mut limit) = (4usize, None, false, 120u64);
-    let mut options = Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
+    let mut options = Options {
+        wave32_host: true,
+        zero_copy_memory: true,
+        // Match native host: paired on unless VICTORY_NO_PAIRED_WAVES=1.
+        paired_waves: !std::env::var_os("VICTORY_NO_PAIRED_WAVES").is_some_and(|v| v == "1"),
+        ..Default::default()
+    };
     while let Some(a) = args.next() {
         let mut number = || args.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| usage());
         match a.as_str() {

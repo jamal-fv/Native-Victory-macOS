@@ -498,6 +498,13 @@ pub struct Options {
     /// memory (module notes, "Wave64 on a 32-lane host"). Implies
     /// [`Self::narrow_waves`]. Off for D3D12.
     pub wave32_host: bool,
+    /// Wave64 compute in the paired form: each host thread runs two console lanes (n and n + 32),
+    /// so a console wave is one host simdgroup (host threads = console lanes / 2). Covers lockstep,
+    /// LDS-free console flow, and the froxel class (one-wave 1-D LDS-free EXEC+ALU; #376; after
+    /// TaynanGT/Vice-Tay 5e588e8). Native host default on; `VICTORY_NO_PAIRED_WAVES=1` restores
+    /// the split-half model. A twin-lane descriptor-as-data refusal retries once with this off
+    /// (`emit_kept`).
+    pub paired_waves: bool,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
     /// the page table of "Title memory" to find the host view, but mark nothing, so the
@@ -720,6 +727,32 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
+    match emit_with_lockstep(c, native, p, st, io, res, options, keep, fit) {
+        // Twin-lane descriptor tracking still gaps on some first-binds shapes: halves keep them.
+        Err(e) if options.paired_waves && paired_descriptor_gap(&e) => {
+            let mut opt = options;
+            opt.paired_waves = false;
+            emit_with_lockstep(c, native, p, st, io, res, opt, keep, fit)
+        }
+        r => r,
+    }
+}
+
+/// Paired twin-lane lowering refused a descriptor dword as data; halves can still serve it.
+fn paired_descriptor_gap(e: &ShaderError) -> bool {
+    match e {
+        ShaderError::Unsupported { what, .. } => {
+            what.contains("descriptor") && what.contains("read as data")
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_with_lockstep(
+    c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
+    io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
+) -> Result<HostShader, ShaderError> {
     match emit_fast(c, native, p, st, io, res, options, keep, fit) {
         Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
             lockstep::retry(c, native, p, io, res, options)
@@ -834,6 +867,7 @@ fn emit_fast(
         bias_as_gradients: options.bias_as_gradients,
         narrow_waves: options.narrow_waves,
         wave32_host: options.wave32_host,
+        paired_waves: options.paired_waves,
         zero_copy_memory: options.zero_copy_memory,
         rect_list: options.rect_list,
         copy_params: options.copy_params,

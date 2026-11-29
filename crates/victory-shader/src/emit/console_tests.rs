@@ -90,6 +90,7 @@ fn lower_native_options(native: &NativeProgram, p: &ir::Program, options: super:
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: true,
+        paired_waves: options.paired_waves,
         zero_copy_memory: true,
         rect_list: false,
         copy_params: [0; 32],
@@ -317,6 +318,45 @@ fn a_whole_wave_section_outside_the_sum_simulator_uses_console_flow() {
     assert_eq!(l.wave_size, Some(32));
 }
 
+/// Froxel-class: LDS-free EXEC bounds, no readlane/ballot/permute — pairs without console_cf.
+#[test]
+fn lds_free_exec_bounds_without_cross_lane_ops_pair() {
+    // s[10:11] for saveexec: lower_body's prologue holds the descriptor in s[0:3].
+    let body = [
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        0xBF88_0001, // s_cbranch_execz +1
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
+    ];
+    let on = super::Options { paired_waves: true, ..Default::default() };
+    let l = lower_body_options(&body, 64, 0, on).unwrap();
+    assert!(!l.console_flow, "froxel shape stays on the fast path");
+    assert!(l.paired && !l.exchanges);
+    assert_eq!(l.wave_size, Some(32));
+    assert_eq!(l.threads, Some([32, 1, 1]));
+    let off = super::Options { paired_waves: false, ..Default::default() };
+    let h = lower_body_options(&body, 64, 0, off).unwrap();
+    assert!(!h.paired && h.threads == Some([64, 1, 1]));
+}
+
+/// Ballot-as-number without console_cf keeps halves under paired_waves (not froxel clause).
+#[test]
+fn lds_free_ballot_without_console_cf_stays_on_halves_when_paired() {
+    let body = [
+        0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+        0xBE8C_106A, // s_bcnt1_i32_b64 s12, vcc
+        0x7E04_020C, // v_mov_b32 v2, s12
+    ];
+    let on = super::Options { paired_waves: true, ..Default::default() };
+    let l = lower_body_options(&body, 64, 0, on).unwrap();
+    assert!(!l.console_flow, "bcnt alone is not preferred console flow");
+    assert!(!l.paired, "console_lanes from mask-as-data blocks the froxel pair clause");
+    assert!(l.exchanges);
+    assert_eq!(l.wave_size, Some(32));
+    assert_eq!(l.threads, Some([64, 1, 1]));
+}
+
 /// Not Dot4AddI8Packed: MSC expands that to ~40 non-CSE'd AIR ops per call.
 #[test]
 fn v_dot4c_emits_byte_products_not_dot4_add() {
@@ -374,4 +414,33 @@ fn v_dot4c_folds_literal_pack_bytes() {
         l.dxil.windows(4).any(|w| w == neg1),
         "sext(0xFF) as i32 -1 must appear as a folded constant"
     );
+fn psv0_threads(dxil: &[u8]) -> [u32; 3] {
+    let c = crate::Container::parse(dxil).unwrap();
+    let part = c.part(crate::FourCC::PSV0).unwrap();
+    let d = &part.data[40..52];
+    let n = |k: usize| u32::from_le_bytes(d[k * 4..k * 4 + 4].try_into().unwrap());
+    [n(0), n(1), n(2)]
+}
+
+/// Local first-binds dump: froxel LDS-free hashes pair to tpg=32; LDS sibling does not via that clause.
+fn froxel_corpus_containers_pair_host_threads() {
+    let dir = std::path::Path::new("/Users/jamalahmed/Desktop/Projects/gta6-as-compat/dumps/first-binds-corpus");
+    if !dir.is_dir() {
+        return;
+    }
+    let on = super::Options {
+        paired_waves: true,
+        wave32_host: true,
+        zero_copy_memory: true,
+        ..Default::default()
+    for name in ["compute_983e955837be6c7b.bin", "compute_9708d4b79d6c030e.bin"] {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let hs = super::translate_with(&bytes, on).unwrap();
+        let threads = psv0_threads(&hs.dxil);
+        assert_eq!(threads, [32, 1, 1], "{name}");
+    }
+    let bytes = std::fs::read(dir.join("compute_c6f6953bcc9ee1e0.bin")).unwrap();
+    let hs = super::translate_with(&bytes, on).unwrap();
+    // LDS → not the froxel clause (console threads stay [4,64,1], not flattened halves).
+    assert_eq!(psv0_threads(&hs.dxil), [4, 64, 1]);
 }

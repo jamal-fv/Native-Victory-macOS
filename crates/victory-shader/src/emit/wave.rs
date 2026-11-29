@@ -1360,6 +1360,7 @@ mod tests {
                 bias_as_gradients: false,
                 narrow_waves: false,
                 wave32_host: true,
+        paired_waves: false,
                 zero_copy_memory: false,
                 rect_list: false,
                 copy_params: [0; 32],

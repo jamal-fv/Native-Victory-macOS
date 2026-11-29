@@ -47,6 +47,9 @@ pub fn options() -> Options {
         no_if_convert: std::env::var_os("VICTORY_NO_IF_CONVERT").is_some_and(|v| v == "1"),
         no_sync_loops: std::env::var_os("VICTORY_NO_SYNC_LOOPS").is_some_and(|v| v == "1"),
         no_comm_waves: std::env::var_os("VICTORY_NO_COMM_WAVES").is_some_and(|v| v == "1"),
+        // Paired form (2 console lanes / host thread): default on. VICTORY_NO_PAIRED_WAVES=1
+        // restores the split-half model. Part of the options, so of the shader cache key.
+        paired_waves: !std::env::var_os("VICTORY_NO_PAIRED_WAVES").is_some_and(|v| v == "1"),
         ..Options::default()
     }
 }

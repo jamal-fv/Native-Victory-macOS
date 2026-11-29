@@ -34,6 +34,7 @@ fn vertex_id_rectangles_complete_position_and_interpolants() {
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: false,
+        paired_waves: false,
         zero_copy_memory: false,
         rect_list: true,
         copy_params: [0; 32],
@@ -134,7 +135,8 @@ fn stage_in_rectangles_declare_three_corners_and_complete_their_outputs() {
 #[test]
 fn described_graphics_programs_read_title_memory_through_the_page_table() {
     let (vertex, pixel) = crate::native::synthetic::memory_pair();
-    let options = super::Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
+    let options = super::Options { wave32_host: true,
+        paired_waves: false, zero_copy_memory: true, ..Default::default() };
     for (container, stage) in [(&vertex, crate::HwStage::Vs), (&pixel, crate::HwStage::Ps)] {
         assert!(!super::graphics::is_guessed(&Container::parse(container).unwrap()));
         let shader = super::translate_with(container, options).unwrap();
