@@ -4081,23 +4081,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             || (self.covered_clear && !self.covered.is_empty())
     }
 
-    pub(super) fn keep_named<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>) -> HashSet<usize>
-    where
-        B: 'a,
-    {
-        if !self.names_wanted() {
-            return HashSet::new();
-        }
-        // shortcut: a record changed after this read (before held work is encoded) still gets the
-        // cleared entry and `take_wanted`; reading again at encoding needs the title's state there.
-        let since = std::time::Instant::now();
-        let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
-        let mut all: Vec<&NativeList<B>> = lists.collect();
-        all.extend(held.iter().map(|l| &**l));
-        let named = self.host.resources_named(all.into_iter());
-        if lock_traced() {
-            SYNC_PHASES[0].fetch_add(since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
+    /// Held-queue list snapshots for an offlock [`NativeHost::resources_named`] scan.
+    pub(super) fn held_named_lists(&self) -> Vec<Rc<NativeList<B>>> {
+        self.held.segments().cloned().collect()
+    }
+
+    /// Realize + budget stamp for keys from [`NativeHost::resources_named`] (TITLE).
+    pub(super) fn keep_named_keys(&mut self, named: HashSet<usize>) -> HashSet<usize> {
         for &key in &named {
             if self.host.is_evicted(key) {
                 self.realize(key);
@@ -4117,6 +4107,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
         }
         named
+    }
+
+    pub(super) fn keep_named<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>) -> HashSet<usize>
+    where
+        B: 'a,
+    {
+        if !self.names_wanted() {
+            return HashSet::new();
+        }
+        // shortcut: a record changed after this read (before held work is encoded) still gets the
+        // cleared entry and `take_wanted`; reading again at encoding needs the title's state there.
+        let since = std::time::Instant::now();
+        let held = self.held_named_lists();
+        let mut all: Vec<&NativeList<B>> = lists.collect();
+        all.extend(held.iter().map(|l| &**l));
+        let named = NativeHost::<B>::resources_named(all.into_iter());
+        if lock_traced() {
+            SYNC_PHASES[0].fetch_add(since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.keep_named_keys(named)
     }
 
     /// The submission that [`Self::keep_named`] returned `named` for is with its queue: what only

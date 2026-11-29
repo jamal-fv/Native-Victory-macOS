@@ -708,18 +708,34 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("VICTORY_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
         let mut probes = None;
-        named = with_title_kind(Metric::HoldSync, |t| {
+        // names_wanted: snapshot under TITLE, resources_named (safe_read) outside, stamp under TITLE.
+        let mut held_for_named = None;
+        let want_named = with_title_kind(Metric::HoldSync, |t| {
             resolve_lists(t);
             if t.names_wanted() {
                 let snap = segments(t);
-                let kept = t.keep_named(snap.iter().map(|(l, _)| l));
+                held_for_named = Some(t.held_named_lists());
                 segs = Some(snap);
-                kept
+                true
             } else {
-                Default::default()
+                false
             }
         })
-        .unwrap_or_default();
+        .unwrap_or(false);
+        if want_named {
+            let held = held_for_named.take().unwrap_or_default();
+            let since = std::time::Instant::now();
+            let keys = {
+                let submit_lists = segs.as_ref().map(|s| s.iter().map(|(l, _)| l).collect::<Vec<_>>()).unwrap_or_default();
+                let mut all: Vec<&super::list::NativeList<Metal>> = submit_lists;
+                all.extend(held.iter().map(|l| &**l));
+                super::host::NativeHost::<Metal>::resources_named(all.into_iter())
+            };
+            if lock_traced() {
+                SYNC_PHASES[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            named = with_title_kind(Metric::HoldSync, |t| t.keep_named_keys(keys)).unwrap_or_default();
+        }
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
