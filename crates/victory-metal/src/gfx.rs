@@ -454,6 +454,41 @@ impl Texture {
         self.tex.pixelFormat()
     }
 
+    /// CPU write of one mip/slice (TITLE may be released; caller blocks pump for the window).
+    pub fn write_level(
+        &self,
+        mip: usize,
+        slice: usize,
+        data: &[u8],
+        row_pitch: usize,
+        slice_pitch: usize,
+    ) {
+        let (w, h, d) = (
+            (self.tex.width() >> mip).max(1),
+            (self.tex.height() >> mip).max(1),
+            (self.tex.depth() >> mip).max(1),
+        );
+        if !transfer_fits("write_level", self, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
+            return;
+        }
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: size([w, h, d]),
+        };
+        // SAFETY: `data` covers the region at the given pitches (callers size it by `Format::row_bytes`).
+        unsafe {
+            self.tex
+                .replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region,
+                    mip,
+                    slice,
+                    NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
+                    row_pitch,
+                    slice_pitch,
+                )
+        };
+    }
+
     /// The texture as the bytes it holds when it is sRGB (a view in the plain format), else itself.
     pub(crate) fn view_without_srgb(&self, _m: &Metal) -> Retained<ProtocolObject<dyn MTLTexture>> {
         let plain = match self.tex.pixelFormat() {
@@ -1862,30 +1897,7 @@ impl ResourceBackend for Metal {
         row_pitch: usize,
         slice_pitch: usize,
     ) {
-        let (w, h, d) = (
-            (t.tex.width() >> mip).max(1),
-            (t.tex.height() >> mip).max(1),
-            (t.tex.depth() >> mip).max(1),
-        );
-        if !transfer_fits("upload_texture", t, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
-            return;
-        }
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: size([w, h, d]),
-        };
-        // SAFETY: `data` covers the region at the given pitches (callers size it by `Format::row_bytes`).
-        unsafe {
-            t.tex
-                .replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                    region,
-                    mip,
-                    slice,
-                    NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
-                    row_pitch,
-                    slice_pitch,
-                )
-        };
+        t.write_level(mip, slice, data, row_pitch, slice_pitch);
     }
 
     fn read_texture(

@@ -553,6 +553,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
         #[cfg(target_os = "macos")]
+        if super::BLOCK_TITLE_PUMP.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         if self.held.is_empty() {
             return;
