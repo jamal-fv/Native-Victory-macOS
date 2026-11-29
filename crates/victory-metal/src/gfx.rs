@@ -1989,6 +1989,7 @@ impl GraphicsBackend for Metal {
 
     fn begin_commit_burst(&self) {
         self.defer_commits.set(true);
+        self.burst_lead_committed.set(false);
     }
 
     fn flush_commit_burst(&self) -> bool {
@@ -2000,12 +2001,16 @@ impl GraphicsBackend for Metal {
         for (cb, stamp) in pending {
             self.commit_retained(cb, stamp);
         }
+        // After a mid-pump stall flush the next encode is a new lead so the GPU
+        // stays fed while further pieces encode.
+        self.burst_lead_committed.set(false);
         true
     }
 
     fn end_commit_burst(&self) {
         let _ = self.flush_commit_burst();
         self.defer_commits.set(false);
+        self.burst_lead_committed.set(false);
     }
 
     fn create_render_pipeline(&self, d: &RenderPipelineDesc<'_>) -> Result<RenderPipeline, String> {
@@ -2540,13 +2545,20 @@ impl Metal {
         owed
     }
 
-    /// Queue or immediately commit an encoded command buffer (prep-ahead defers until burst flush).
+    /// Commit the lead CB immediately so the GPU starts while later pieces encode; defer the
+    /// rest for a gapless burst flush (`VICTORY_PREP_AHEAD`). Defer-all (no lead) left the GPU
+    /// idle for the whole encode window and raised idle_frac (run 1031).
     fn finish_commit(
         &self,
         cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
         stamp: Option<std::sync::Arc<std::sync::OnceLock<std::time::Instant>>>,
     ) {
         if self.defer_commits.get() {
+            if !self.burst_lead_committed.get() {
+                self.burst_lead_committed.set(true);
+                self.commit_retained(cb, stamp);
+                return;
+            }
             self.pending_commits.borrow_mut().push((cb, stamp));
             return;
         }
@@ -5625,9 +5637,9 @@ mod owed_tests {
     use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
 
-    /// Prep-ahead: encodes under `begin_commit_burst` do not commit until `end_commit_burst`.
+    /// Prep-ahead: lead CB commits immediately; later encodes defer until `end_commit_burst`.
     #[test]
-    fn commit_burst_defers_until_flush() {
+    fn commit_burst_feeds_lead_then_defers_tail() {
         let m = Metal::new().unwrap();
         let region = Region::new(page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
@@ -5650,6 +5662,12 @@ mod owed_tests {
             },
         )
         .unwrap();
+        assert_eq!(
+            m.command_buffers() - before,
+            1,
+            "lead CB must commit so the GPU starts while the tail encodes"
+        );
+        assert!(m.pending_commits.borrow().is_empty());
         m.submit_passes(
             &q,
             &PassSubmission {
@@ -5659,12 +5677,8 @@ mod owed_tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            m.command_buffers(),
-            before,
-            "deferred encodes must not commit yet"
-        );
-        assert_eq!(m.pending_commits.borrow().len(), 2);
+        assert_eq!(m.command_buffers() - before, 1, "tail stays deferred");
+        assert_eq!(m.pending_commits.borrow().len(), 1);
         m.end_commit_burst();
         assert_eq!(m.command_buffers() - before, 2);
         assert!(m.pending_commits.borrow().is_empty());

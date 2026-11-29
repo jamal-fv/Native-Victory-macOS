@@ -662,8 +662,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // CB can queue while the producer's GPU still runs. Segment-per-execute
         // flush is separate (`VICTORY_FEED_FLUSH_SEGMENTS`) — default off so
         // pieces stay fat enough for the GPU to hold its clock.
-        // Prep-ahead (`VICTORY_PREP_AHEAD`): encode all ready pieces with commits
-        // deferred, then burst-commit so the Metal queue never gaps between CBs.
+        // Prep-ahead (`VICTORY_PREP_AHEAD`): commit the first ready piece so the GPU
+        // starts, defer the rest, then burst-flush so the queue does not gap.
         if !super::feed_ahead::feed_ahead() {
             self.promote_waits();
             return self.pump_held(None, false);

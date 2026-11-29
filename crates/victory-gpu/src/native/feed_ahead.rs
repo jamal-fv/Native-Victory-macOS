@@ -28,8 +28,8 @@ pub fn flush_each_segment() -> bool {
     want && feed_ahead() && super::frame_depth::frame_depth() >= 2
 }
 
-/// Prep every ready piece, then burst-commit their command buffers (`VICTORY_PREP_AHEAD`).
-/// Default on with feed-ahead: closes host gaps between piece commits so the GPU holds boost
+/// Lead-commit + burst-tail (`VICTORY_PREP_AHEAD`). Default on with feed-ahead: first ready
+/// piece commits immediately so the GPU starts; later encodes flush back-to-back
 /// (`reports/prep-ahead.md`). `=0` restores encode-then-commit per piece.
 pub fn prep_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
