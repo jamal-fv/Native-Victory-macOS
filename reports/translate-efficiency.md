@@ -92,4 +92,4 @@ Plain statement: after removing false stalls and the wide-load dead end, the res
 
 - **CONFIRMED:** hanger profile (vgpr=64, console_flow, barriers 18–22, TGSM 256→64, maxThreads=64); wide-load Metal regression; PSO TGSM=64 after this fix on `2a9c`.
 - **ASSUMED:** 983e/603fc remain dispatch-floor dominated; ICB still the bulk lever; TGSM cut may help concurrent groups without moving maxThreads.
-- **BLOCKED:** relative `--gpu` A/B and absolute game ladder — `pgrep -x victory` held by wt-overlap run (pid active). Exact: do not dual-run GPU.
+- **BLOCKED:** relative `--gpu` A/B and absolute game ladder — `pgrep -x victory` held by wt-overlap (`target-overlap/release/victory`, etime ~4h). Exact: quarantine forbids dual-run. Replay lives on `perf/frame-trace-replay` (wt-trace2); cherry-pick of `e598d1ff` conflicted in `halves.rs` / missing `wave_cost_tests.rs` — needs a clean merge before replay A/B.
