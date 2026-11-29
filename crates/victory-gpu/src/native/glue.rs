@@ -29,6 +29,8 @@ unsafe impl Send for Shared {}
 
 static TITLE: Mutex<Option<Shared>> = Mutex::new(None);
 static TIMER_PENDING: AtomicBool = AtomicBool::new(true);
+/// Set by refresh when depth ≥ 2 advanced a piece and more held work remains (skip timer sleep).
+static TIMER_MORE_PIECES: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static POOLS: OnceLock<Arc<PoolTable>> = OnceLock::new();
 
@@ -537,7 +539,10 @@ fn start_timer() {
             let idle_check = std::env::var("VICTORY_TIMER_IDLE").as_deref() != Ok("0");
             let mut sleep_ms = 1u64;
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                // Depth ≥ 2 drains with TITLE released between pieces: skip sleep while work advances.
+                if sleep_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                }
                 if idle_check && !TIMER_PENDING.load(Ordering::Acquire) {
                     frame_time::count(Metric::TimerSkipped, 1);
                     sleep_ms = 1;
@@ -558,6 +563,7 @@ fn start_timer() {
                     progressed = refresh(&mut t.0);
                     TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
                 }
+                let more_pieces = TIMER_MORE_PIECES.swap(false, Ordering::AcqRel);
                 drop(guard);
                 let wait = got - asked;
                 let hold = got.elapsed();
@@ -568,10 +574,11 @@ fn start_timer() {
                     note_lock(("timer refresh", 0), wait, hold);
                 }
                 if progressed {
-                    sleep_ms = 1;
+                    // Yield TITLE between pieces without a 1 ms gap when another piece is ready.
+                    sleep_ms = if more_pieces { 0 } else { 1 };
                 } else {
                     frame_time::count(Metric::TimerIdle, 1);
-                    sleep_ms = timer_backoff_ms(sleep_ms);
+                    sleep_ms = timer_backoff_ms(sleep_ms.max(1));
                 }
             }
         });
@@ -590,9 +597,14 @@ fn refresh(t: &mut MetalTitle) -> bool {
             fences_moved |= crate::fence::sync_host_changed(fence as This, value);
         }
     }
+    // Depth ≥ 2: one piece per refresh so TITLE is free between timer ticks for recording.
     let pumped = if t.holds() {
         let _pump = Timer::new(Metric::TimerPump);
-        t.pump()
+        if super::frame_depth::frame_depth() >= 2 {
+            t.pump_budget(Some(1))
+        } else {
+            t.pump()
+        }
     } else {
         false
     };
@@ -628,6 +640,11 @@ fn refresh(t: &mut MetalTitle) -> bool {
             }
         }
     }
+    // Stash whether another piece is ready so the timer can skip sleep (not fence-only wakes).
+    TIMER_MORE_PIECES.store(
+        pumped && super::frame_depth::frame_depth() >= 2 && t.holds(),
+        Ordering::Release,
+    );
     // Fence-only wakes must not keep the 1 ms poll; hold_timer is host.execute under TITLE.
     pumped || (fences_moved && t.holds())
 }
@@ -776,12 +793,20 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let mut arm_sites = false;
     let mut arm_clear = false;
     let segs_ready = segs.is_some();
+    // Depth ≥ 2: push under TITLE, then pump one piece per acquire so recording resumes
+    // while the GPU runs the piece just committed (console: wall ≈ max(host, gpu)).
+    let yield_pieces = unlocked && super::frame_depth::frame_depth() >= 2;
+    let mut named = Some(named);
+    let mut abandoned = false;
     with_title_kind(Metric::HoldSubmit, |t| {
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
         if t.ensure_queue(queue as usize).is_err() {
-            t.let_named_go(named);
+            if let Some(n) = named.take() {
+                t.let_named_go(n);
+            }
+            abandoned = true;
             return;
         }
         // keep_named path already resolved; only resolve when we still need a fresh snapshot.
@@ -789,22 +814,45 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             resolve_lists(t);
         }
         let segments = segs.take().unwrap_or_else(|| segments(t));
-        if unlocked {
+        if yield_pieces {
+            t.hold_segments(queue as usize, segments);
+        } else if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
             t.submit(queue as usize, segments);
         }
-        t.let_named_go(named);
-        if super::change_proportional::descriptor_signal() {
-            arm_heaps = Some(t.host.heap_ranges());
-            arm_textures = Some(t.texture_watch_ranges());
-        } else if super::descriptor_trace::sites() {
-            arm_heaps = Some(t.host.heap_ranges());
-            arm_sites = true;
-        } else if victory_platform::watch::active() {
-            arm_clear = true;
+        if !yield_pieces {
+            if let Some(n) = named.take() {
+                t.let_named_go(n);
+            }
+            if super::change_proportional::descriptor_signal() {
+                arm_heaps = Some(t.host.heap_ranges());
+                arm_textures = Some(t.texture_watch_ranges());
+            } else if super::descriptor_trace::sites() {
+                arm_heaps = Some(t.host.heap_ranges());
+                arm_sites = true;
+            } else if victory_platform::watch::active() {
+                arm_clear = true;
+            }
         }
     });
+    if yield_pieces && !abandoned {
+        while with_title_kind(Metric::HoldSubmit, |t| t.pump_budget(Some(1))).unwrap_or(false) {}
+        with_title_kind(Metric::HoldSubmit, |t| {
+            if let Some(n) = named.take() {
+                t.let_named_go(n);
+            }
+            if super::change_proportional::descriptor_signal() {
+                arm_heaps = Some(t.host.heap_ranges());
+                arm_textures = Some(t.texture_watch_ranges());
+            } else if super::descriptor_trace::sites() {
+                arm_heaps = Some(t.host.heap_ranges());
+                arm_sites = true;
+            } else if victory_platform::watch::active() {
+                arm_clear = true;
+            }
+        });
+    }
     if let (Some(heaps), Some(textures)) = (arm_heaps.as_ref(), arm_textures.as_ref()) {
         super::change_proportional::arm(heaps, textures);
     } else if arm_sites {
