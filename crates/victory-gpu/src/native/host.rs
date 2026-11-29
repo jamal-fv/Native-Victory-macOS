@@ -4700,6 +4700,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             Cmd::Fill { .. } => super::frame_trace::record_blit("fill"),
             Cmd::Clear { .. } => super::frame_trace::record_clear(),
+            Cmd::Upscale { .. } => super::frame_trace::note_pass_kind("upscale"),
         }
     }
 
@@ -5368,7 +5369,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         draws: vec![],
                     }),
                     _ => unreachable!(),
-                },
+                    }
+                }
                 Group::Upscale(k) => match cmds[*k] {
                     Cmd::Upscale {
                         scaler,
