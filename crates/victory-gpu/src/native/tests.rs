@@ -1748,6 +1748,40 @@ fn a_dropped_command_between_two_dispatches_keeps_them_in_two_passes() {
     assert!(out.iter().enumerate().all(|(i, v)| *v == (i as u32 * 5 + 7) * 2), "{:?}", &out[..4]);
 }
 
+/// A second identical direct list reuses the previous execute's prep set when the pool table
+/// is clean (`VICTORY_ENCODE_REPLAY`, default on).
+#[test]
+fn identical_list_replays_encode_prep_across_executes() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 2);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[4, 6]);
+    l.set_compute_root_view(1, pool.va(0));
+    l.set_compute_root_view(2, pool.va(16384));
+    for _ in 0..4 {
+        l.dispatch((N / 64) as u32, 1, 1).unwrap();
+    }
+    run(&h, &[&l]);
+    let before = h.encode_replayed();
+    pool.write(16384, &[0u32; N]);
+    run(&h, &[&l]);
+    assert!(
+        h.encode_replayed() > before,
+        "second identical list replays prep: before={before} after={}",
+        h.encode_replayed()
+    );
+    let out: Vec<u32> = pool.read(16384, N);
+    assert!(
+        out.iter().enumerate().all(|(i, v)| *v == i as u32 * 4 + 6),
+        "encode-replay prep must match a fresh prep: {:?}",
+        &out[..4]
+    );
+}
+
 /// Consecutive identical dispatches reuse the first's preparation (`VICTORY_PREP_REUSE`, default
 /// on): same GPU result as preparing each, and `prep_reused` counts the replays.
 #[test]

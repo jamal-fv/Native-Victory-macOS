@@ -105,6 +105,20 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `VICTORY_FOLLOW_POOL_VIEWS=0`.
     follow_pool_views: bool,
+    /// Walk only views overlapping pool-table dirty ranges (`VICTORY_FOLLOW_CHANGED=0`: every view).
+    follow_changed: bool,
+    /// Views whose ranges overlapped dirty (or every view when the dirty log flooded).
+    follow_checked: Cell<u64>,
+    /// Followed views skipped because their range did not overlap a dirty mapping.
+    follow_skipped: Cell<u64>,
+    /// Cross-execute prep replay when the command stream matches and pool dirty is empty
+    /// (`VICTORY_ENCODE_REPLAY=0` off).
+    encode_replay: bool,
+    /// Executes that reused the previous prep set under encode-replay.
+    encode_replayed: Cell<u64>,
+    last_encode_finger: Cell<u64>,
+    last_encode_preps: RefCell<Vec<Prep<B>>>,
+    last_encode_heap_ranges: RefCell<Vec<HeapRange>>,
     dense_entries: bool,
     /// Read descriptor records with plain loads where the heap's memory is known readable
     /// (`VICTORY_RECORD_LOADS=0`, or `VICTORY_DENSE_ENTRIES=0`: always through the kernel).
@@ -627,6 +641,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_mirrored: Cell::new(0),
             fast_buffers: std::env::var("VICTORY_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("VICTORY_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
+            follow_changed: std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() != Ok("0"),
+            follow_checked: Cell::new(0),
+            follow_skipped: Cell::new(0),
+            encode_replay: std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0"),
+            encode_replayed: Cell::new(0),
+            last_encode_finger: Cell::new(0),
+            last_encode_preps: RefCell::new(Vec::new()),
+            last_encode_heap_ranges: RefCell::new(Vec::new()),
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
             prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
             prep_reused: Cell::new(0),
@@ -914,6 +936,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.prep_reused.get()
     }
 
+    /// Followed views signature-checked under `VICTORY_FOLLOW_CHANGED`.
+    pub fn follow_checked(&self) -> u64 {
+        self.follow_checked.get()
+    }
+
+    /// Followed views skipped as outside the dirty ranges.
+    pub fn follow_skipped(&self) -> u64 {
+        self.follow_skipped.get()
+    }
+
+    /// Executes that reused a previous prep set (`VICTORY_ENCODE_REPLAY`).
+    pub fn encode_replayed(&self) -> u64 {
+        self.encode_replayed.get()
+    }
+
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
     pub fn typed_views(&self) -> u64 {
         self.typed_views.get()
@@ -1071,10 +1108,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             keep
         });
         // The spans whose range is mapped differently now (their buffers show the old pages).
+        // Peek dirty ranges (follow takes them): spans outside them keep their layout.
+        let dirty = self.memory.dirty();
         let mut stale: Vec<(usize, usize)> = Vec::new();
         let mut versions: HashMap<(usize, usize), u64> = HashMap::new();
         for (&k, s) in self.spans.borrow_mut().iter_mut() {
             if s.generation != generation {
+                if self.follow_changed
+                    && !matches!(dirty, super::memory::DirtyRanges::Full)
+                    && (dirty.is_empty() || !dirty.overlaps(k.0, k.0 + k.1))
+                {
+                    s.generation = generation;
+                    versions.insert(k, s.version);
+                    continue;
+                }
                 if self.memory.covering(k.0, k.0 + k.1) == s.layout {
                     s.generation = generation;
                 } else {
@@ -1519,16 +1566,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
     /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
     /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
-    // shortcut: every followed view's range is walked at each look (4.7 ms a look with up to
-    // 570,000 views in a 300 s world run); walk only the views over the ranges the pool table
-    // changed since the last look if the looks get slow.
+    /// With `VICTORY_FOLLOW_CHANGED` (default on), only views overlapping
+    /// [`super::memory::PoolTable::take_dirty`] ranges are signature-checked.
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
         if self.followed.replace(generation) == generation {
             return;
         }
+        let dirty = self.memory.take_dirty();
+        // pool_created alone bumps generation with no mapping change: nothing to re-sign.
+        if self.follow_changed && dirty.is_empty() {
+            return;
+        }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
-        // The 1st, 10th, 100th... look: the large views followed and their signatures now.
         static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let looks = LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if matches!(looks, 1 | 10 | 100 | 1_000 | 10_000 | 100_000 | 1_000_000) {
@@ -1538,15 +1588,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .collect();
             tracing::info!(looks, generation, ?large, "following the title's pages under heap buffer views");
         }
-        // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
-        // range's walk is made once a look (about 3 ms a look before, the pool table locked).
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        let filter = self.follow_changed && !matches!(dirty, super::memory::DirtyRanges::Full);
         for heap in heaps {
             let moved: Vec<_> = heap
                 .title_views
                 .borrow()
                 .iter()
                 .filter_map(|(index, &(addr, len, was))| {
+                    if filter {
+                        match Self::alias_range(addr, len) {
+                            Some((base, end)) if !dirty.overlaps(base as usize, end as usize) => {
+                                self.follow_skipped.set(self.follow_skipped.get() + 1);
+                                #[cfg(target_os = "macos")]
+                                frame_time::count(Metric::FollowSkip, 1);
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.follow_checked.set(self.follow_checked.get() + 1);
+                    #[cfg(target_os = "macos")]
+                    frame_time::count(Metric::FollowCheck, 1);
                     let now = match Self::alias_range(addr, len) {
                         Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                         None => None,
@@ -1558,11 +1621,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let handle = heap.start + index as u64 * Self::step(heap.kind);
                 let result = self.mirror(handle);
                 if let Ok(false) = result {
-                    // No longer a view the host can write (the title put another record there):
-                    // nothing to follow until it is one again.
                     heap.title_views.borrow_mut().remove(&index);
                 }
-                // Large views apart, so the few that matter are not lost among small ones.
                 static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 static SMALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let logged = if len >= 16 << 20 { &LARGE } else { &SMALL };
@@ -4462,6 +4522,197 @@ impl<B: DescriptorBackend> NativeHost<B> {
         pre
     }
 
+    /// Fingerprint of a submission's recorded commands (prep identity, not GPU-side bytes).
+    fn encode_stream_fingerprint(lists: &[&NativeList<B>]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        lists.len().hash(&mut h);
+        for l in lists {
+            l.cmds.len().hash(&mut h);
+            for c in &l.cmds {
+                match c {
+                    Cmd::Dispatch {
+                        pso,
+                        root,
+                        heaps,
+                        groups,
+                        threads,
+                        ..
+                    } => {
+                        0u8.hash(&mut h);
+                        Rc::as_ptr(pso).hash(&mut h);
+                        groups.hash(&mut h);
+                        threads.hash(&mut h);
+                        Self::hash_heaps(&mut h, heaps);
+                        Self::hash_roots(&mut h, root);
+                    }
+                    Cmd::Draw {
+                        pso,
+                        binding,
+                        root,
+                        heaps,
+                        targets,
+                        vertex,
+                        index,
+                        state,
+                        call,
+                        ..
+                    } => {
+                        1u8.hash(&mut h);
+                        Rc::as_ptr(pso).hash(&mut h);
+                        match binding {
+                            Some(b) => Rc::as_ptr(b).hash(&mut h),
+                            None => 0usize.hash(&mut h),
+                        }
+                        Self::hash_draw_state(&mut h, state);
+                        Self::hash_draw_call(&mut h, call);
+                        vertex.hash(&mut h);
+                        index.hash(&mut h);
+                        Self::hash_heaps(&mut h, heaps);
+                        Self::hash_roots(&mut h, root);
+                        targets.color.len().hash(&mut h);
+                        for t in &targets.color {
+                            Rc::as_ptr(t).hash(&mut h);
+                        }
+                        match &targets.depth {
+                            Some(t) => {
+                                true.hash(&mut h);
+                                Rc::as_ptr(t).hash(&mut h);
+                            }
+                            None => false.hash(&mut h),
+                        }
+                    }
+                    Cmd::Copy { .. }
+                    | Cmd::Fill { .. }
+                    | Cmd::CopyTexture { .. }
+                    | Cmd::CopyBufferToTexture { .. }
+                    | Cmd::CopyTextureToBuffer { .. } => 2u8.hash(&mut h),
+                    Cmd::Clear { .. } => 3u8.hash(&mut h),
+                    Cmd::Upscale { .. } => 4u8.hash(&mut h),
+                }
+            }
+        }
+        h.finish()
+    }
+
+    fn hash_heaps(h: &mut impl std::hash::Hasher, heaps: &(Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>)) {
+        use std::hash::Hash;
+        match &heaps.0 {
+            Some(x) => Rc::as_ptr(x).hash(h),
+            None => 0usize.hash(h),
+        }
+        match &heaps.1 {
+            Some(x) => Rc::as_ptr(x).hash(h),
+            None => 0usize.hash(h),
+        }
+    }
+
+    fn hash_roots(h: &mut impl std::hash::Hasher, root: &[Option<Root<B>>]) {
+        use std::hash::Hash;
+        root.len().hash(h);
+        for r in root {
+            match r {
+                None => 0u8.hash(h),
+                Some(Root::View(v)) => {
+                    1u8.hash(h);
+                    v.hash(h);
+                }
+                Some(Root::Constants(c)) => {
+                    2u8.hash(h);
+                    c.hash(h);
+                }
+                Some(Root::Table(heap, i)) => {
+                    3u8.hash(h);
+                    Rc::as_ptr(heap).hash(h);
+                    i.hash(h);
+                }
+                Some(Root::PendingTable(handle)) => {
+                    4u8.hash(h);
+                    handle.hash(h);
+                }
+            }
+        }
+    }
+
+    fn hash_draw_call(h: &mut impl std::hash::Hasher, call: &DrawCall) {
+        use std::hash::Hash;
+        match call {
+            DrawCall::Arrays {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => {
+                0u8.hash(h);
+                vertex_count.hash(h);
+                instance_count.hash(h);
+                first_vertex.hash(h);
+                first_instance.hash(h);
+            }
+            DrawCall::Indexed {
+                index_count,
+                instance_count,
+                first_index,
+                base_vertex,
+                first_instance,
+                wide,
+            } => {
+                1u8.hash(h);
+                index_count.hash(h);
+                instance_count.hash(h);
+                first_index.hash(h);
+                base_vertex.hash(h);
+                first_instance.hash(h);
+                wide.hash(h);
+            }
+            DrawCall::Mesh { groups } => {
+                2u8.hash(h);
+                groups.hash(h);
+            }
+            DrawCall::Rects => 3u8.hash(h),
+        }
+    }
+
+    fn hash_draw_state(h: &mut impl std::hash::Hasher, state: &DrawState) {
+        use std::hash::Hash;
+        match state.viewport {
+            Some(v) => {
+                true.hash(h);
+                v.x.to_bits().hash(h);
+                v.y.to_bits().hash(h);
+                v.width.to_bits().hash(h);
+                v.height.to_bits().hash(h);
+                v.min_depth.to_bits().hash(h);
+                v.max_depth.to_bits().hash(h);
+            }
+            None => false.hash(h),
+        }
+        state.scissor.hash(h);
+        state.stencil_ref.hash(h);
+        for c in state.blend_factor {
+            c.to_bits().hash(h);
+        }
+    }
+
+    fn remirror_cmd(&self, cmd: &Cmd<B>) {
+        match cmd {
+            Cmd::Dispatch { root, pso, heaps, .. } => {
+                self.remirror_tables(root, pso.binding.as_ref());
+                self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
+            }
+            Cmd::Draw {
+                root,
+                binding,
+                heaps,
+                ..
+            } => {
+                self.remirror_tables(root, binding.as_deref());
+                self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
+            }
+            _ => {}
+        }
+    }
+
     /// Whether `a` and `b` share the preparation inputs that `prep` reads for a dispatch or draw
     /// (PSO, binding, root slots, heaps, threads/groups, vertex/index addresses). Indirect and
     /// count addresses may differ: the reuse path re-resolves those.
@@ -4931,9 +5182,43 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // encode+commit (#461).
         let timing = env_set!("VICTORY_SUBMIT_TIMING");
         let t0 = timing.then(std::time::Instant::now);
+        // Peek before follow takes dirty: encode-replay only when the pool table is unchanged.
+        let pool_clean = self.memory.dirty().is_empty();
+        let stream_finger = Self::encode_stream_fingerprint(lists);
+        let mut encode_cache: Option<(Vec<Prep<B>>, usize)> = None;
+        let mut encode_ranges: Option<Vec<HeapRange>> = None;
+        let stream_direct = !lists.iter().flat_map(|l| &l.cmds).any(|c| {
+            matches!(
+                c,
+                Cmd::Dispatch {
+                    indirect: Some(_),
+                    ..
+                } | Cmd::Draw {
+                    indirect: Some(_),
+                    ..
+                }
+            )
+        });
+        if self.encode_replay
+            && pool_clean
+            && stream_direct
+            && !lists.is_empty()
+            && stream_finger != 0
+            && stream_finger == self.last_encode_finger.get()
+        {
+            let preps = std::mem::take(&mut *self.last_encode_preps.borrow_mut());
+            let ranges = std::mem::take(&mut *self.last_encode_heap_ranges.borrow_mut());
+            if !preps.is_empty() {
+                encode_cache = Some((preps, 0));
+                encode_ranges = Some(ranges);
+            }
+        }
         #[cfg(target_os = "macos")]
         let follow = Timer::new(Metric::Follow);
-        self.follow_title_pages();
+        // Fence-only executes must not take_dirty (would clear the oracle before real work).
+        if !lists.is_empty() {
+            self.follow_title_pages();
+        }
         #[cfg(target_os = "macos")]
         drop(follow);
         let _tables = self.clean_tables.begin(self.table_clean);
@@ -4967,7 +5252,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let trace = env_set!("VICTORY_TRACE_TARGETS");
         let mut cmds: Vec<&Cmd<B>> = Vec::new();
         let mut preps = Vec::new();
-        let mut heap_ranges: Vec<HeapRange> = Vec::new();
+        let mut heap_ranges: Vec<HeapRange> = encode_ranges.unwrap_or_default();
+        let mut encode_hit = encode_cache.is_some();
         // Whether a pass ends before the kept command of that index, and the commands dropped since
         // the last kept one.
         let mut cut: Vec<bool> = Vec::new();
@@ -5025,8 +5311,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
-            let prepared = match last_kept {
-                Some((prev, pi))
+            let prepared = match (&mut encode_cache, last_kept) {
+                (Some((cache, idx)), _) if *idx < cache.len() => {
+                    self.remirror_cmd(c);
+                    let replayed = if matches!(c, Cmd::Dispatch { .. } | Cmd::Draw { .. }) {
+                        self.reuse_prep(c, &cache[*idx])
+                    } else {
+                        Ok(cache[*idx].clone())
+                    };
+                    match replayed {
+                        Ok(p) => {
+                            *idx += 1;
+                            self.encode_replayed.set(self.encode_replayed.get() + 1);
+                            #[cfg(target_os = "macos")]
+                            frame_time::count(Metric::EncodeReplay, 1);
+                            Ok(p)
+                        }
+                        Err(e) => {
+                            encode_cache = None;
+                            encode_hit = false;
+                            heap_ranges.clear();
+                            Err(e)
+                        }
+                    }
+                }
+                (_, Some((prev, pi)))
                     if self.prep_reuse
                         && matches!(c, Cmd::Dispatch { .. } | Cmd::Draw { .. })
                         && Self::same_prep_inputs(prev, c) =>
@@ -5037,6 +5346,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.reuse_prep(c, &preps[pi])
                 }
                 _ => self.prep(c, &mut heap_ranges),
+            };
+            let prepared = match prepared {
+                Err(_) if encode_hit => {
+                    encode_hit = false;
+                    self.prep(c, &mut heap_ranges)
+                }
+                other => other,
             };
             #[cfg(target_os = "macos")]
             if noted {
@@ -5181,6 +5497,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             i = j;
         }
 
+        // Record prep for the next identical stream while roots are still filled.
+        // Store even when this execute saw pool dirty (so the next clean frame can hit).
+        if self.encode_replay && stream_direct && !preps.is_empty() && stream_finger != 0 {
+            *self.last_encode_preps.borrow_mut() = preps.clone();
+            *self.last_encode_heap_ranges.borrow_mut() = heap_ranges.clone();
+            self.last_encode_finger.set(stream_finger);
+        }
         // Move root args out of prep before borrowing prep buffers into passes (no RootArgs clone).
         let mut roots: Vec<RootArgs> = preps.iter_mut().map(|p| std::mem::take(&mut p.root)).collect();
         let mut ps_roots: Vec<Option<RootArgs>> = preps.iter_mut().map(|p| p.ps_root.take()).collect();
