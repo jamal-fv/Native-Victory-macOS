@@ -2507,7 +2507,8 @@ impl Metal {
         let workers = crate::parallel_encode::workers();
         let chunk = crate::parallel_encode::chunk_size(work.passes.len(), workers);
         let n_pieces = crate::parallel_encode::piece_count(work.passes.len(), workers);
-        frame_time::count(Metric::ParEncWorkers, workers as u64);
+        // `par_enc_pieces` sums over submits; worker count is the env/default (not a frame sum).
+        let _ = workers;
         frame_time::count(Metric::ParEncPieces, n_pieces as u64);
 
         let set_on_queue = queue.1.get();
