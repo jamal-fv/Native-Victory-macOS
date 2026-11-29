@@ -3587,7 +3587,12 @@ impl<'a> Lower<'a> {
     }
 
     /// Sign-extended byte `k` of `x`, cached per DXIL block for `v_dot4c`.
+    /// Immediate packs fold to an i32 constant (no shl/ashr).
     fn sext_i8_byte(&mut self, x: V, k: u8) -> V {
+        if let Some(bits) = self.s.m.int_value(x) {
+            let byte = ((bits as u32) >> (8 * u32::from(k))) as u8;
+            return self.s.m.i32(i32::from(byte as i8) as u32);
+        }
         let key = (self.cur, x, k);
         if let Some(&v) = self.i8_sext.get(&key) {
             return v;
@@ -3597,13 +3602,18 @@ impl<'a> Lower<'a> {
         v
     }
 
-    /// `acc + Σ sext(a.byte[k]) * sext(b.byte[k])` for k in 0..4, wrapping.
+    /// `acc + Σ sext(a.byte[k]) * sext(b.byte[k])` for k in 0..4, wrapping. Skips zero products.
     fn dot4_add_i8(&mut self, acc: V, a: V, b: V) -> V {
         let c = self.cur;
         let mut sum = acc;
         for k in 0..4u8 {
             let ak = self.sext_i8_byte(a, k);
             let bk = self.sext_i8_byte(b, k);
+            if matches!(self.s.m.int_value(ak), Some(0))
+                || matches!(self.s.m.int_value(bk), Some(0))
+            {
+                continue;
+            }
             let p = self.s.m.bin(c, Bin::Mul, ak, bk);
             sum = self.s.m.bin(c, Bin::Add, sum, p);
         }
