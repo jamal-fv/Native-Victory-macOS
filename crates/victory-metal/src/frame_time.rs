@@ -449,6 +449,31 @@ pub fn completed(
     }
 }
 
+/// Force frame-time accounting on (offline replay). Call before the first [`enabled`] check.
+pub fn enable_for_replay() {
+    let _ = ORIGIN.set(Instant::now());
+    // SAFETY: replay is a single-threaded startup path before Metal work begins.
+    unsafe { std::env::set_var("VICTORY_TRACE_FRAME_TIME", "1") };
+    let _ = enabled();
+}
+
+/// Drain Metal GPU time accumulated since the last take (ms). Same metric as in-game `gpu=`.
+pub fn take_gpu_ms() -> f64 {
+    if !enabled() {
+        return 0.0;
+    }
+    let snap = TOTAL.snapshot();
+    snap.values[Metric::Gpu as usize] as f64 / 1e6
+}
+
+/// How many command buffers have completed since the last take (drains with [`take_gpu_ms`]).
+pub fn peek_cbs_done() -> u64 {
+    if !enabled() {
+        return 0;
+    }
+    TOTAL.values[Metric::CbsDone as usize].load(Relaxed)
+}
+
 /// Selected frame-time fields for `VICTORY_TRACE_FRAME` / `VICTORY_TRACE_RUN` (ms / counts).
 #[derive(Clone, Debug, Default)]
 pub struct FrameTimingSnap {
