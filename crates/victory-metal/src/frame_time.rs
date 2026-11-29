@@ -49,6 +49,7 @@ metrics! {
     HoldResource => ("hold_resource", Ms),
     HoldOther => ("hold_other", Ms),
     Guest => ("guest", Ms),
+    GuestMax => ("guest_max", Ms),
     GuestHost => ("guest_host", Ms),
     Guests => ("guests", Count),
     TimerPump => ("timer_pump", Ms),
@@ -339,19 +340,29 @@ fn flush_guest_pure() {
     let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(started) = open[slot].take() {
         if GUEST_HOST_DEPTH.get() == 0 {
-            TOTAL.add(Metric::Guest, nanos(started.elapsed()));
+            let ns = nanos(started.elapsed());
+            TOTAL.add(Metric::Guest, ns);
+            TOTAL.max(Metric::GuestMax, ns);
         }
     }
 }
 
-fn charge_open_guest_pures() {
+fn charge_open_guest_pures(since_last: Duration) {
     let now = Instant::now();
+    // Cap to the present interval: open clocks may predate the last report (load, catch-up).
+    let cap = nanos(since_last);
     let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+    let mut max_ns = 0u64;
     for slot in open.iter_mut() {
         if let Some(started) = *slot {
-            TOTAL.add(Metric::Guest, nanos(now.duration_since(started)));
+            let ns = nanos(now.duration_since(started)).min(cap);
+            TOTAL.add(Metric::Guest, ns);
+            max_ns = max_ns.max(ns);
             *slot = Some(now);
         }
+    }
+    if max_ns > 0 {
+        TOTAL.max(Metric::GuestMax, max_ns);
     }
 }
 
@@ -548,13 +559,13 @@ pub fn report() -> Option<FrameTimingSnap> {
     if !enabled() {
         return None;
     }
-    // Charge in-flight pure guest (else long-lived rt_call_guest leaves guest=0.0).
-    charge_open_guest_pures();
     // Serialize reports only; writers keep using relaxed atomics without taking this mutex.
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
+    // Charge in-flight pure guest capped to this interval (else guest=0.0 on long-lived entries).
+    charge_open_guest_pures(wall);
     let snapshot = TOTAL.snapshot();
     let wall_ms = wall.as_secs_f64() * 1e3;
     tracing::warn!("frame time: wall={wall_ms:.1}{snapshot}");
@@ -562,6 +573,7 @@ pub fn report() -> Option<FrameTimingSnap> {
         tracing::warn!("frame lock waits: {waits}");
     }
     let guest = snapshot.values[Metric::Guest as usize] as f64 / 1e6;
+    let guest_max = snapshot.values[Metric::GuestMax as usize] as f64 / 1e6;
     let guest_host = snapshot.values[Metric::GuestHost as usize] as f64 / 1e6;
     let lock_held = snapshot.values[Metric::LockHeld as usize] as f64 / 1e6;
     let lock_wait = snapshot.values[Metric::LockWait as usize] as f64 / 1e6;
@@ -569,12 +581,13 @@ pub fn report() -> Option<FrameTimingSnap> {
     let present = snapshot.values[Metric::Present as usize] as f64 / 1e6;
     let drawable = snapshot.values[Metric::Drawable as usize] as f64 / 1e6;
     let gpu = snapshot.values[Metric::Gpu as usize] as f64 / 1e6;
-    // guest is TITLE-excluded lifted CPU; guest_host overlaps lock_held. lock_wait is summed over threads.
-    let cpu = guest + lock_held;
+    // guest = sum of pure guest CPU across threads (can exceed wall); guest_max = hottest thread.
+    // guest_host overlaps lock_held. lock_wait is summed over threads.
+    let cpu = guest_max + lock_held;
     let residual = wall_ms - cpu;
     tracing::warn!(
-        "frame account: guest={guest:.1} guest_host={guest_host:.1} lock_held={lock_held:.1} lock_wait={lock_wait:.1} \
-         fence_wait={fence_wait:.1} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
+        "frame account: guest={guest:.1} guest_max={guest_max:.1} guest_host={guest_host:.1} lock_held={lock_held:.1} \
+         lock_wait={lock_wait:.1} fence_wait={fence_wait:.1} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
          cpu_guest_plus_held={cpu:.1} residual_wall_minus_cpu={residual:.1}"
     );
     Some(FrameTimingSnap {
@@ -650,14 +663,27 @@ mod tests {
         start_guest_pure();
         std::thread::sleep(Duration::from_millis(5));
         let before = TOTAL.values[Metric::Guest as usize].load(Relaxed);
-        charge_open_guest_pures();
+        charge_open_guest_pures(Duration::from_millis(100));
         let after = TOTAL.values[Metric::Guest as usize].load(Relaxed);
+        let got = after.saturating_sub(before);
         assert!(
-            after.saturating_sub(before) >= 4_000_000,
-            "expected ≥4ms charged, got {} ns (before={before} after={after})",
-            after.saturating_sub(before)
+            got >= 4_000_000,
+            "expected ≥4ms charged, got {got} ns (before={before} after={after})"
         );
-        // Slot stays open and restarted; leave clears it.
+        let max = TOTAL.values[Metric::GuestMax as usize].load(Relaxed);
+        assert!(max >= 4_000_000, "guest_max {max}");
+        // Cap: a long-lived open clock must not charge more than since_last.
+        start_guest_pure();
+        std::thread::sleep(Duration::from_millis(5));
+        let before = TOTAL.values[Metric::Guest as usize].swap(0, Relaxed);
+        let _ = before;
+        TOTAL.values[Metric::GuestMax as usize].store(0, Relaxed);
+        charge_open_guest_pures(Duration::from_millis(1));
+        let capped = TOTAL.values[Metric::Guest as usize].load(Relaxed);
+        assert!(
+            capped <= 1_500_000,
+            "expected cap ~1ms, got {capped} ns"
+        );
         flush_guest_pure();
         if let Some(slot) = GUEST_OPEN_SLOT.take() {
             let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
@@ -665,7 +691,7 @@ mod tests {
                 open[slot] = None;
             }
         }
-        // Drain any leftover from concurrent tests / this charge.
         let _ = TOTAL.values[Metric::Guest as usize].swap(0, Relaxed);
+        let _ = TOTAL.values[Metric::GuestMax as usize].swap(0, Relaxed);
     }
 }
