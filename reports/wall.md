@@ -27,9 +27,9 @@ Device: Apple Silicon (arm64 host build)
 | 2 | wave64-coverage (1.62→1.34) | `perf/wave64-coverage` | via merge `b5445ec9` | merged (conflict: console_tests) |
 | 3 | frame-overlap-3 (hold_submit 81→29) | `perf/frame-overlap-3` | via merge `d66f6e82` | merged |
 | 4 | guest-real (metric) | `perf/guest-real` | via merge `107b0007` | merged (doc conflict) |
-| 5 | residual | `perf/residual` | — | in flight (wt-resid) |
-| 6 | feed-rate | `perf/feed-rate` | — | no unique commits yet |
-| 7 | wave64-lds-mask | `perf/wave64-lds-mask` | — | in flight (= coverage tip so far) |
+| 5 | residual | `perf/residual` | via merge `de4a331e` | merged (Sleep(0); wall unchanged) |
+| 6 | feed-rate | `perf/feed-rate` | via merge `48462a51` | merged; quiet wall not improved |
+| 7 | wave64-lds-mask | `perf/wave64-lds-mask` | `8797a0da` | **reverted** — breaks split_wave mask-join |
 
 ## Correctness gates (integration tree)
 
