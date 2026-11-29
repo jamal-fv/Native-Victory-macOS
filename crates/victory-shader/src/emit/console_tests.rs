@@ -414,6 +414,8 @@ fn v_dot4c_folds_literal_pack_bytes() {
         l.dxil.windows(4).any(|w| w == neg1),
         "sext(0xFF) as i32 -1 must appear as a folded constant"
     );
+}
+
 fn psv0_threads(dxil: &[u8]) -> [u32; 3] {
     let c = crate::Container::parse(dxil).unwrap();
     let part = c.part(crate::FourCC::PSV0).unwrap();
@@ -422,7 +424,8 @@ fn psv0_threads(dxil: &[u8]) -> [u32; 3] {
     [n(0), n(1), n(2)]
 }
 
-/// Local first-binds dump: froxel LDS-free hashes pair to tpg=32; LDS sibling does not via that clause.
+/// Local first-binds dump: one-wave LDS-free EXEC+ALU (1-D/2-D/3-D) pairs; LDS / cndmask stay off.
+#[test]
 fn froxel_corpus_containers_pair_host_threads() {
     let dir = std::path::Path::new("/Users/jamalahmed/Desktop/Projects/gta6-as-compat/dumps/first-binds-corpus");
     if !dir.is_dir() {
@@ -433,14 +436,34 @@ fn froxel_corpus_containers_pair_host_threads() {
         wave32_host: true,
         zero_copy_memory: true,
         ..Default::default()
+    };
     for name in ["compute_983e955837be6c7b.bin", "compute_9708d4b79d6c030e.bin"] {
         let bytes = std::fs::read(dir.join(name)).unwrap();
         let hs = super::translate_with(&bytes, on).unwrap();
         let threads = psv0_threads(&hs.dxil);
         assert_eq!(threads, [32, 1, 1], "{name}");
     }
+    // 2-D / 3-D one-wave EXEC+ALU (was excluded only by the 1-D froxel gate).
+    for (name, host) in [
+        ("compute_0428bca298cb08d4.bin", [32, 1, 1]),
+        ("compute_dbcb0d5ae60bd5f7.bin", [32, 1, 1]),
+        ("compute_e09fc1ee4cdb5920.bin", [32, 1, 1]),
+    ] {
+        let path = dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let hs = super::translate_with(&std::fs::read(&path).unwrap(), on).unwrap();
+        assert_eq!(psv0_threads(&hs.dxil), host, "{name}");
+    }
     let bytes = std::fs::read(dir.join("compute_c6f6953bcc9ee1e0.bin")).unwrap();
     let hs = super::translate_with(&bytes, on).unwrap();
-    // LDS → not the froxel clause (console threads stay [4,64,1], not flattened halves).
+    // LDS → not the one-wave-ALU clause (console threads stay [4,64,1], not flattened halves).
     assert_eq!(psv0_threads(&hs.dxil), [4, 64, 1]);
+    // v_cndmask of a mask: stays unpaired via that clause.
+    let path = dir.join("compute_5a9b8ff14bb89281.bin");
+    if path.is_file() {
+        let hs = super::translate_with(&std::fs::read(&path).unwrap(), on).unwrap();
+        assert_eq!(psv0_threads(&hs.dxil), [8, 8, 1], "cndmask blocks one-wave-ALU pair");
+    }
 }
