@@ -80,13 +80,27 @@ Residual after waves (quoted gpugap): ~1.7× encode/bandwidth even at ratio 1.0.
 | Corpus vs `before-nopaired.tsv` | **0 REGRESSIONS**; newly translated **2**; output changed **213**; other-reason **3** |
 | Present 320/320 | **ASSUMED** |
 
-## Measure (warm `gpu`)
+## Measure
 
-Offline wave math on capture 3807 is **CONFIRMED** (1.62 → 1.34).  
-Live warm `gpu` for run **980**: see footer once the quarantined headless run finishes (lockf `game.lock`, arm64 `target-cov-game`, `VICTORY_TRACE_FRAME_TIME=1`). Quoted quiet-box before: **600** gpu **95.5**.
+### Offline wave ratio (frame 3807 capture) — CONFIRMED
+
+| | host_sg | console_waves | ratio |
+|---|---:|---:|---:|
+| Before (quoted / recompute) | 1 472 835 | 906 951 | **1.62** |
+| After tip pairing | 1 212 466 | 906 951 | **1.34** |
+
+### Live run **982** (280s, arm64 `target-cov-game`, Series S)
+
+- Last frame **3697** (world bind ramp at ~3352; not quiet-box 3807 class).
+- Host tpg counts in `gpu passes:`: **32×1×1 = 10 753**, **128×1×1 = 688** (paired); residual **8×8×1 = 3 912**, **64×1×1 = 861**, **4×4×4 = 354** (floors).
+- gpu during bind spike max **381**; not comparable to quiet-box **600** gpu **95.5**.
+
+### Live run **983** (intended 420s)
+
+Died at frame **1216** (~43s): `shader-prewarm` panic in `bitcode.rs:1175` then SIGTERM drain. No warm settle. Machine load was **~33** at start.
 
 ## Final line
 
-**CONFIRMED** ratio 1.62→1.34 with named paired classes + green gates + corpus 0 regressions; floors named (`v_cndmask` mask-join, multi-wave atomics, LDS).  
-**ASSUMED** present 320.  
-**Warm gpu:** pending / see run 980 summary.
+**CONFIRMED** offline wave ratio **1.62 → 1.34**; live paired host `tpg` **32×1×1 / 128×1×1** on run 982; `split_wave` green; suite **648/2**; corpus **0 regressions**; floors named (`v_cndmask_b32` of a lane-mask SGPR; multi-wave buffer/LDS atomics; LDS without lockstep).  
+**ASSUMED** present 320/320.  
+**BLOCKED** quiet-box warm `gpu` vs quoted **600**/95.5: run 982 stopped at frame 3697 on the world bind ramp (gpu spike, not settled); run 983 aborted early (prewarm panic + SIGTERM) under load ~33.
