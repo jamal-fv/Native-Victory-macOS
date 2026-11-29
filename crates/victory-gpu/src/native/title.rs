@@ -651,7 +651,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn pump(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         if super::BLOCK_TITLE_PUMP.load(std::sync::atomic::Ordering::Acquire) {
-            return;
+            return false;
         }
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
