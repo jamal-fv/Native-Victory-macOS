@@ -101,11 +101,19 @@ impl Drop for TitleGuard {
     }
 }
 
+static TITLE_TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn lock() -> TitleGuard {
+    TITLE_TAKES.fetch_add(1, Ordering::Relaxed);
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(frame_time::lock_acquired);
     TitleGuard { guard, held, kind: Metric::HoldOther }
+}
+
+#[cfg(test)]
+pub(crate) fn title_lock_takes() -> u64 {
+    TITLE_TAKES.load(Ordering::Relaxed)
 }
 
 use super::textures::{lock_traced, SYNC_PHASES};
@@ -205,44 +213,219 @@ fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Opt
     r
 }
 
-fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
-    if FAILED.load(Ordering::Relaxed) { return None; }
-    let mut guard = lock().kind(kind);
-    if guard.is_none() {
-        if FAILED.load(Ordering::Relaxed) {
-            return None;
+/// Soft release after this many ops so one thread does not keep TITLE forever.
+const RUN_OP_LIMIT: usize = 256;
+
+/// Target of a held TITLE run: consecutive mirrors, or consecutive ops on one list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Mirror,
+    List(usize),
+}
+
+struct HeldRun {
+    guard: TitleGuard,
+    kind: RunKind,
+    ops: usize,
+}
+
+thread_local! {
+    static TITLE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static LOCK_BATCH_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static HELD_RUN: std::cell::RefCell<Option<HeldRun>> = const { std::cell::RefCell::new(None) };
+    static HELD_TITLE: std::cell::Cell<*mut MetalTitle> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+fn ensure_title(guard: &mut TitleGuard) -> bool {
+    if guard.is_some() {
+        return true;
+    }
+    if FAILED.load(Ordering::Relaxed) {
+        return false;
+    }
+    match Metal::new() {
+        Ok(metal) => {
+            let console = crate::console::current();
+            let (gpu_optimal, standard) = console.title_memory();
+            let budget =
+                super::textures::texture_budget(std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
+            let suggested = super::textures::suggested_texture_budget(
+                metal.recommended_working_set(),
+                (gpu_optimal + standard) as u64,
+            );
+            tracing::info!(
+                console = console.name(),
+                title_memory_mib = (gpu_optimal + standard) / (1 << 20),
+                recommended_working_set_mib = metal.recommended_working_set() / (1 << 20),
+                texture_budget_mib = budget >> 20,
+                suggested_texture_budget_mib = suggested >> 20,
+                "native host: Metal"
+            );
+            let mut title = Title::new(metal, pools().clone());
+            title.set_texture_budget(budget);
+            **guard = Some(Shared(title));
+            start_timer();
+            true
         }
-        match Metal::new() {
-            Ok(metal) => {
-                let console = crate::console::current();
-                let (gpu_optimal, standard) = console.title_memory();
-                let budget =
-                    super::textures::texture_budget(std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
-                let suggested = super::textures::suggested_texture_budget(
-                    metal.recommended_working_set(),
-                    (gpu_optimal + standard) as u64,
-                );
-                tracing::info!(
-                    console = console.name(),
-                    title_memory_mib = (gpu_optimal + standard) / (1 << 20),
-                    recommended_working_set_mib = metal.recommended_working_set() / (1 << 20),
-                    texture_budget_mib = budget >> 20,
-                    suggested_texture_budget_mib = suggested >> 20,
-                    "native host: Metal"
-                );
-                let mut title = Title::new(metal, pools().clone());
-                title.set_texture_budget(budget);
-                *guard = Some(Shared(title));
-                start_timer();
-            }
-            Err(e) => {
-                FAILED.store(true, Ordering::Relaxed);
-                tracing::warn!(error = %e, "no native host GPU");
-                return None;
-            }
+        Err(e) => {
+            FAILED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "no native host GPU");
+            false
         }
     }
-    guard.as_mut().map(|t| f(&mut t.0))
+}
+
+fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
+    if FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let live = HELD_TITLE.get();
+    if !live.is_null() {
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        // SAFETY: pointer set only for the duration of run_with_guard on this thread.
+        let r = f(unsafe { &mut *live });
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        return Some(r);
+    }
+    // Reuse a held run's TITLE so a nested/intervening take cannot deadlock.
+    let reused = HELD_RUN.with(|cell| cell.borrow_mut().take());
+    if let Some(mut held) = reused {
+        held.guard.kind = kind;
+        let r = run_with_guard(&mut held.guard, f);
+        HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
+        return r;
+    }
+    let mut guard = lock().kind(kind);
+    if !ensure_title(&mut guard) {
+        return None;
+    }
+    run_with_guard(&mut guard, f)
+}
+
+fn lock_batch_on() -> bool {
+    if let Some(v) = LOCK_BATCH_OVERRIDE.get() {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LOCK_BATCH").as_deref() != Ok("0"))
+}
+
+#[cfg(test)]
+pub(crate) fn with_lock_batch<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = LOCK_BATCH_OVERRIDE.replace(Some(on));
+    let r = f();
+    LOCK_BATCH_OVERRIDE.set(prev);
+    end_held_run();
+    r
+}
+
+/// Release a held TITLE run (end of list, submit, tests, soft limit).
+pub(crate) fn end_held_run() {
+    HELD_RUN.with(|h| {
+        *h.borrow_mut() = None;
+    });
+}
+
+fn end_held_run_if(kind: RunKind) {
+    HELD_RUN.with(|h| {
+        let end = h.borrow().as_ref().is_some_and(|r| r.kind == kind);
+        if end {
+            *h.borrow_mut() = None;
+        }
+    });
+}
+
+fn run_with_guard<R>(guard: &mut TitleGuard, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
+    guard.as_mut().map(|t| {
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        HELD_TITLE.set(&mut t.0 as *mut MetalTitle);
+        let r = f(&mut t.0);
+        HELD_TITLE.set(std::ptr::null_mut());
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        r
+    })
+}
+
+/// Apply `f` under TITLE. Reuses a held run of the same `kind` when one is open on this thread
+/// (explicit `with_held_run` / nested); otherwise one take for this call — never parks TITLE
+/// across a COM return (that idled the GPU: runs 389–393).
+fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
+    if !lock_batch_on() {
+        return with_title_kind(metric, f);
+    }
+    if FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let live = HELD_TITLE.get();
+    if !live.is_null() {
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        // SAFETY: pointer set only for the duration of run_with_guard on this thread.
+        let r = f(unsafe { &mut *live });
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        return Some(r);
+    }
+    HELD_RUN.with(|cell| {
+        let reuse = matches!(
+            cell.borrow().as_ref(),
+            Some(h) if h.kind == kind && h.ops < RUN_OP_LIMIT
+        );
+        if reuse {
+            let mut held = cell.borrow_mut().take().expect("held run");
+            held.guard.kind = metric;
+            let r = run_with_guard(&mut held.guard, f);
+            held.ops = held.ops.saturating_add(1);
+            *cell.borrow_mut() = Some(held);
+            return r;
+        }
+        // Singular call: take, apply, release. No cross-COM hold.
+        let mut guard = lock().kind(metric);
+        if !ensure_title(&mut guard) {
+            return None;
+        }
+        if matches!(kind, RunKind::Mirror) {
+            frame_time::count(Metric::MirrorBatches, 1);
+        }
+        run_with_guard(&mut guard, f)
+    })
+}
+
+/// Open a TITLE run for `kind` for the duration of `f` so consecutive ops inside share one take.
+fn with_held_run<R>(kind: RunKind, metric: Metric, f: impl FnOnce() -> R) -> Option<R> {
+    if !lock_batch_on() {
+        return Some(f());
+    }
+    if FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    HELD_RUN.with(|cell| {
+        *cell.borrow_mut() = None;
+        let mut guard = lock().kind(metric);
+        if !ensure_title(&mut guard) {
+            return None;
+        }
+        if matches!(kind, RunKind::Mirror) {
+            frame_time::count(Metric::MirrorBatches, 1);
+        }
+        *cell.borrow_mut() = Some(HeldRun { guard, kind, ops: 0 });
+        let r = f();
+        *cell.borrow_mut() = None;
+        Some(r)
+    })
+}
+
+/// TITLE held across consecutive ops on the same list; list mutex taken per op.
+fn with_run_list<R>(
+    this: This,
+    metric: Metric,
+    f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
+) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    with_run_title(RunKind::List(this as usize), metric, |t| {
+        let mut list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+        f(t, &mut list)
+    })
 }
 
 /// Moves held work along and raises the title's copies of fence values as the GPU signals them
@@ -263,7 +446,9 @@ fn start_timer() {
                 let got = std::time::Instant::now();
                 if let Some(t) = guard.as_mut() {
                     frame_time::count(Metric::TimerTicks, 1);
+                    TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
                     refresh(&mut t.0);
+                    TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
                 }
                 drop(guard);
                 let wait = got - asked;
@@ -321,20 +506,22 @@ fn refresh(t: &mut MetalTitle) {
     }
 }
 
+/// End of list recording (`Close`): release a held TITLE run for this list.
+pub(crate) fn finish_list(this: This) {
+    if this.is_null() {
+        return;
+    }
+    end_held_run_if(RunKind::List(this as usize));
+}
+
 /// Runs `f` on the native host and a title list's recording.
+/// With `VICTORY_LOCK_BATCH`, consecutive calls for the same list share one TITLE take.
 #[track_caller]
 pub(crate) fn with_list<R>(
     this: This,
     f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
 ) -> Option<R> {
-    if this.is_null() {
-        return None;
-    }
-    with_title_kind(Metric::HoldList, |t| {
-        let list = crate::list::native(this);
-        let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
-        f(t, &mut list)
-    })
+    with_run_list(this, Metric::HoldList, f)
 }
 
 /// Only operations which cannot clone/drop an Rc or touch the host may use this helper.
@@ -359,6 +546,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if env_set!("VICTORY_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
+    // Ops already applied under held runs; release this thread's hold before submit takes TITLE.
+    end_held_run();
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     static ORDER: Mutex<()> = Mutex::new(());
@@ -1264,9 +1453,10 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 }
 
 /// The title created a view (`placement`) or copied an existing descriptor to `handle`.
+/// `VICTORY_LOCK_BATCH` (default on) holds TITLE across consecutive mirrors and applies each immediately.
 pub(crate) fn mirror(handle: u64, placement: bool) {
     let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
-    with_title_kind(Metric::HoldMirror, |t| mirror_in(t, handle, placement));
+    with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_in(t, handle, placement));
 }
 
 /// One acquisition for every destination of one CopyDescriptors call. Byte copies themselves
@@ -1275,9 +1465,13 @@ pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
     if ranges.iter().all(|r| r.1 == 0) { return; }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("VICTORY_MIRROR_BATCH").as_deref() != Ok("0")) {
-        for &(start, count, step) in ranges {
-            for i in 0..u64::from(count) { mirror(start + i * step, false); }
-        }
+        let _ = with_held_run(RunKind::Mirror, Metric::HoldMirror, || {
+            for &(start, count, step) in ranges {
+                for i in 0..u64::from(count) {
+                    mirror(start + i * step, false);
+                }
+            }
+        });
         return;
     }
     let _mirror = Timer::new(Metric::DeviceMirror);
@@ -2102,32 +2296,34 @@ pub(crate) fn install_test_render_pipeline(
     });
 }
 
+fn dispatch_in(t: &mut MetalTitle, l: &mut MetalList, x: u32, y: u32, z: u32) {
+    if skip_builder_dispatches(l.pipeline, 1) {
+        flow_snap_compute_missed(l, "dropped (builder policy)");
+        return;
+    }
+    match pipe(t, l.pipeline, &TargetFormats::default(), false) {
+        _ if skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) => {}
+        Pipe::Compute(pso) => {
+            trace_record_dispatch(t, l, "ran");
+            if pass_on() {
+                pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
+            }
+            trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &format!("groups [{x}, {y}, {z}]"), None);
+            debug_fill_input(t, l);
+            l.list.set_compute_pipeline(&pso);
+            if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), ![x, y, z].contains(&0), |l| l.list.dispatch(x, y, z)) {
+                tracing::warn!(error = %e, "dispatch");
+            }
+        }
+        p => {
+            flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
+            dropped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]"), None);
+        }
+    }
+}
+
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
-    with_list(this, |t, l| {
-        if skip_builder_dispatches(l.pipeline, 1) {
-            flow_snap_compute_missed(l, "dropped (builder policy)");
-            return;
-        }
-        match pipe(t, l.pipeline, &TargetFormats::default(), false) {
-            _ if skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) => {}
-            Pipe::Compute(pso) => {
-                trace_record_dispatch(t, l, "ran");
-                if pass_on() {
-                    pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
-                }
-                trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &format!("groups [{x}, {y}, {z}]"), None);
-                debug_fill_input(t, l);
-                l.list.set_compute_pipeline(&pso);
-                if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), ![x, y, z].contains(&0), |l| l.list.dispatch(x, y, z)) {
-                    tracing::warn!(error = %e, "dispatch");
-                }
-            }
-            p => {
-                flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
-                dropped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]"), None);
-            }
-        }
-    });
+    with_run_list(this, Metric::HoldList, |t, l| dispatch_in(t, l, x, y, z));
 }
 
 /// Encoded mesh dispatches and refused dispatches (over limit, conversion, no pipeline).
@@ -3756,7 +3952,7 @@ pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
 }
 
 pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
-    with_list(this, |t, l| {
+    with_run_list(this, Metric::HoldList, |t, l| {
         let Some((heap, index)) = heap_of(t, handle) else {
             return;
         };
@@ -4262,6 +4458,7 @@ pub(crate) fn reset_list(this: This) {
 
 /// Drops a list object, whose `Rc`s must be dropped under the lock.
 pub(crate) fn locked<R>(f: impl FnOnce() -> R) -> R {
+    end_held_run();
     let mut f = Some(f);
     match with_title(|_| (f.take().expect("once"))()) {
         Some(r) => r,
@@ -4280,6 +4477,128 @@ struct Defer<F: FnMut()>(F);
 impl<F: FnMut()> Drop for Defer<F> {
     fn drop(&mut self) {
         (self.0)()
+    }
+}
+
+#[cfg(test)]
+mod lock_batch_tests {
+    use super::*;
+
+    /// Serialize: TITLE_TAKES is process-global and the timer shares it.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn recorded_handles(n: usize) -> (Vec<u32>, Vec<u64>) {
+        let mut words = vec![0u32; n * 8];
+        let start = words.as_mut_ptr() as u64;
+        let handles: Vec<u64> = (0..n).map(|i| start + (i * 32) as u64).collect();
+        with_lock_batch(true, || {
+            for &h in &handles {
+                crate::descriptor::record(h, crate::descriptor::View::Constant(0x7000_0000, 256));
+            }
+            end_held_run();
+        });
+        (words, handles)
+    }
+
+    fn one_run(takes: u64) {
+        // Timer refresh may add one take during the window.
+        assert!(takes >= 1 && takes <= 2, "expected one TITLE run take, got {takes}");
+    }
+
+    #[test]
+    fn held_mirror_run_takes_one_title_lock_for_many_handles() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let (_keep, handles) = recorded_handles(64);
+        let unbatched = with_lock_batch(false, || {
+            let before = title_lock_takes();
+            for &h in &handles {
+                mirror(h, true);
+            }
+            title_lock_takes() - before
+        });
+        let batched = with_lock_batch(true, || {
+            let before = title_lock_takes();
+            with_held_run(RunKind::Mirror, Metric::HoldMirror, || {
+                for &h in &handles {
+                    mirror(h, true);
+                }
+            });
+            title_lock_takes() - before
+        });
+        assert!(unbatched >= 64, "unbatched={unbatched}");
+        one_run(batched);
+        assert!(batched < unbatched);
+    }
+
+    #[test]
+    fn held_list_run_takes_one_title_lock_for_many_root_tables() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let list = crate::list::test_list(true, std::ptr::null());
+        let n = 32u32;
+        let unbatched = with_lock_batch(false, || {
+            let before = title_lock_takes();
+            for i in 0..n {
+                root_table(list, false, 0, 0xB000_0000 + u64::from(i) * 32);
+            }
+            title_lock_takes() - before
+        });
+        let batched = with_lock_batch(true, || {
+            let before = title_lock_takes();
+            with_held_run(RunKind::List(list as usize), Metric::HoldList, || {
+                for i in 0..n {
+                    root_table(list, false, 0, 0xB000_0000 + u64::from(i) * 32);
+                }
+            });
+            title_lock_takes() - before
+        });
+        assert!(unbatched >= u64::from(n), "unbatched={unbatched}");
+        one_run(batched);
+        assert!(batched < unbatched);
+    }
+
+    #[test]
+    fn singular_ops_do_not_park_title_across_calls() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let list = crate::list::test_list(true, std::ptr::null());
+        with_lock_batch(true, || {
+            let before = title_lock_takes();
+            for i in 0..8u32 {
+                root_table(list, false, 0, 0xB200_0000 + u64::from(i) * 32);
+            }
+            let takes = title_lock_takes() - before;
+            // One take per COM-style call: no cross-call hold.
+            assert!(takes >= 8, "takes={takes}");
+        });
+    }
+
+    #[test]
+    fn finish_list_ends_an_open_list_run() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let list = crate::list::test_list(true, std::ptr::null());
+        with_lock_batch(true, || {
+            let before = title_lock_takes();
+            with_held_run(RunKind::List(list as usize), Metric::HoldList, || {
+                for i in 0..8u32 {
+                    root_table(list, false, 0, 0xB100_0000 + u64::from(i) * 32);
+                }
+                finish_list(list);
+                root_table(list, false, 0, 0xB100_0000);
+            });
+            // finish_list ends the run; the root_table inside the closure after it takes again,
+            // plus the outer with_held_run take → at least 2.
+            assert!(title_lock_takes() - before >= 2);
+        });
     }
 }
 

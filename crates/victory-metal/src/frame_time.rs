@@ -368,11 +368,9 @@ fn guest_host_leave(hold_ns: u64) {
             return;
         }
         if n == 1 {
+            TOTAL.add(Metric::GuestHost, hold_ns);
             if GUEST_DEPTH.get() > 0 {
-                TOTAL.add(Metric::GuestHost, hold_ns);
                 GUEST_PURE.set(Some(Instant::now()));
-            } else {
-                TOTAL.add(Metric::GuestHost, hold_ns);
             }
         }
         h.set(n - 1);
