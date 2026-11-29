@@ -4523,6 +4523,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Fingerprint of a submission's recorded commands (prep identity, not GPU-side bytes).
+    /// Covers every field `prep` reads so a false match cannot reuse blit/draw Prep for different
+    /// addresses, roots, or targets (that left memory waits unmet and Signals stuck in the FIFO).
     fn encode_stream_fingerprint(lists: &[&NativeList<B>]) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4537,18 +4539,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heaps,
                         groups,
                         threads,
-                        ..
+                        indirect,
+                        count,
+                        records,
                     } => {
                         0u8.hash(&mut h);
                         Rc::as_ptr(pso).hash(&mut h);
                         groups.hash(&mut h);
                         threads.hash(&mut h);
+                        indirect.hash(&mut h);
+                        count.hash(&mut h);
+                        records.hash(&mut h);
                         Self::hash_heaps(&mut h, heaps);
                         Self::hash_roots(&mut h, root);
                     }
                     Cmd::Draw {
                         pso,
                         binding,
+                        topology,
                         root,
                         heaps,
                         targets,
@@ -4556,7 +4564,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         index,
                         state,
                         call,
-                        ..
+                        indirect,
+                        count,
+                        records,
                     } => {
                         1u8.hash(&mut h);
                         Rc::as_ptr(pso).hash(&mut h);
@@ -4564,10 +4574,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Some(b) => Rc::as_ptr(b).hash(&mut h),
                             None => 0usize.hash(&mut h),
                         }
+                        core::mem::discriminant(topology).hash(&mut h);
                         Self::hash_draw_state(&mut h, state);
                         Self::hash_draw_call(&mut h, call);
                         vertex.hash(&mut h);
                         index.hash(&mut h);
+                        indirect.hash(&mut h);
+                        count.hash(&mut h);
+                        records.hash(&mut h);
                         Self::hash_heaps(&mut h, heaps);
                         Self::hash_roots(&mut h, root);
                         targets.color.len().hash(&mut h);
@@ -4582,13 +4596,171 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             None => false.hash(&mut h),
                         }
                     }
-                    Cmd::Copy { .. }
-                    | Cmd::Fill { .. }
-                    | Cmd::CopyTexture { .. }
-                    | Cmd::CopyBufferToTexture { .. }
-                    | Cmd::CopyTextureToBuffer { .. } => 2u8.hash(&mut h),
-                    Cmd::Clear { .. } => 3u8.hash(&mut h),
-                    Cmd::Upscale { .. } => 4u8.hash(&mut h),
+                    Cmd::Copy { dst, src, len } => {
+                        2u8.hash(&mut h);
+                        dst.hash(&mut h);
+                        src.hash(&mut h);
+                        len.hash(&mut h);
+                    }
+                    Cmd::Fill { dst, len, value } => {
+                        3u8.hash(&mut h);
+                        dst.hash(&mut h);
+                        len.hash(&mut h);
+                        value.hash(&mut h);
+                    }
+                    Cmd::CopyTexture {
+                        src,
+                        src_mip,
+                        src_slice,
+                        src_origin,
+                        size,
+                        dst,
+                        dst_mip,
+                        dst_slice,
+                        dst_origin,
+                    } => {
+                        4u8.hash(&mut h);
+                        Rc::as_ptr(src).hash(&mut h);
+                        src_mip.hash(&mut h);
+                        src_slice.hash(&mut h);
+                        src_origin.hash(&mut h);
+                        size.hash(&mut h);
+                        Rc::as_ptr(dst).hash(&mut h);
+                        dst_mip.hash(&mut h);
+                        dst_slice.hash(&mut h);
+                        dst_origin.hash(&mut h);
+                    }
+                    Cmd::CopyBufferToTexture {
+                        src,
+                        len,
+                        row_pitch,
+                        slice_pitch,
+                        size,
+                        dst,
+                        dst_mip,
+                        dst_slice,
+                        dst_origin,
+                    } => {
+                        5u8.hash(&mut h);
+                        src.hash(&mut h);
+                        len.hash(&mut h);
+                        row_pitch.hash(&mut h);
+                        slice_pitch.hash(&mut h);
+                        size.hash(&mut h);
+                        Rc::as_ptr(dst).hash(&mut h);
+                        dst_mip.hash(&mut h);
+                        dst_slice.hash(&mut h);
+                        dst_origin.hash(&mut h);
+                    }
+                    Cmd::CopyTextureToBuffer {
+                        src,
+                        src_mip,
+                        src_slice,
+                        src_origin,
+                        size,
+                        dst,
+                        len,
+                        row_pitch,
+                        slice_pitch,
+                    } => {
+                        6u8.hash(&mut h);
+                        Rc::as_ptr(src).hash(&mut h);
+                        src_mip.hash(&mut h);
+                        src_slice.hash(&mut h);
+                        src_origin.hash(&mut h);
+                        size.hash(&mut h);
+                        dst.hash(&mut h);
+                        len.hash(&mut h);
+                        row_pitch.hash(&mut h);
+                        slice_pitch.hash(&mut h);
+                    }
+                    Cmd::Clear {
+                        color,
+                        depth,
+                        rects,
+                    } => {
+                        7u8.hash(&mut h);
+                        match color {
+                            Some((t, c)) => {
+                                true.hash(&mut h);
+                                Rc::as_ptr(t).hash(&mut h);
+                                for v in c {
+                                    v.to_bits().hash(&mut h);
+                                }
+                            }
+                            None => false.hash(&mut h),
+                        }
+                        match depth {
+                            Some((t, d, s)) => {
+                                true.hash(&mut h);
+                                Rc::as_ptr(t).hash(&mut h);
+                                match d {
+                                    Some(v) => {
+                                        true.hash(&mut h);
+                                        v.to_bits().hash(&mut h);
+                                    }
+                                    None => false.hash(&mut h),
+                                }
+                                s.hash(&mut h);
+                            }
+                            None => false.hash(&mut h),
+                        }
+                        match rects {
+                            Some(r) => {
+                                true.hash(&mut h);
+                                r.len().hash(&mut h);
+                                for rect in r.iter() {
+                                    rect.left.hash(&mut h);
+                                    rect.top.hash(&mut h);
+                                    rect.right.hash(&mut h);
+                                    rect.bottom.hash(&mut h);
+                                }
+                            }
+                            None => false.hash(&mut h),
+                        }
+                    }
+                    Cmd::Upscale {
+                        scaler,
+                        color,
+                        depth,
+                        motion,
+                        output,
+                        exposure,
+                        reactive,
+                        jitter,
+                        motion_scale,
+                        render,
+                        reset,
+                        pre_exposure,
+                        depth_reversed,
+                        auto_exposure,
+                    } => {
+                        8u8.hash(&mut h);
+                        scaler.hash(&mut h);
+                        Rc::as_ptr(color).hash(&mut h);
+                        Rc::as_ptr(depth).hash(&mut h);
+                        Rc::as_ptr(motion).hash(&mut h);
+                        Rc::as_ptr(output).hash(&mut h);
+                        match exposure {
+                            Some(t) => Rc::as_ptr(t).hash(&mut h),
+                            None => 0usize.hash(&mut h),
+                        }
+                        match reactive {
+                            Some(t) => Rc::as_ptr(t).hash(&mut h),
+                            None => 0usize.hash(&mut h),
+                        }
+                        for v in jitter {
+                            v.to_bits().hash(&mut h);
+                        }
+                        for v in motion_scale {
+                            v.to_bits().hash(&mut h);
+                        }
+                        render.hash(&mut h);
+                        reset.hash(&mut h);
+                        pre_exposure.to_bits().hash(&mut h);
+                        depth_reversed.hash(&mut h);
+                        auto_exposure.hash(&mut h);
+                    }
                 }
             }
         }
@@ -5183,7 +5355,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let timing = env_set!("VICTORY_SUBMIT_TIMING");
         let t0 = timing.then(std::time::Instant::now);
         // Peek before follow takes dirty: encode-replay only when the pool table is unchanged.
+        // Waits/signals are side effects the title depends on — never reuse prep across them
+        // (a skipped signal left the held FIFO stalled; run 960 incomplete-fence crash).
         let pool_clean = self.memory.dirty().is_empty();
+        let side_effect_free = waits.is_empty() && signals.is_empty();
         let stream_finger = Self::encode_stream_fingerprint(lists);
         let mut encode_cache: Option<(Vec<Prep<B>>, usize)> = None;
         let mut encode_ranges: Option<Vec<HeapRange>> = None;
@@ -5202,6 +5377,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.encode_replay
             && pool_clean
             && stream_direct
+            && side_effect_free
             && !lists.is_empty()
             && stream_finger != 0
             && stream_finger == self.last_encode_finger.get()
