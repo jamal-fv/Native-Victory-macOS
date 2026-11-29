@@ -315,7 +315,8 @@ fn run(access: Access, format: u32, mip: u32) -> Option<Vec<u32>> {
     let Pipe::Compute(pso) = t.compute_pipe(&cs, "volume") else {
         panic!("volume pipeline: {:?}", t.shaders)
     };
-    assert_eq!(pso.threads, [4, 4, 4]);
+    // Paired wave64: host flattens console [4,4,4] to 32 threads; dimensional ids rebuild from console flat.
+    assert_eq!(pso.threads, [32, 1, 1]);
     let mut l = NativeList::default();
     l.set_heaps(Some(&heap), Some(&sampler_heap));
     l.set_compute_pipeline(&pso);
