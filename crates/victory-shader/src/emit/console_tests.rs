@@ -344,3 +344,34 @@ fn v_dot4c_emits_byte_products_not_dot4_add() {
         "Dot4AddI8Packed must not appear in the DXIL"
     );
 }
+
+/// Lit pack bytes fold to i32 constants; a zero byte drops its mul/add.
+#[test]
+fn v_dot4c_folds_literal_pack_bytes() {
+    let vgpr = |n: u8| 256u32 + u32::from(n);
+    let vop1 = |op: u16, vdst: u8, src0: u16| {
+        0x7E00_0000 | u32::from(vdst) << 17 | u32::from(op) << 9 | u32::from(src0) & 0x1FF
+    };
+    // 0x0000_00FF → bytes (0xFF, 0, 0, 0); one live product.
+    let body = [
+        vop1(0x001, 1, 0xFF),
+        0x0000_00FF,
+        vop1(0x001, 2, 0xFF),
+        0x0102_0304,
+        vop1(0x001, 0, 128),
+        0x0d << 25 | 2 << 9 | vgpr(1),
+        vop1(0x001, 2, vgpr(0) as u16),
+    ];
+    let l = lower_body(&body, 64, false).expect("lower");
+    assert!(
+        !l.dxil
+            .windows(b"dot4AddPacked".len())
+            .any(|w| w == b"dot4AddPacked"),
+        "Dot4AddI8Packed must not appear"
+    );
+    let neg1 = (-1i32 as u32).to_le_bytes();
+    assert!(
+        l.dxil.windows(4).any(|w| w == neg1),
+        "sext(0xFF) as i32 -1 must appear as a folded constant"
+    );
+}
