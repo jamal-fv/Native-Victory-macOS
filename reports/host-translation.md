@@ -70,15 +70,32 @@ Honest limit: pooling cuts alloc churn on the coalesce path; it does **not** ski
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | quoted 1030 | 1030 | 268 | 158 | — | — | 100 | 17 | — | — | quote |
 | quoted 994 | 994 | — | 182.9 | 125.1 | 55.0 | — | 241 | 4602 | 9572 | quote |
-| after | TBD | | | | | | | | | |
+| after | **1202** | | | | | | | | | queued (quiet then lockf) |
+
+arm64 binary: `target-htrans-arm/.../victory` sha16 `5738411cd7a17b8e` @ `f6c3bc54` (+ report commit).
+
+Run **1200** aborted (foreign `wt-parenc` victory contended; binary-scoped kill of ours only). No world window.
 
 ### Pixel proof
 
 Offline present **320/320** cited from `reports/frame-trace-replay.md` (not re-captured).  
-Game frame dump: TBD vs prior same-pose (f250 / f2400).
+Game frame dump: pending `dumps/htrans-1202/f250` vs prior same-pose when 1202 finishes.
+
+## Honest floor (if host stays ≫ guest)
+
+Even with follow miss-dirty gone and ICB pooled:
+
+| residual under TITLE | ~ms (994 class) | Required for guest-scale |
+|---|---:|---|
+| prep / remirror | ~42 | persistent / change-only descriptors |
+| backend encode | ~20 | cross-frame ICB re-execute (not just pool) |
+| hold_sync | ~39 | further offlock / change-proportional textures |
+| hold_mirror | ~15 | persistent IR heaps |
+
+ICB pool + parallel encode alone cannot take 158 → 1.7; they address the ~20 ms encode term and alloc churn. The 93× is architectural re-translation.
 
 ## Status
 
-- **CONFIRMED:** breakdown from run 994 instrumentation; follow miss-dirty was O(views) with check=0; commits + unit tests green; Mac-native forms named above.
-- **ASSUMED:** follow early-out cuts ~follow ms on miss-dirty frames; ICB pool is neutral on host when ICB off, small encode win when on.
-- **BLOCKED:** whole-frame after numbers + pixel — build/measure under shared `game.lock` (see run dir when filled).
+- **CONFIRMED:** breakdown from run 994; follow miss-dirty O(views) with check=0; commits `329c100a` / `f6c3bc54`; unit tests green; arm64 binary built.
+- **ASSUMED:** follow early-out cuts ~follow ms on miss-dirty frames; ICB pool neutral on host with ICB off.
+- **BLOCKED:** after wall/host/hold_submit + pixel — run **1202** queued behind shared machine (`wt-parenc` held victory); fill table when `runs/1202/victory.log` completes.
