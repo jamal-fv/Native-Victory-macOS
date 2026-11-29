@@ -93,7 +93,8 @@ on `2a9c` AIR: `ashr` 15776, nonzero-`shl` 11832, `mul` 14858 → ≈ **M=16 ops
 
 - Unit: `console_tests` (incl. new `v_dot4c_emits_byte_products_not_dot4_add`) green.
 - Hanger probe vs half-slot baseline (`/tmp/trans-occ-after.tsv` → `/tmp/dot4-sweep-after.tsv`): **0 regressions**; 4 output hashes changed (`08ae`, `2a9c`, `53ec`, `6962`) — expected (dot IR). `603fc`/`983e` unchanged.
-- First-binds corpus sweep (4128) + present 320/320: **pending** (GPU / replay).
+- First-binds corpus (`/tmp/dot4-binds-{before,after}.tsv`, 4128): **0 regressions**; ok 3728 / refused 400 unchanged; 2667 output hashes changed (dot IR + `shl 0` elision in `select_bits`).
+- Present 320/320: **pending** (replay on `perf/frame-trace-replay`).
 
 ## Commits
 
