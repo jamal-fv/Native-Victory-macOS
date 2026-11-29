@@ -213,68 +213,94 @@ fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Opt
     r
 }
 
-fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
-    if FAILED.load(Ordering::Relaxed) { return None; }
-    let mut guard = lock().kind(kind);
-    if guard.is_none() {
-        if FAILED.load(Ordering::Relaxed) {
-            return None;
-        }
-        match Metal::new() {
-            Ok(metal) => {
-                let console = crate::console::current();
-                let (gpu_optimal, standard) = console.title_memory();
-                let budget =
-                    super::textures::texture_budget(std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
-                let suggested = super::textures::suggested_texture_budget(
-                    metal.recommended_working_set(),
-                    (gpu_optimal + standard) as u64,
-                );
-                tracing::info!(
-                    console = console.name(),
-                    title_memory_mib = (gpu_optimal + standard) / (1 << 20),
-                    recommended_working_set_mib = metal.recommended_working_set() / (1 << 20),
-                    texture_budget_mib = budget >> 20,
-                    suggested_texture_budget_mib = suggested >> 20,
-                    "native host: Metal"
-                );
-                let mut title = Title::new(metal, pools().clone());
-                title.set_texture_budget(budget);
-                *guard = Some(Shared(title));
-                start_timer();
-            }
-            Err(e) => {
-                FAILED.store(true, Ordering::Relaxed);
-                tracing::warn!(error = %e, "no native host GPU");
-                return None;
-            }
-        }
-    }
-    guard.as_mut().map(|t| {
-        TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
-        // Pending mirrors are drained only at list end / submit / soft limit — not on every
-        // TITLE take (that starved the GPU: a submit waited while another take drained the queue).
-        let r = f(&mut t.0);
-        TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-        r
-    })
+/// Soft release after this many ops so one thread does not keep TITLE forever.
+const RUN_OP_LIMIT: usize = 256;
+
+/// Target of a held TITLE run: consecutive mirrors, or consecutive ops on one list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Mirror,
+    List(usize),
+}
+
+struct HeldRun {
+    guard: TitleGuard,
+    kind: RunKind,
+    ops: usize,
 }
 
 thread_local! {
     static TITLE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LOCK_BATCH_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static HELD_RUN: std::cell::RefCell<Option<HeldRun>> = const { std::cell::RefCell::new(None) };
+    static HELD_TITLE: std::cell::Cell<*mut MetalTitle> = const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
-/// Pending device mirrors coalesced under the next TITLE take (`VICTORY_LOCK_BATCH`, default on).
-static PENDING_MIRRORS: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+fn ensure_title(guard: &mut TitleGuard) -> bool {
+    if guard.is_some() {
+        return true;
+    }
+    if FAILED.load(Ordering::Relaxed) {
+        return false;
+    }
+    match Metal::new() {
+        Ok(metal) => {
+            let console = crate::console::current();
+            let (gpu_optimal, standard) = console.title_memory();
+            let budget =
+                super::textures::texture_budget(std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
+            let suggested = super::textures::suggested_texture_budget(
+                metal.recommended_working_set(),
+                (gpu_optimal + standard) as u64,
+            );
+            tracing::info!(
+                console = console.name(),
+                title_memory_mib = (gpu_optimal + standard) / (1 << 20),
+                recommended_working_set_mib = metal.recommended_working_set() / (1 << 20),
+                texture_budget_mib = budget >> 20,
+                suggested_texture_budget_mib = suggested >> 20,
+                "native host: Metal"
+            );
+            let mut title = Title::new(metal, pools().clone());
+            title.set_texture_budget(budget);
+            **guard = Some(Shared(title));
+            start_timer();
+            true
+        }
+        Err(e) => {
+            FAILED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "no native host GPU");
+            false
+        }
+    }
+}
 
-/// Soft flush size for singular `mirror` when no list-end/submit drain has run yet.
-/// Keeps view-creation bursts off the submit path so the GPU is not left idle behind a backlog.
-const MIRROR_BATCH_LIMIT: usize = 256;
-
-/// Soft flush size for deferred list ops (`root_table` / `dispatch`).
-/// Prefer draining on the next `with_list` for the same list (same TITLE take as the caller).
-const LIST_BATCH_LIMIT: usize = 256;
+fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
+    if FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let live = HELD_TITLE.get();
+    if !live.is_null() {
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        // SAFETY: pointer set only for the duration of run_with_guard on this thread.
+        let r = f(unsafe { &mut *live });
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        return Some(r);
+    }
+    // Reuse a held run's TITLE so a nested/intervening take cannot deadlock.
+    let reused = HELD_RUN.with(|cell| cell.borrow_mut().take());
+    if let Some(mut held) = reused {
+        held.guard.kind = kind;
+        let r = run_with_guard(&mut held.guard, f);
+        HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
+        return r;
+    }
+    let mut guard = lock().kind(kind);
+    if !ensure_title(&mut guard) {
+        return None;
+    }
+    run_with_guard(&mut guard, f)
+}
 
 fn lock_batch_on() -> bool {
     if let Some(v) = LOCK_BATCH_OVERRIDE.get() {
@@ -289,29 +315,94 @@ pub(crate) fn with_lock_batch<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let prev = LOCK_BATCH_OVERRIDE.replace(Some(on));
     let r = f();
     LOCK_BATCH_OVERRIDE.set(prev);
+    end_held_run();
     r
 }
 
-fn drain_pending_mirrors_into(t: &mut MetalTitle) {
-    let batch = {
-        let mut pending = PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.is_empty() {
-            return;
-        }
-        std::mem::take(&mut *pending)
-    };
-    frame_time::count(Metric::MirrorBatches, 1);
-    for (handle, placement) in batch {
-        mirror_in(t, handle, placement);
-    }
+/// Release a held TITLE run (end of list, submit, tests, soft limit).
+pub(crate) fn end_held_run() {
+    HELD_RUN.with(|h| {
+        *h.borrow_mut() = None;
+    });
 }
 
-/// Force any coalesced mirrors onto the host (list end, submit/commit, soft limit, tests).
-pub(crate) fn flush_pending_mirrors() {
-    if PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        return;
+fn end_held_run_if(kind: RunKind) {
+    HELD_RUN.with(|h| {
+        let end = h.borrow().as_ref().is_some_and(|r| r.kind == kind);
+        if end {
+            *h.borrow_mut() = None;
+        }
+    });
+}
+
+fn run_with_guard<R>(guard: &mut TitleGuard, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
+    guard.as_mut().map(|t| {
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        HELD_TITLE.set(&mut t.0 as *mut MetalTitle);
+        let r = f(&mut t.0);
+        HELD_TITLE.set(std::ptr::null_mut());
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        r
+    })
+}
+
+/// Take or continue a TITLE run for `kind`, applying `f` immediately under that one take.
+fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
+    if !lock_batch_on() {
+        return with_title_kind(metric, f);
     }
-    let _ = with_title_kind(Metric::HoldMirror, |t| drain_pending_mirrors_into(t));
+    if FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    // Nested while a title pointer is already live on this thread.
+    let live = HELD_TITLE.get();
+    if !live.is_null() {
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        // SAFETY: pointer set only for the duration of run_with_guard on this thread.
+        let r = f(unsafe { &mut *live });
+        TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        return Some(r);
+    }
+    HELD_RUN.with(|cell| {
+        let need_new = match cell.borrow().as_ref() {
+            Some(h) if h.kind == kind && h.ops < RUN_OP_LIMIT => false,
+            _ => true,
+        };
+        if need_new {
+            *cell.borrow_mut() = None;
+            let mut guard = lock().kind(metric);
+            if !ensure_title(&mut guard) {
+                return None;
+            }
+            if matches!(kind, RunKind::Mirror) {
+                frame_time::count(Metric::MirrorBatches, 1);
+            }
+            *cell.borrow_mut() = Some(HeldRun { guard, kind, ops: 0 });
+        }
+        let mut held = cell.borrow_mut().take().expect("held run");
+        held.guard.kind = metric;
+        let r = run_with_guard(&mut held.guard, f);
+        held.ops = held.ops.saturating_add(1);
+        if held.ops < RUN_OP_LIMIT {
+            *cell.borrow_mut() = Some(held);
+        }
+        r
+    })
+}
+
+/// TITLE held across consecutive ops on the same list; list mutex taken per op.
+fn with_run_list<R>(
+    this: This,
+    metric: Metric,
+    f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
+) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    with_run_title(RunKind::List(this as usize), metric, |t| {
+        let mut list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+        f(t, &mut list)
+    })
 }
 
 /// Moves held work along and raises the title's copies of fence values as the GPU signals them
@@ -392,152 +483,22 @@ fn refresh(t: &mut MetalTitle) {
     }
 }
 
-/// Deferred list ops coalesced under one TITLE take per list (`VICTORY_LOCK_BATCH`).
-/// `this` is the list pointer as usize so the static queue is `Send` (title threads are serial per list).
-#[derive(Clone, Copy)]
-enum PendingListOp {
-    RootTable { this: usize, compute: bool, slot: u32, handle: u64 },
-    Dispatch { this: usize, x: u32, y: u32, z: u32 },
-}
-
-static PENDING_LIST: Mutex<Vec<PendingListOp>> = Mutex::new(Vec::new());
-
-fn pending_list_this(op: PendingListOp) -> This {
-    match op {
-        PendingListOp::RootTable { this, .. } | PendingListOp::Dispatch { this, .. } => this as This,
-    }
-}
-
-fn apply_pending_list_op(t: &mut MetalTitle, l: &mut MetalList, op: PendingListOp) {
-    match op {
-        PendingListOp::RootTable { compute, slot, handle, .. } => {
-            let Some((heap, index)) = heap_of(t, handle) else { return; };
-            if compute {
-                l.list.set_compute_root_table(slot as usize, &heap, index);
-            } else {
-                l.list.set_graphics_root_table(slot as usize, &heap, index);
-            }
-        }
-        PendingListOp::Dispatch { x, y, z, .. } => dispatch_in(t, l, x, y, z),
-    }
-}
-
-/// Take pending ops for `this`, leaving other lists' ops in order.
-fn take_pending_for(this: This) -> Vec<PendingListOp> {
-    if !lock_batch_on() || this.is_null() {
-        return Vec::new();
-    }
-    let key = this as usize;
-    let mut pending = PENDING_LIST.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.is_empty() {
-        return Vec::new();
-    }
-    let (mine, rest): (Vec<_>, Vec<_>) = pending.drain(..).partition(|op| pending_list_this(*op) as usize == key);
-    *pending = rest;
-    mine
-}
-
-/// Drain every pending list op (submit / soft limit): one TITLE take per distinct list run.
-fn flush_pending_list_ops() {
-    if !lock_batch_on() {
-        return;
-    }
-    let ops = {
-        let mut pending = PENDING_LIST.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.is_empty() {
-            return;
-        }
-        std::mem::take(&mut *pending)
-    };
-    let mut i = 0;
-    while i < ops.len() {
-        let this = pending_list_this(ops[i]);
-        let mut j = i + 1;
-        while j < ops.len() && pending_list_this(ops[j]) == this {
-            j += 1;
-        }
-        let run = ops[i..j].to_vec();
-        i = j;
-        if this.is_null() {
-            continue;
-        }
-        let _ = with_list_now(this, Vec::new(), |t, l| {
-            for op in run {
-                apply_pending_list_op(t, l, op);
-            }
-        });
-    }
-}
-
-fn push_list_op(op: PendingListOp) {
-    let flush = {
-        let mut pending = PENDING_LIST.lock().unwrap_or_else(|e| e.into_inner());
-        pending.push(op);
-        pending.len() >= LIST_BATCH_LIMIT
-    };
-    if flush {
-        flush_pending_list_ops();
-    }
-}
-
-/// Drain pending list ops for `lists` (one take each) then all pending mirrors — before submit.
-fn flush_pending_for_submit(lists: &[This]) {
-    if !lock_batch_on() {
-        return;
-    }
-    for &l in lists.iter().filter(|l| !l.is_null()) {
-        let mine = take_pending_for(l);
-        if mine.is_empty() {
-            continue;
-        }
-        let _ = with_list_now(l, mine, |_, _| ());
-    }
-    // Any other lists' deferred ops (not in this submit) stay queued; mirrors must be visible.
-    flush_pending_mirrors();
-}
-
-/// End of list recording (`Close`): apply that list's deferred ops now so ExecuteCommandLists
-/// does not hold TITLE draining a backlog while the GPU idles. Mirrors flush at submit/soft-limit
-/// (not every Close — Close is frequent and must stay light).
+/// End of list recording (`Close`): release a held TITLE run for this list.
 pub(crate) fn finish_list(this: This) {
-    if this.is_null() || !lock_batch_on() {
+    if this.is_null() {
         return;
     }
-    let mine = take_pending_for(this);
-    if mine.is_empty() {
-        return;
-    }
-    let _ = with_list_now(this, mine, |_, _| ());
+    end_held_run_if(RunKind::List(this as usize));
 }
 
 /// Runs `f` on the native host and a title list's recording.
-/// Pending root_table/dispatch for this list are applied in the same TITLE take as `f`.
+/// With `VICTORY_LOCK_BATCH`, consecutive calls for the same list share one TITLE take.
 #[track_caller]
 pub(crate) fn with_list<R>(
     this: This,
     f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
 ) -> Option<R> {
-    if this.is_null() {
-        return None;
-    }
-    let mine = take_pending_for(this);
-    with_list_now(this, mine, f)
-}
-
-#[track_caller]
-fn with_list_now<R>(
-    this: This,
-    pending: Vec<PendingListOp>,
-    f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
-) -> Option<R> {
-    with_title_kind(Metric::HoldList, |t| {
-        let list = crate::list::native(this);
-        let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
-        for op in pending {
-            apply_pending_list_op(t, &mut list, op);
-        }
-        f(t, &mut list)
-    })
+    with_run_list(this, Metric::HoldList, f)
 }
 
 /// Only operations which cannot clone/drop an Rc or touch the host may use this helper.
@@ -562,9 +523,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if env_set!("VICTORY_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
-    // Drain coalesced work immediately before submit so the GPU is not left idle waiting for a
-    // later TITLE take (list end should have drained already; this catches the rest).
-    flush_pending_for_submit(lists);
+    // Ops already applied under held runs; release this thread's hold before submit takes TITLE.
+    end_held_run();
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     static ORDER: Mutex<()> = Mutex::new(());
@@ -618,19 +578,6 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         }
     }
     with_title_kind(Metric::HoldSubmit, |t| {
-        // Last chance before commit: apply anything queued since the pre-ORDER flush.
-        drain_pending_mirrors_into(t);
-        for &l in lists.iter().filter(|l| !l.is_null()) {
-            let pending = take_pending_for(l);
-            if pending.is_empty() {
-                continue;
-            }
-            let list = crate::list::native(l);
-            let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
-            for op in pending {
-                apply_pending_list_op(t, &mut list, op);
-            }
-        }
         // What the GPU drew, cleared or wrote through views is no longer filled from title
         // memory, which the title changes under its render targets (noise uploaded over them).
         let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1483,21 +1430,10 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 }
 
 /// The title created a view (`placement`) or copied an existing descriptor to `handle`.
-/// `VICTORY_LOCK_BATCH` (default on) queues handles and drains them under the next TITLE take.
+/// `VICTORY_LOCK_BATCH` (default on) holds TITLE across consecutive mirrors and applies each immediately.
 pub(crate) fn mirror(handle: u64, placement: bool) {
     let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
-    if !lock_batch_on() {
-        with_title_kind(Metric::HoldMirror, |t| mirror_in(t, handle, placement));
-        return;
-    }
-    let flush = {
-        let mut pending = PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
-        pending.push((handle, placement));
-        TITLE_DEPTH.with(|d| d.get()) == 0 && pending.len() >= MIRROR_BATCH_LIMIT
-    };
-    if flush {
-        flush_pending_mirrors();
-    }
+    with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_in(t, handle, placement));
 }
 
 /// One acquisition for every destination of one CopyDescriptors call. Byte copies themselves
@@ -2360,11 +2296,7 @@ fn dispatch_in(t: &mut MetalTitle, l: &mut MetalList, x: u32, y: u32, z: u32) {
 }
 
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
-    if lock_batch_on() {
-        push_list_op(PendingListOp::Dispatch { this: this as usize, x, y, z });
-        return;
-    }
-    with_list(this, |t, l| dispatch_in(t, l, x, y, z));
+    with_run_list(this, Metric::HoldList, |t, l| dispatch_in(t, l, x, y, z));
 }
 
 /// Encoded mesh dispatches and refused dispatches (over limit, conversion, no pipeline).
@@ -3993,11 +3925,7 @@ pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
 }
 
 pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
-    if lock_batch_on() {
-        push_list_op(PendingListOp::RootTable { this: this as usize, compute, slot, handle });
-        return;
-    }
-    with_list(this, |t, l| {
+    with_run_list(this, Metric::HoldList, |t, l| {
         let Some((heap, index)) = heap_of(t, handle) else {
             return;
         };
@@ -4503,6 +4431,7 @@ pub(crate) fn reset_list(this: This) {
 
 /// Drops a list object, whose `Rc`s must be dropped under the lock.
 pub(crate) fn locked<R>(f: impl FnOnce() -> R) -> R {
+    end_held_run();
     let mut f = Some(f);
     match with_title(|_| (f.take().expect("once"))()) {
         Some(r) => r,
@@ -4528,22 +4457,33 @@ impl<F: FnMut()> Drop for Defer<F> {
 mod lock_batch_tests {
     use super::*;
 
+    /// Serialize: TITLE_TAKES is process-global and the timer shares it.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn recorded_handles(n: usize) -> (Vec<u32>, Vec<u64>) {
         let mut words = vec![0u32; n * 8];
         let start = words.as_mut_ptr() as u64;
         let handles: Vec<u64> = (0..n).map(|i| start + (i * 32) as u64).collect();
-        // `record` also mirrors; settle that setup under one take so the test counts only its own calls.
         with_lock_batch(true, || {
             for &h in &handles {
                 crate::descriptor::record(h, crate::descriptor::View::Constant(0x7000_0000, 256));
             }
-            flush_pending_mirrors();
+            end_held_run();
         });
         (words, handles)
     }
 
+    fn one_run(takes: u64) {
+        // Timer refresh may add one take during the window.
+        assert!(takes >= 1 && takes <= 2, "expected one TITLE run take, got {takes}");
+    }
+
     #[test]
-    fn coalesced_mirrors_take_one_title_lock_for_many_handles() {
+    fn consecutive_mirrors_share_one_title_take() {
+        let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
         let (_keep, handles) = recorded_handles(64);
@@ -4559,17 +4499,17 @@ mod lock_batch_tests {
             for &h in &handles {
                 mirror(h, true);
             }
-            flush_pending_mirrors();
+            end_held_run();
             title_lock_takes() - before
         });
-        // Timer refresh can add a take while the unbatched loop runs.
         assert!(unbatched >= 64, "unbatched={unbatched}");
-        assert_eq!(batched, 1, "one TITLE take drains many pending mirrors");
+        one_run(batched);
         assert!(batched < unbatched);
     }
 
     #[test]
-    fn coalesced_root_tables_take_one_list_lock_for_a_run() {
+    fn consecutive_root_tables_share_one_title_take() {
+        let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
         let list = crate::list::test_list(true, std::ptr::null());
@@ -4586,63 +4526,48 @@ mod lock_batch_tests {
             for i in 0..n {
                 root_table(list, false, 0, 0xB000_0000 + u64::from(i) * 32);
             }
-            flush_pending_list_ops();
+            end_held_run();
             title_lock_takes() - before
         });
-        // Timer / parallel tests share TITLE; require a clear batching win, not an exact take count.
         assert!(unbatched >= u64::from(n), "unbatched={unbatched}");
-        assert!(batched < unbatched / 4, "batched={batched} unbatched={unbatched}");
+        one_run(batched);
+        assert!(batched < unbatched);
     }
 
     #[test]
-    fn finish_list_drains_pending_before_submit() {
+    fn finish_list_releases_held_run_for_that_list() {
+        let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
         let list = crate::list::test_list(true, std::ptr::null());
         with_lock_batch(true, || {
+            let before = title_lock_takes();
             for i in 0..16u32 {
                 root_table(list, false, 0, 0xB200_0000 + u64::from(i) * 32);
             }
-            assert!(
-                PENDING_LIST
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .any(|op| pending_list_this(*op) == list)
-            );
+            one_run(title_lock_takes() - before);
             finish_list(list);
-            assert!(
-                PENDING_LIST
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .all(|op| pending_list_this(*op) != list),
-                "this list's pending must be empty after finish_list"
-            );
+            let mid = title_lock_takes();
+            root_table(list, false, 0, 0xB200_0000);
+            end_held_run();
+            one_run(title_lock_takes() - mid);
         });
     }
 
     #[test]
-    fn with_list_drains_that_lists_pending_in_the_same_title_take() {
+    fn with_list_continues_the_same_list_run() {
+        let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
         let list = crate::list::test_list(true, std::ptr::null());
         with_lock_batch(true, || {
+            let before = title_lock_takes();
             for i in 0..16u32 {
                 root_table(list, false, 0, 0xB100_0000 + u64::from(i) * 32);
             }
-            let before = title_lock_takes();
-            // A later with_list for the same list must apply the pending ops without a soft flush.
             let _ = with_list(list, |_, _| ());
-            let takes = title_lock_takes() - before;
-            assert!(takes >= 1);
-            assert!(
-                PENDING_LIST
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .all(|op| pending_list_this(*op) != list)
-            );
+            end_held_run();
+            one_run(title_lock_takes() - before);
         });
     }
 }
