@@ -1202,27 +1202,22 @@ impl<'a> Lower<'a> {
             let fits = x.narrow_waves && (synced || lanes <= 32);
             if host32 {
                 // Paired form (`lower/paired.rs`): one host wave per console wave, two console
-                // lanes a thread. Lockstep; LDS-free console flow; and the froxel class: one
-                // console wave, 1-D group, LDS-free, no console-lane ops, no mask-as-lane-data
-                // (EXEC bounds + ALU only). Broader LDS-free pairing breaks split_wave mask
-                // joins (`v_cndmask` of a mask is not `console_lanes` but twin scalar+mirror
-                // unifies them), 3-D groups ([4,4,4]→flat), and multi-wave atomics. Synchronized
-                // / communicating stay on halves. Descriptor gaps fall back in `emit_kept`.
+                // lanes a thread. Lockstep; LDS-free console flow; and the one-wave LDS-free
+                // EXEC+ALU class (froxel and its 2-D/3-D siblings: host_threads flatten to
+                // [lanes/2,1,1]; thread ids rebuild from console flat via `s.threads`). Mask
+                // joins (`v_cndmask` of a mask), multi-wave atomics, and LDS stay off this
+                // clause. Synchronized / communicating stay on halves. Descriptor gaps fall
+                // back in `emit_kept`.
                 let lds_free = s.lds_dwords == 0;
                 let mask_lane_data = insts().any(|i| reads_mask_as_data_with(x.st, i, true));
-                let froxel = lds_free
-                    && one_wave
-                    && cs.threads[1] == 1
-                    && cs.threads[2] == 1
-                    && !console_lanes
-                    && !mask_lane_data;
+                let one_wave_alu = lds_free && one_wave && !console_lanes && !mask_lane_data;
                 paired = x.paired_waves
                     && lanes.is_multiple_of(64)
                     && !synchronized
                     && (x.st.paired
                         || x.st.lockstep
                         || (console_cf && lds_free)
-                        || froxel);
+                        || one_wave_alu);
                 if paired {
                     s.host_threads = Some([lanes / 2, 1, 1]);
                 }
