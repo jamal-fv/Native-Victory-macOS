@@ -3307,7 +3307,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                (runs, true)
+                // Empty: nothing told — full scan (missed writers or a quiet interval).
+                if runs.is_empty() {
+                    self.remirror_visit_ranges(table, dependencies, h.start, step)
+                } else {
+                    (runs, true)
+                }
             } else {
                 self.remirror_visit_ranges(table, dependencies, h.start, step)
             };
