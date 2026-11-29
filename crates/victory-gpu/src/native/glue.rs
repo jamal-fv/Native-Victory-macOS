@@ -581,9 +581,19 @@ pub(super) fn timer_backoff_ms(prev: u64) -> u64 {
 }
 
 fn refresh(t: &mut MetalTitle) -> bool {
-    let pumped = {
+    // Fences first; TimerPump/host.execute only when a queue still holds work.
+    let mut fences_moved = false;
+    {
+        let _fences = Timer::new(Metric::TimerFences);
+        for (fence, value) in t.completed() {
+            fences_moved |= crate::fence::sync_host_changed(fence as This, value);
+        }
+    }
+    let pumped = if t.holds() {
         let _pump = Timer::new(Metric::TimerPump);
         t.pump()
+    } else {
+        false
     };
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
@@ -617,14 +627,8 @@ fn refresh(t: &mut MetalTitle) -> bool {
             }
         }
     }
-    let mut fences_moved = false;
-    {
-        let _fences = Timer::new(Metric::TimerFences);
-        for (fence, value) in t.completed() {
-            fences_moved |= crate::fence::sync_host_changed(fence as This, value);
-        }
-    }
-    pumped || fences_moved
+    // Fence-only wakes must not keep the 1 ms poll; hold_timer is host.execute under TITLE.
+    pumped || (fences_moved && t.holds())
 }
 
 /// End of list recording (`Close`): release a held TITLE run for this list.
