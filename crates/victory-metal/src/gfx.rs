@@ -4261,6 +4261,8 @@ impl Metal {
             i = end;
         }
         let icb_on = self.indirect_commands;
+        let replay = std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0");
+        let mut last_pso = None;
         let mut j = 0;
         while j < work.len() {
             let d = work[j];
@@ -4283,6 +4285,7 @@ impl Metal {
                     attached_heaps,
                 )
                 .inspect_err(|_| e.endEncoding())?;
+                last_pso = None;
                 j = run_end;
                 continue;
             }
@@ -4290,7 +4293,11 @@ impl Metal {
                 let id = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32;
                 self.cb_pipes.borrow_mut().push((id, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
             }
-            e.setComputePipelineState(&d.pipeline.0);
+            let pso = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            if !replay || last_pso != Some(pso) {
+                e.setComputePipelineState(&d.pipeline.0);
+                last_pso = Some(pso);
+            }
             for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
                 self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
             }
@@ -4816,6 +4823,8 @@ impl Metal {
         );
         let mut depth_set = false;
         let mut default_depth = None;
+        let replay = std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0");
+        let mut last_pso = None;
         for (k, d) in rp.draws.iter().enumerate() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
@@ -4844,7 +4853,11 @@ impl Metal {
                 e.endEncoding();
                 return Err("rectangle output expansion requires a non-indexed draw".into());
             }
-            e.setRenderPipelineState(&d.pipeline.pso);
+            let pso = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize;
+            if !replay || last_pso != Some(pso) {
+                e.setRenderPipelineState(&d.pipeline.pso);
+                last_pso = Some(pso);
+            }
             e.setCullMode(d.pipeline.cull);
             let r = &d.pipeline.raster;
             e.setFrontFacingWinding(if r.front_ccw {
