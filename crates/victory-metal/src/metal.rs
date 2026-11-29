@@ -88,7 +88,7 @@ pub struct Metal {
     pub(crate) icb_cmds: std::cell::Cell<u64>,
     /// Queue for GPU detile blits (`upload_texture_runs`).
     pub(crate) blit_q: std::cell::OnceCell<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
-    /// Open detile command buffer: encode many uploads, wait once in `flush_texture_uploads`.
+    /// Open detile command buffer: encode many uploads; `flush_texture_uploads` commits (no CPU wait).
     pub(crate) blit_cb: std::cell::RefCell<
         Option<(
             Retained<ProtocolObject<dyn MTLCommandBuffer>>,
@@ -97,6 +97,14 @@ pub struct Metal {
     >,
     /// Wrappers kept until the open blit CB completes.
     pub(crate) blit_keep: std::cell::RefCell<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>,
+    /// Last committed detile CB (CPU wait in `finish_texture_uploads` for tests/copy-back).
+    pub(crate) blit_last: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
+    /// Shared event: detile CB signals, title CB waits (`await_texture_uploads`).
+    pub(crate) blit_event: std::cell::OnceCell<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
+    /// Next signal value for `blit_event` (0 = nothing pending for title wait).
+    pub(crate) blit_signal: std::cell::Cell<u64>,
+    /// Value the next title CB must wait for (0 = none).
+    pub(crate) blit_wait: std::cell::Cell<u64>,
 }
 
 /// The most passes of a submission in one command buffer unless `VICTORY_PASSES_PER_BUFFER` says
@@ -542,6 +550,10 @@ impl Metal {
             blit_q: Default::default(),
             blit_cb: Default::default(),
             blit_keep: Default::default(),
+            blit_last: Default::default(),
+            blit_event: Default::default(),
+            blit_signal: Default::default(),
+            blit_wait: Default::default(),
         })
     }
 

@@ -346,8 +346,13 @@ pub trait ResourceBackend: ComputeBackend {
         }
         self.upload_texture(tex, mip, slice, &linear, row_pitch, slice_pitch);
     }
-    /// Finish GPU texture uploads queued by [`Self::upload_texture_runs`] (no-op default).
+    /// Commit GPU texture uploads queued by [`Self::upload_texture_runs`] (no-op default).
+    /// Does not CPU-wait; title command buffers GPU-wait via [`Self::await_texture_uploads`].
     fn flush_texture_uploads(&self) {}
+    /// CPU-wait for flushed GPU texture uploads (tests / copy-back). Default no-op.
+    fn finish_texture_uploads(&self) {}
+    /// Encode a GPU wait for flushed texture uploads onto a pending title submit (Metal).
+    fn await_texture_uploads(&self) {}
     fn read_texture(
         &self,
         tex: &Self::Texture,

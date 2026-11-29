@@ -713,6 +713,35 @@ fn probe_needed(
     false
 }
 
+/// Pool / write-watch already prove the title range changed (or is first upload). The content
+/// hash exists only to *detect* that; when the dirty oracle is live, prepare skips the read.
+fn dirty_proven(
+    dirty: &super::memory::DirtyRanges,
+    skip: &super::change_proportional::TextureSkip,
+    key: usize,
+    base: usize,
+    size: usize,
+    first_upload: bool,
+) -> bool {
+    first_upload || probe_needed(dirty, skip, key, base, size)
+}
+
+/// Stamp used as `last`/`seen` when prepare uploads from a dirty-proven GPU wrap without hashing.
+/// Scanner skip-clean (pool/write) stops re-dirty loops against this non-content id.
+fn dirty_upload_stamp(key: usize, serial: u64, uploads: u64) -> ContentHash {
+    ContentHash(
+        0xD1B7_4554_u64.wrapping_mul(0x9E37_79B1_85EB_CA87) ^ (key as u64).rotate_left(17),
+        serial.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ uploads.wrapping_mul(0x1656_67B1_19E3_779F),
+    )
+}
+
+/// Whether prepare can skip the CPU read+hash: dirty oracle or scanner `seen` already proves
+/// change, and the GPU wrap path does not need the tiled bytes. Floor (must hash): flag off,
+/// DXGI 115, no pool resolve, CPU detile.
+fn can_skip_hash_read(format: u32, wrap: bool) -> bool {
+    texture_dirty_on() && gpu_detile_on() && format != 115 && wrap
+}
+
 /// One mip/slice to copy from a wrapped tiled buffer (`Layout::runs`).
 struct GpuLevel {
     mip: usize,
@@ -1196,6 +1225,8 @@ fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
 
 /// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
 /// it, and marks those that changed since they were last read whole.
+/// With `VICTORY_TEXTURE_DIRTY`: pool/write dirty ⇒ mark dirty with no hash; clean ⇒ skip;
+/// residual in-place writes (no write oracle) still hash — the named must-hash floor.
 fn scan_round(watched: &Watched, buf: &mut [u8]) {
     let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
         let Watch { entries, pools, seen, partial, epoch, .. } = w;
@@ -1205,8 +1236,29 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
         epoch.retain(|k, _| entries.contains_key(k));
         entries.iter().map(|(&k, &v)| (k, v)).collect()
     });
+    let pool_dirty = texture_dirty_on()
+        .then(|| watch_in(watched, |w| w.pools.values().next().map(|p| p.dirty())))
+        .flatten();
+    let write_skip = texture_dirty_on().then(super::change_proportional::TextureSkip::capture);
     for &(key, entry) in &list {
         let (at, size, target, _) = entry;
+        if let (Some(dirty), Some(skip)) = (&pool_dirty, &write_skip) {
+            let end = at.saturating_add(size);
+            let pool_hit = dirty.overlaps(at, end);
+            let write_hit = skip.active() && !skip.skip_clean(key, at, size);
+            if pool_hit || write_hit {
+                watch_in(watched, |w| {
+                    if w.entries.get(&key) == Some(&entry) {
+                        w.dirty.insert(key);
+                    }
+                });
+                continue;
+            }
+            if skip.active() {
+                continue; // write oracle: clean ⇒ no read/hash
+            }
+            // No write oracle + pool-clean: hash residual in-place writes (must-hash floor).
+        }
         // What it is compared with; `None` (skipped) if it was released since the list.
         let known = |w: &Watch| {
             (w.entries.get(&key) == Some(&entry))
@@ -3230,17 +3282,29 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     pub(super) fn jobs(&self, keys: Vec<usize>) -> Vec<Job> {
         let pools = self.host.memory();
+        let pool_dirty = texture_dirty_on().then(|| pools.dirty());
+        let write_skip = texture_dirty_on().then(super::change_proportional::TextureSkip::capture);
+        let seen = watch(|w| {
+            keys.iter()
+                .filter_map(|k| w.seen.get(k).copied().map(|h| (*k, h)))
+                .collect::<HashMap<_, _>>()
+        });
         let job = |key| {
             let t = self.textures.get(&key)?;
             // Depth-stencil memory is not laid out as the host's texels are (`realize`).
             if t.info.desc().is_some_and(|d| d.format.is_depth()) || t.kept_from_memory() {
                 return None;
             }
+            let at = t.info.memory as usize;
+            let proven = match (&pool_dirty, &write_skip) {
+                (Some(d), Some(s)) => dirty_proven(d, s, key, at, t.info.size, t.last.is_none()),
+                _ => t.last.is_none(),
+            };
             Some(Job {
                 key,
                 serial: t.serial,
                 pools: pools.clone(),
-                memory: t.info.memory as usize,
+                memory: at,
                 size: t.info.size,
                 format: t.info.format,
                 dimension: t.info.dimension,
@@ -3249,6 +3313,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 uploaded_mips: t.uploaded_mips,
                 partial: t.partial,
                 skip: t.dropped,
+                uploads: t.uploads,
+                dirty_proven: proven,
+                seen_hash: seen.get(&key).copied(),
             })
         };
         let out: Vec<Job> = keys.into_iter().filter_map(job).collect();
@@ -3480,6 +3547,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Bookkeep then upload under the caller's TITLE hold (tests / `sync_dirty`).
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
         let pending = self.sync_apply_bookkeep(prepared);
+        // Tests / locked sync path: CPU-wait GPU detile (title submit folds the wait instead).
+        self.host.backend.finish_texture_uploads();
         pending.run(&self.host.backend);
     }
 }
@@ -3661,6 +3730,11 @@ pub(super) struct Job {
     partial: bool,
     /// Top levels the host texture was made without ([`TextureInfo::dropped_levels`]).
     skip: usize,
+    uploads: u64,
+    /// Pool dirty / write-watch / first upload: content changed without a prepare hash.
+    dirty_proven: bool,
+    /// Scanner's last whole hash when it marked this key dirty (reuse; skip re-hash).
+    seen_hash: Option<ContentHash>,
 }
 
 /// What a [`Job`]'s memory held when [`prepare`] read it.
@@ -3713,8 +3787,48 @@ pub(super) fn batches(jobs: Vec<Job>) -> Vec<Vec<Job>> {
 impl Job {
     /// Reads its memory into `tiled` (kept from job to job: a fresh buffer each time maps and
     /// faults in new pages) and detiles it unless it is what the host texture holds.
+    /// Dirty-proven GPU wraps skip the read+hash: the dirty ranges *are* the change detection.
     fn read(&self, tiled: &mut Vec<u8>) -> Ready {
         let started = std::time::Instant::now();
+        let wrap = self
+            .pools
+            .resolve(self.memory as u64, self.size as u64)
+            .map(|(_, ptr)| ptr as usize);
+        let skip = can_skip_hash_read(self.format, wrap.is_some()).then(|| {
+            self.seen_hash
+                .filter(|&h| self.last != Some(h))
+                .or_else(|| {
+                    self.dirty_proven.then(|| {
+                        let mut s = dirty_upload_stamp(self.key, self.serial, self.uploads);
+                        if self.last == Some(s) {
+                            s.1 = s.1.wrapping_add(1);
+                        }
+                        s
+                    })
+                })
+        }).flatten();
+        if let Some(hash) = skip {
+            let gpu = detile_gpu_plan(
+                &self.layout,
+                self.dimension,
+                self.size,
+                self.uploaded_mips,
+                self.skip,
+            );
+            return Ready {
+                key: self.key,
+                serial: self.serial,
+                bytes: self.size,
+                hash,
+                memory: wrap.unwrap_or(self.memory),
+                probe: hash,
+                unreadable: false,
+                blank: false,
+                levels: None,
+                gpu: Some(gpu),
+                cost: [std::time::Duration::ZERO, std::time::Duration::ZERO, started.elapsed()],
+            };
+        }
         // Sampled before the whole read: a write between the two is then a change to the next
         // probe, not part of what it compares with.
         let probe = probe_hash(
@@ -3737,10 +3851,6 @@ impl Job {
         let changed = self.last != Some(hash);
         let addressable = self.layout.addressable();
         let blank = changed && addressable && is_all_zero(tiled);
-        let wrap = self
-            .pools
-            .resolve(self.memory as u64, self.size as u64)
-            .map(|(_, ptr)| ptr as usize);
         let (levels, gpu) = if !changed {
             (None, None)
         } else if blank && self.uploaded_mips == 0 {
@@ -4627,6 +4737,25 @@ mod tests {
     }
 
     #[test]
+    fn dirty_proven_range_is_always_uploaded_without_hash() {
+        use super::super::memory::DirtyRanges;
+        let dirty = DirtyRanges::Ranges(vec![(0x1000, 0x2000)]);
+        let skip = super::super::change_proportional::TextureSkip::from_parts(vec![1], vec![], 0x1000);
+        // Overlap ⇒ proven change ⇒ prepare must upload (never skip the key).
+        assert!(dirty_proven(&dirty, &skip, 1, 0x1800, 0x100, false));
+        assert!(can_skip_hash_read(56, true), "GPU wrap + dirty oracle skips the hash read");
+        assert!(!can_skip_hash_read(115, true), "DXGI 115 must still hash (nibble swap floor)");
+        assert!(!can_skip_hash_read(56, false), "no pool wrap must still hash");
+        // Clean range ⇒ not proven ⇒ do not schedule a hash read for change detection.
+        let clean = DirtyRanges::Ranges(vec![]);
+        assert!(!dirty_proven(&clean, &skip, 1, 0x3000, 0x100, false));
+        assert!(dirty_proven(&clean, &skip, 1, 0x3000, 0x100, true), "first upload always proven");
+        let a = dirty_upload_stamp(1, 2, 3);
+        let b = dirty_upload_stamp(1, 2, 4);
+        assert_ne!(a, b, "each upload stamp differs so changed stays true");
+    }
+
+    #[test]
     fn covered_clear_history_is_bounded_and_keeps_exemptions() {
         let mut h = CoveredHistory::default();
         assert!(h.may_cover(1, 2));
@@ -5195,6 +5324,7 @@ mod tests {
         .unwrap();
         let mem = [0x42u8; 256];
         let pools = PoolTable::default();
+        pools.test_dirty_full(); // schedule every key; dirty-skip is covered elsewhere
         let mut scratch = Vec::new();
         let probe = probe_hash(
             Some(&pools),
@@ -5644,7 +5774,9 @@ mod offlock_probe_tests {
     }
 
     fn fixture(memory: &[u8], count: usize) -> Title<Recording> {
-        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let pools = Arc::new(PoolTable::default());
+        pools.test_dirty_full(); // schedule every key; dirty-skip is covered elsewhere
+        let mut t = Title::new(Recording::default(), pools);
         for key in 0..count { t.textures.insert(key, tracked(memory, key)); }
         t.hot_keys = (0..count).collect();
         t
