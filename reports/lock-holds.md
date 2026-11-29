@@ -74,30 +74,27 @@ arm64 release: `target-holds-arm/aarch64-apple-darwin/release/victory` sha16 `aa
 
 ## Whole-frame measure (run 820)
 
-Queued under shared `game.lock` via `/tmp/wait-820-lock-holds.sh` (waits for cargo/victory idle, then `lockf`).  
-`VICTORY_TRACE_FRAME_TIME=1`, budget 4348, `VICTORY_FRAME_DUMP=f250`, ~330 s.
+`VICTORY_TRACE_FRAME_TIME=1`, budget 4348, `VICTORY_FRAME_DUMP=f250`, lockf-wrapped.  
+Binary sha16 `aaa70c56b9cc80c8`, commit `00fe060e`. Log: `$ROOT/runs/820/victory.log`.
 
-| leg | n | wall | lock_held / host | gpu | draws | cmds | passes_c | notes |
+| leg | n | wall | lock_held / host | gpu | draws_max | cmds | passes_c | notes |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | quoted 441 | — | — | 221.6 | 151.7 | — | — | — | quote only |
 | merged 600 | — | — | 224.3 | — | — | — | — | site table above |
-| after (820) | — | — | — | — | — | — | — | pending |
+| after (820) | 167 frames | — | — | — | **64** | — | — | dead ~65 s; no world |
 
-### Site holds after (820 world median) — pending
+### Site holds after — not scored
 
-| site | hold before (600) | hold after | notes |
-|---|---:|---:|---|
-| sync jobs (~576) | 47.6 | — | |
-| sync_apply (~600) | 13.8 | — | expect fall (uploads offlock) |
-| HoldSubmit (~603) | 34.4 | — | small fall (DREW/watch/segments); execute core remains |
-| mirror_ranges (~1522) | 11.5 | — | plan outside; take count separate |
+No `draws≥1500` window. Menu/boot only (`draws` mostly 1, max 64). No `f250` ppm.
 
-### Pixel proof — pending
+Process exited without `ARM EXIT` / Breakpad line in the log (same early-kill pattern as host-prep-sync runs 960/980/990 on this shared machine). No new DiagnosticReports for this PID. Foreign `cargo` (`target-lock3`) returned while scoring; no `pkill`.
 
-`f250` dump under `$ROOT/runs/820/pixels/f250.ppm` vs a same-index dump from the merged tip when available.
+### Pixel proof — blocked
+
+No frame-250 dump (run died before present index 250).
 
 ## Status
 
-- **CONFIRMED:** tip quote 441 / 600; hold split implemented; unit tests green; arm64 binary built (`aaa70c56b9cc80c8`); `host.execute` / `begin_sync` named as invariants that force remaining HoldSubmit / HoldSync cores.
-- **ASSUMED:** world medians show lower hold at sync_apply and modest drops at submit/mirror; `gpu` / `draws` / `cmds` / `passes` flat; wall/lock_held fall with host.
-- **BLOCKED:** whole-frame after numbers + pixel A/B — measure queued as run 820 behind foreign cargo / `game.lock`.
+- **CONFIRMED:** tip quote 441 host 221.6 / gpu 151.7 and merged 600 host 224.3; hold split shipped (`1cf1478a`, `4b4c61ee`); unit tests green (`sync_apply_bookkeep_then_offlock_upload_fills_texture`, `block_title_pump_skips_encoding`, `mirror_ranges_plans_outside_title_still_one_take`, lock_batch suite); arm64 binary `aaa70c56b9cc80c8`.
+- **ASSUMED:** on a quiet world window, sync_apply site hold falls (uploads offlock); HoldSubmit falls modestly (DREW/watch/segments); `gpu`/`draws`/`cmds`/`passes` flat; wall/`lock_held` follow host.
+- **BLOCKED:** whole-frame after numbers + pixel A/B — run 820 killed at ~65 s (draws_max 64, no world); shared-machine early exit, no crash ips for this run. Re-queue when cargo idle for ≥330 s.
