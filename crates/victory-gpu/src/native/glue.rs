@@ -349,6 +349,7 @@ fn run_with_guard<R>(guard: &mut TitleGuard, f: impl FnOnce(&mut MetalTitle) -> 
 /// Apply `f` under TITLE. Reuses a held run of the same `kind` when one is open on this thread
 /// (explicit `with_held_run` / nested); otherwise one take for this call — never parks TITLE
 /// across a COM return (that idled the GPU: runs 389–393).
+#[track_caller]
 fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if !lock_batch_on() {
         return with_title_kind(metric, f);
@@ -377,7 +378,11 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
             *cell.borrow_mut() = Some(held);
             return r;
         }
-        // Singular call: take, apply, release. No cross-COM hold.
+        // Singular call: take, apply, release. No cross-COM hold. Attribute like with_title_kind.
+        let site = frame_time::enabled() || lock_traced();
+        let at = std::panic::Location::caller();
+        let asked = std::time::Instant::now();
+        let mut got = None;
         let mut guard = lock().kind(metric);
         if !ensure_title(&mut guard) {
             return None;
@@ -385,11 +390,28 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
         if matches!(kind, RunKind::Mirror) {
             frame_time::count(Metric::MirrorBatches, 1);
         }
-        run_with_guard(&mut guard, f)
+        let r = run_with_guard(&mut guard, |t| {
+            got = Some(std::time::Instant::now());
+            f(t)
+        });
+        if site {
+            if let Some(got) = got {
+                let wait = got - asked;
+                let hold = got.elapsed();
+                if frame_time::enabled() {
+                    frame_time::note_lock_site(at.file(), at.line(), wait, hold);
+                }
+                if lock_traced() {
+                    note_lock((at.file(), at.line()), wait, hold);
+                }
+            }
+        }
+        r
     })
 }
 
 /// Open a TITLE run for `kind` for the duration of `f` so consecutive ops inside share one take.
+#[track_caller]
 fn with_held_run<R>(kind: RunKind, metric: Metric, f: impl FnOnce() -> R) -> Option<R> {
     if !lock_batch_on() {
         return Some(f());
@@ -397,23 +419,38 @@ fn with_held_run<R>(kind: RunKind, metric: Metric, f: impl FnOnce() -> R) -> Opt
     if FAILED.load(Ordering::Relaxed) {
         return None;
     }
+    let site = frame_time::enabled() || lock_traced();
+    let at = std::panic::Location::caller();
+    let asked = std::time::Instant::now();
     HELD_RUN.with(|cell| {
         *cell.borrow_mut() = None;
         let mut guard = lock().kind(metric);
         if !ensure_title(&mut guard) {
             return None;
         }
+        let got = std::time::Instant::now();
         if matches!(kind, RunKind::Mirror) {
             frame_time::count(Metric::MirrorBatches, 1);
         }
         *cell.borrow_mut() = Some(HeldRun { guard, kind, ops: 0 });
         let r = f();
         *cell.borrow_mut() = None;
+        if site {
+            let wait = got - asked;
+            let hold = got.elapsed();
+            if frame_time::enabled() {
+                frame_time::note_lock_site(at.file(), at.line(), wait, hold);
+            }
+            if lock_traced() {
+                note_lock((at.file(), at.line()), wait, hold);
+            }
+        }
         Some(r)
     })
 }
 
 /// TITLE held across consecutive ops on the same list; list mutex taken per op.
+#[track_caller]
 fn with_run_list<R>(
     this: This,
     metric: Metric,
@@ -424,8 +461,50 @@ fn with_run_list<R>(
     }
     with_run_title(RunKind::List(this as usize), metric, |t| {
         let mut list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+        resolve_pending_roots(t, &mut list);
         f(t, &mut list)
     })
+}
+
+/// Resolve [`Root::PendingTable`] slots to heaps under TITLE (set without the lock).
+fn resolve_pending_roots(t: &mut MetalTitle, l: &mut MetalList) {
+    if !l.list.has_pending_tables() {
+        return;
+    }
+    for compute in [false, true] {
+        let n = if compute {
+            l.list.compute_args().len()
+        } else {
+            l.list.graphics_args().0.len()
+        };
+        for slot in 0..n {
+            let handle = {
+                let roots = if compute {
+                    l.list.compute_args()
+                } else {
+                    l.list.graphics_args().0
+                };
+                match roots.get(slot) {
+                    Some(Some(super::list::Root::PendingTable(h))) => *h,
+                    _ => continue,
+                }
+            };
+            let Some((heap, index)) = heap_of(t, handle) else {
+                // Same as the old root_table early-return: leave no Table Rc to drop.
+                if compute {
+                    l.list.set_compute_root_view(slot, 0);
+                } else {
+                    l.list.set_graphics_root_view(slot, 0);
+                }
+                continue;
+            };
+            if compute {
+                l.list.set_compute_root_table(slot, &heap, index);
+            } else {
+                l.list.set_graphics_root_table(slot, &heap, index);
+            }
+        }
+    }
 }
 
 /// Moves held work along and raises the title's copies of fence values as the GPU signals them
@@ -560,6 +639,12 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let unlocked = !cfg!(test);
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
+    let resolve_lists = |t: &mut MetalTitle| {
+        for &l in lists.iter().filter(|l| !l.is_null()) {
+            let mut list = crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner());
+            resolve_pending_roots(t, &mut list);
+        }
+    };
     let segments = |t: &MetalTitle| {
         let mut segments = Vec::new();
         for &l in lists.iter().filter(|l| !l.is_null()) {
@@ -574,6 +659,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("VICTORY_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
         let mut probes = None;
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
+            resolve_lists(t);
             if t.names_wanted() {
                 named = t.keep_named(segments(t).iter().map(|(l, _)| l));
             }
@@ -611,6 +697,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             t.let_named_go(named);
             return;
         }
+        resolve_lists(t);
         let segments = segments(t);
         if unlocked {
             t.submit_synced(queue as usize, segments);
@@ -3503,7 +3590,7 @@ pub(crate) fn stencil_ref(this: This, reference: u32) {
 
 /// `IASetIndexBuffer`: the buffer's address, byte size, and whether its indices are 32 bits.
 pub(crate) fn index_buffer(this: This, view: Option<(u64, u32, bool)>) {
-    with_list(this, |_, l| match view {
+    with_plain_list(this, |l| match view {
         Some((address, size, wide)) => l.list.set_index_buffer_sized(address, size, wide),
         None => l.list.clear_index_buffer(),
     });
@@ -3994,15 +4081,9 @@ pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
 }
 
 pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
-    with_run_list(this, Metric::HoldList, |t, l| {
-        let Some((heap, index)) = heap_of(t, handle) else {
-            return;
-        };
-        if compute {
-            l.list.set_compute_root_table(slot as usize, &heap, index)
-        } else {
-            l.list.set_graphics_root_table(slot as usize, &heap, index)
-        }
+    // Store the handle only; heap_of runs under TITLE on the next with_list (draw/dispatch/…).
+    with_plain_list(this, |l| {
+        l.list.set_root_pending_table(compute, slot as usize, handle);
     });
 }
 
@@ -4650,46 +4731,55 @@ mod lock_batch_tests {
     }
 
     #[test]
-    fn held_list_run_takes_one_title_lock_for_many_root_tables() {
+    fn root_table_stores_pending_without_title_lock() {
         let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
         let list = crate::list::test_list(true, std::ptr::null());
-        let n = 32u32;
-        let unbatched = with_lock_batch(false, || {
-            let before = title_lock_takes();
-            for i in 0..n {
-                root_table(list, false, 0, 0xB000_0000 + u64::from(i) * 32);
-            }
-            title_lock_takes() - before
-        });
-        let batched = with_lock_batch(true, || {
-            let before = title_lock_takes();
-            with_held_run(RunKind::List(list as usize), Metric::HoldList, || {
-                for i in 0..n {
-                    root_table(list, false, 0, 0xB000_0000 + u64::from(i) * 32);
-                }
-            });
-            title_lock_takes() - before
-        });
-        assert!(unbatched >= u64::from(n), "unbatched={unbatched}");
-        one_run(batched);
-        assert!(batched < unbatched);
+        let before = title_lock_takes();
+        for i in 0..32u32 {
+            root_table(list, false, 0, 0xB000_0000 + u64::from(i) * 32);
+        }
+        assert_eq!(title_lock_takes(), before, "root_table must not take TITLE");
+        let pending = crate::list::native(list)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list
+            .has_pending_tables();
+        assert!(pending, "pending root tables expected");
     }
 
     #[test]
-    fn singular_ops_do_not_park_title_across_calls() {
+    fn draw_resolves_pending_root_tables_under_one_title_take() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let list = crate::list::test_list(true, std::ptr::null());
+        // A real heap so heap_of can resolve (placement mirrors still need TITLE once).
+        let words = vec![0u32; 8];
+        let handle = words.as_ptr() as u64;
+        crate::descriptor::record(handle, crate::descriptor::View::Constant(0x7000_0000, 256));
+        root_table(list, false, 0, handle);
+        let before = title_lock_takes();
+        // with_list resolves pending then runs: one TITLE take, pending cleared.
+        let cleared = with_list(list, |_, l| !l.list.has_pending_tables());
+        assert_eq!(cleared, Some(true));
+        one_run(title_lock_takes() - before);
+    }
+
+    #[test]
+    fn singular_dispatch_does_not_park_title_across_calls() {
         let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
         let list = crate::list::test_list(true, std::ptr::null());
         with_lock_batch(true, || {
             let before = title_lock_takes();
-            for i in 0..8u32 {
-                root_table(list, false, 0, 0xB200_0000 + u64::from(i) * 32);
+            for _ in 0..8u32 {
+                // Null compute PSO → dispatch drops, but each call still takes TITLE.
+                dispatch(list, 1, 1, 1);
             }
             let takes = title_lock_takes() - before;
-            // One take per COM-style call: no cross-call hold.
             assert!(takes >= 8, "takes={takes}");
         });
     }
@@ -4703,13 +4793,13 @@ mod lock_batch_tests {
         with_lock_batch(true, || {
             let before = title_lock_takes();
             with_held_run(RunKind::List(list as usize), Metric::HoldList, || {
-                for i in 0..8u32 {
-                    root_table(list, false, 0, 0xB100_0000 + u64::from(i) * 32);
+                for _ in 0..8u32 {
+                    dispatch(list, 1, 1, 1);
                 }
                 finish_list(list);
-                root_table(list, false, 0, 0xB100_0000);
+                dispatch(list, 1, 1, 1);
             });
-            // finish_list ends the run; the root_table inside the closure after it takes again,
+            // finish_list ends the run; the dispatch after it takes again,
             // plus the outer with_held_run take → at least 2.
             assert!(title_lock_takes() - before >= 2);
         });
