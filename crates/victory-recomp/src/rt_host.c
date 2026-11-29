@@ -130,6 +130,13 @@ typedef u64 (*FnI)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u
 typedef double (*FnD)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
 typedef float (*FnF)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
 
+static RtGuestImportHook guest_import_enter_hook;
+static RtGuestImportHook guest_import_leave_hook;
+void rt_set_guest_import_hooks(RtGuestImportHook enter, RtGuestImportHook leave) {
+  guest_import_enter_hook = enter;
+  guest_import_leave_hook = leave;
+}
+
 static void import_call(Cpu *c, const RtImport *m) {
   Cpu *saved = rt_cur;
   const RtImport *saved_imp = rt_cur_imp;
@@ -143,6 +150,7 @@ static void import_call(Cpu *c, const RtImport *m) {
     uint64_t tid; pthread_threadid_np(0, &tid);
     fprintf(stderr, "imp t%llu %s(%llx,%llx,%llx,%llx)\n", (unsigned long long)tid, m->name, (unsigned long long)c->r[1], (unsigned long long)c->r[2], (unsigned long long)c->r[8], (unsigned long long)c->r[9]);
   }
+  if (guest_import_enter_hook) guest_import_enter_hook();
   if (m->raw) {
     m->raw(c);
   } else {
@@ -166,6 +174,7 @@ static void import_call(Cpu *c, const RtImport *m) {
     }
     }
   }
+  if (guest_import_leave_hook) guest_import_leave_hook();
   if (trace) fprintf(stderr, "  = %llx\n", (unsigned long long)c->r[0]);
   rt_cur = saved;
   rt_cur_imp = saved_imp;
