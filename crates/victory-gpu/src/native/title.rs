@@ -670,7 +670,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.held.is_empty() {
             return false;
         }
-        self.promote_waits();
+        // Feed-ahead: re-promote between single-segment commits under TITLE so
+        // the waiter CB is queued while the producer's GPU is still running.
+        let feed = super::feed_ahead::flush_each_segment();
+        if !feed {
+            self.promote_waits();
+            let flush = super::frame_depth::frame_depth() >= 2;
+            return self.pump_held(max_pieces, flush);
+        }
+        let mut any = false;
+        loop {
+            self.promote_waits();
+            if !self.pump_held(Some(1), true) {
+                break;
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// One Held drain: `max_pieces` / `flush_each` control the feed pipeline.
+    fn pump_held(&mut self, max_pieces: Option<u32>, flush_each: bool) -> bool {
         let Title {
             host,
             queues,
@@ -777,21 +797,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             actions.remove(&n);
             true
         };
-        // Depth ≥ 2: one segment per execute so prep of the next overlaps GPU of the last.
-        let depth = super::frame_depth::frame_depth();
         let done = held.pump(&mut World {
             read: &read,
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
-            flush_each_segment: depth >= 2,
+            flush_each_segment: flush_each,
             max_pieces,
         });
         stats.waited += done.waited.len() as u64;
+        let retired = done.retired_waits.len();
         for token in done.retired_waits {
             waiting.remove(&token);
         }
-        done.advanced
+        done.advanced || done.pieces > 0 || retired > 0
     }
 
     /// The backend queue of each title queue made so far.

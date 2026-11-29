@@ -597,10 +597,10 @@ fn refresh(t: &mut MetalTitle) -> bool {
             fences_moved |= crate::fence::sync_host_changed(fence as This, value);
         }
     }
-    // Depth ≥ 2: one piece per refresh so TITLE is free between timer ticks for recording.
+    // Depth ≥ 2 without feed-ahead: one piece per refresh so TITLE frees between ticks.
     let pumped = if t.holds() {
         let _pump = Timer::new(Metric::TimerPump);
-        if super::frame_depth::frame_depth() >= 2 {
+        if super::frame_depth::frame_depth() >= 2 && !super::feed_ahead::feed_ahead() {
             t.pump_budget(Some(1))
         } else {
             t.pump()
@@ -793,9 +793,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let mut arm_sites = false;
     let mut arm_clear = false;
     let segs_ready = segs.is_some();
-    // Depth ≥ 2: push under TITLE, then pump one piece per acquire so recording resumes
-    // while the GPU runs the piece just committed (console: wall ≈ max(host, gpu)).
-    let yield_pieces = unlocked && super::frame_depth::frame_depth() >= 2;
+    // Depth ≥ 2: one segment per piece. Feed-ahead (default) keeps TITLE and re-promotes
+    // between commits; `VICTORY_FEED_AHEAD=0` yields TITLE between pieces (overlap-3).
+    let depth2 = unlocked && super::frame_depth::frame_depth() >= 2;
+    let feed = depth2 && super::feed_ahead::feed_ahead();
+    let yield_pieces = depth2 && !feed;
     let mut named = Some(named);
     let mut abandoned = false;
     with_title_kind(Metric::HoldSubmit, |t| {
@@ -814,8 +816,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             resolve_lists(t);
         }
         let segments = segs.take().unwrap_or_else(|| segments(t));
-        if yield_pieces {
+        if feed || yield_pieces {
             t.hold_segments(queue as usize, segments);
+            if feed {
+                let _ = t.pump();
+            }
         } else if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {

@@ -10,10 +10,11 @@
 //! lists (a list is cut where it waits after commands, `crate::list`), its
 //! Signals and its fence Waits, in their order. The head of a queue runs
 //! once its waits hold; consecutive heads that may run go to the host GPU
-//! together (a piece) unless [`World::flush_each_segment`] is set (frame-depth
-//! ≥ 2: one segment per piece so prep of the next can overlap GPU of the last);
-//! after every piece the heads of all queues are tested again until none can
-//! move. Order within a queue never changes, only the interleaving across queues.
+//! together (a piece) unless [`World::flush_each_segment`] is set (feed-ahead /
+//! frame-depth ≥ 2: one segment per piece so a promoted wait can sit between
+//! commits); after every piece the heads of all queues are tested again until
+//! none can move. Order within a queue never changes, only the interleaving
+//! across queues.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -124,9 +125,9 @@ pub(crate) struct World<'a, S> {
     pub(crate) run: &'a mut dyn FnMut(usize, Vec<S>),
     /// Attempts a signal or ordered action; false leaves it at the FIFO head for retry.
     pub(crate) signal: &'a mut dyn FnMut(usize, u64) -> bool,
-    /// When set, each ready segment is its own piece (GPU can start while the next preps).
+    /// When set, each ready segment is its own piece (GPU wait between commits).
     pub(crate) flush_each_segment: bool,
-    /// Stop after this many pieces (None = drain). Lets callers drop TITLE between submits.
+    /// Stop after this many pieces (`None` = drain). Feed-ahead re-promotes between pieces.
     pub(crate) max_pieces: Option<u32>,
 }
 
@@ -374,7 +375,14 @@ mod tests {
             f.log.push(format!("signal {fence} {value}"));
             true
         };
-        held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal, flush_each_segment: false, max_pieces: None })
+        held.pump(&mut World {
+            read: &read,
+            fence: &fence,
+            run: &mut run,
+            signal: &mut signal,
+            flush_each_segment: false,
+            max_pieces: None,
+        })
     }
 
     #[test]
@@ -424,7 +432,14 @@ mod tests {
             log.borrow_mut().push("present");
             true
         };
-        let mut world = World { read: &|_, _| None, fence: &|_| 0, run: &mut run, signal: &mut signal, flush_each_segment: false, max_pieces: None };
+        let mut world = World {
+            read: &|_, _| None,
+            fence: &|_| 0,
+            run: &mut run,
+            signal: &mut signal,
+            flush_each_segment: false,
+            max_pieces: None,
+        };
         held.pump(&mut world);
         assert_eq!(*log.borrow(), ["render", "independent"]);
         ready.set(true);
@@ -456,7 +471,14 @@ mod tests {
             true
         };
         let fence = |_| completed.get();
-        let mut world = World { read: &|_, _| None, fence: &fence, run: &mut run, signal: &mut signal, flush_each_segment: false, max_pieces: None };
+        let mut world = World {
+            read: &|_, _| None,
+            fence: &fence,
+            run: &mut run,
+            signal: &mut signal,
+            flush_each_segment: false,
+            max_pieces: None,
+        };
         held.pump(&mut world);
         assert_eq!(*log.borrow(), ["producer", "independent"]);
         assert!(held.holds_work(1) && held.holds_work(2));
