@@ -774,6 +774,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let mut arm_textures = None;
     let mut arm_sites = false;
     let mut arm_clear = false;
+    let segs_ready = segs.is_some();
     with_title_kind(Metric::HoldSubmit, |t| {
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
@@ -782,7 +783,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             t.let_named_go(named);
             return;
         }
-        resolve_lists(t);
+        // keep_named path already resolved; only resolve when we still need a fresh snapshot.
+        if !segs_ready {
+            resolve_lists(t);
+        }
         let segments = segs.take().unwrap_or_else(|| segments(t));
         if unlocked {
             t.submit_synced(queue as usize, segments);
